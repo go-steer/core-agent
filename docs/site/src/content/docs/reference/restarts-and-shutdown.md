@@ -9,7 +9,7 @@ What happens when a `core-agent` daemon stops — a K8s rolling upgrade, a confi
 
 ## What SIGTERM does
 
-The daemon catches SIGTERM (and only SIGTERM — SIGINT belongs to the REPL's double-Ctrl+C flow) and cancels the process context. From there:
+The daemon catches SIGTERM (and only SIGTERM — SIGINT belongs to the REPL's double-Ctrl+C flow) and cancels the process context. A headless `core-agent -p` run also catches SIGINT and SIGHUP the same way, so a running `bash` call's process group is cleaned up before it exits with 130 or 129 (see [how a cancelled `bash` call ends](/concepts/tools/#how-a-cancelled-bash-call-ends-unix)). From there:
 
 1. **In-flight turns are interrupted immediately.** There is no drain phase and no drain knob, deliberately: agent turns can run unboundedly long, so no timeout is "long enough", and a drain longer than the supervisor's kill timeout just invites SIGKILL mid-cleanup. Interrupted work is recoverable instead (see below).
 2. **Teardown runs with bounded steps**: peer-hub deregistration (2s cap), attach listener drain (SSE streams hung up, then graceful HTTP shutdown — default 5s, tunable via [`attach.shutdown_timeout`](/reference/configuration/#attachshutdown_timeout)), background-subagent drain (5s, stragglers abandoned and logged), MCP stdio children (SIGTERM → 3s grace → SIGKILL, concurrently), then telemetry flush and Vertex context-cache cleanup (3s each).

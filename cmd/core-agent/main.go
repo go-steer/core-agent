@@ -25,10 +25,8 @@ import (
 	"io"
 	"log"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	adktool "google.golang.org/adk/v2/tool"
@@ -541,16 +539,12 @@ func validatePromptCacheTTL(ttl string) error {
 // comment at the otelShutdown defer (#538).
 const teardownStepTimeout = 3 * time.Second
 
-func run(opts runOptions) int {
-	// SIGTERM still cancels the whole process via ctx. SIGINT
-	// (Ctrl+C) is NOT in this list anymore — the REPL takes over
-	// SIGINT for its own double-Ctrl+C-exits state machine, and
-	// the per-turn turnInterrupter handles Ctrl+C as a raw byte
-	// while a turn is in flight (raw mode disables ISIG). For
-	// headless (-p) mode, an uncaught SIGINT terminates the
-	// process at exit code 130 — standard one-shot-CLI behavior.
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
-	defer stop()
+func run(opts runOptions) (code int) {
+	// See runContext: SIGTERM cancels ctx in every mode, and in
+	// headless (-p) mode SIGINT and SIGHUP do too, then the run
+	// exits 128+signal.
+	ctx, stop, finish := runContext(opts.driver.prompt != "")
+	defer finish(&code)
 
 	// Filter "Error context canceled" out of the default log
 	// output. genai's SSE scanner unconditionally log.Printfs

@@ -17,10 +17,10 @@ name: Go toolchain
 # Every place that names a Go version agrees with go.mod's `toolchain`
 # directive. Its own workflow, with no `paths` filter, for two reasons:
 #
-#   1. ci.yml's `paths-ignore` skips `Dockerfile` and
-#      `release*.yml` — precisely the files this check exists to
-#      police. Living there, it would never see the change that
-#      breaks it.
+#   1. ci.yml's non-Go fast path skips the Go pipeline on `Dockerfile`
+#      and `release*.yml` — precisely the files this check exists to
+#      police. Living inside the Go steps of ci.yml, it would never
+#      see the change that breaks it.
 #   2. An allowlist `paths:` filter would leave the check "skipped"
 #      on unrelated PRs, and a skipped required check blocks a merge
 #      forever (same trap `version-fallback.yml` documents).

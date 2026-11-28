@@ -16,10 +16,9 @@ name: Docs lint
 
 # Runs unconditionally on every PR — including docs-only PRs and
 # code-only PRs. Same reasoning as version-fallback.yml: docs-lint
-# guards drift patterns in markdown, so `ci.yml`'s paths-ignore on
-# `**/*.md` would skip exactly the case we care about. Splitting it
-# out here means the check runs on every merge candidate regardless
-# of what changed.
+# guards drift patterns in markdown, so keeping it in its own
+# lightweight workflow runs it fast on every merge candidate without
+# coupling it to `ci.yml`'s Go vs non-Go step routing.
 #
 # The linter itself lives at `dev/tools/docs-lint`; see that script
 # for what it catches. `dev/ci/presubmits/verify-docs-lint` is the

@@ -14,47 +14,25 @@
 
 name: CI
 
+# Runs on every push and pull request to `main` with NO `paths:` or
+# `paths-ignore:` filter. This workflow alone owns branch protection's four
+# required CI check names (`test`, `lint`, `go mod tidy is clean`,
+# `govulncheck`). A companion `ci-docs.yml` previously shared those check
+# names via `paths:`, which fired on mixed Go+docs PRs and let 4-second
+# no-op jobs satisfy branch protection while real Go jobs were running or
+# failing (#1271).
+#
+# Each job runs `./.github/actions/classify-changes` (backed by
+# `dev/tools/verify-ci-routing --classify`) at step level instead of using
+# job-level `if:` or `needs:` (a skipped required job reports `conclusion:
+# skipped`, which GitHub branch protection also treats as passing). Non-Go
+# changes skip the heavy Go steps cleanly; any Go-relevant or ambiguous
+# change fails closed into the full Go pipeline.
 on:
   push:
     branches: [main]
-    paths-ignore:
-      # Docs — the parallel ci-docs.yml emits matching green stubs
-      # so required checks stay satisfied.
-      - '**/*.md'
-      # Image-build config — no Go code touched, so the Go test /
-      # lint / vet / vuln pipeline can't be affected. release-images.yml
-      # rebuilds on its own trigger; changes there don't need the
-      # Go pipeline to re-run.
-      - 'Dockerfile'
-      - '.dockerignore'
-      - '.github/workflows/release*.yml'
-      - '.github/workflows/docs*.yml'
-      # Docs-site sources — Astro/Starlight build lives outside this workflow.
-      - 'docs/site/**'
-      # License / config-only chores that can't affect Go.
-      - 'LICENSE'
-      - 'CODE_OF_CONDUCT.md'
-      - 'CONTRIBUTING.md'
   pull_request:
     branches: [main]
-    paths-ignore:
-      # Docs — the parallel ci-docs.yml emits matching green stubs
-      # so required checks stay satisfied.
-      - '**/*.md'
-      # Image-build config — no Go code touched, so the Go test /
-      # lint / vet / vuln pipeline can't be affected. release-images.yml
-      # rebuilds on its own trigger; changes there don't need the
-      # Go pipeline to re-run.
-      - 'Dockerfile'
-      - '.dockerignore'
-      - '.github/workflows/release*.yml'
-      - '.github/workflows/docs*.yml'
-      # Docs-site sources — Astro/Starlight build lives outside this workflow.
-      - 'docs/site/**'
-      # License / config-only chores that can't affect Go.
-      - 'LICENSE'
-      - 'CODE_OF_CONDUCT.md'
-      - 'CONTRIBUTING.md'
 
 # Cancel in-progress runs when a new commit lands on the same branch
 # so we don't queue stale tests.
@@ -65,8 +43,8 @@ concurrency:
 permissions:
   contents: read
 
-# Each job below is a thin wrapper over a script under
-# dev/ci/presubmits/. The same script is what `dev/tools/ci` runs
+# Each job below is a thin wrapper over scripts under
+# dev/ci/presubmits/. The same scripts are what `dev/tools/ci` runs
 # locally, so a green local run is the same green run as remote CI.
 # Keep the wiring boring — logic lives in dev/tools/, not in YAML.
 
@@ -77,10 +55,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # verify-apidiff compares promised packages against the nearest
-          # v[1-9]* release tag reachable from HEAD (#1368).
+          # fetch-depth: 0 is needed both by `./.github/actions/classify-changes`
+          # (HEAD^1 on PR merge commits and `before` SHAs on pushes) and by
+          # `verify-apidiff` (nearest v[1-9]* release tag reachable from HEAD,
+          # #1368).
           fetch-depth: 0
+      - name: Classify changes
+        id: classify
+        uses: ./.github/actions/classify-changes
+      # Single-workflow CI routing + //go:embed guards (#1271) and action/base
+      # image pin guards (#1357) run unconditionally (<1s, pure bash/python)
+      # so even Dockerfile, docs*.yml, and release*.yml PRs cannot bypass them.
+      - name: CI routing guards
+        run: dev/ci/presubmits/verify-ci-routing
+      - name: Action and base-image pins
+        run: dev/ci/presubmits/verify-action-pins
       - uses: ./.github/actions/go-toolchain
+        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true'
         with:
           # setup-go@v5 caches ~/go/pkg/mod + ~/.cache/go-build using a
           # key derived from go.sum. Letting it own those paths avoids
@@ -88,34 +79,50 @@ jobs:
           # caused when both tried to restore the same directories.
           cache-dependency-path: '**/go.sum'
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: steps.classify.outputs.go_required != 'false'
         with:
           terraform_wrapper: false
-      - run: go mod download
+      - if: steps.classify.outputs.go_required != 'false'
+        run: go mod download
       - name: Vet
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/vet
       - name: Build
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/build
       # The core-tui capability-guard lists are exhaustive against the
       # core-tui go.mod pins (#812). A step in `test` rather than its own
       # workflow: it needs the module cache this job already downloads,
       # and it inherits an existing *required* check instead of adding a
       # new name branch protection would have to be taught. Nothing in
-      # this workflow's `paths-ignore` can affect the answer — it is
-      # decided by go.mod and by two .go files, both of which re-arm the
-      # full pipeline.
+      # the non-Go fast path can affect the answer — it is decided by
+      # go.mod and by two .go files, all of which run the full pipeline.
       - name: Capability guards
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-coretui-guards
       - name: core-vcs pin guards
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-core-vcs-pin
       # The slim-embed reference consumer (examples/embed/slim) imports
       # no TUI, MCP SDK, Prometheus, OTel SDK/exporters, SQLite drivers,
       # or daemon composition packages (#1397).
       - name: Slim embed deps
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-slim-deps
       # Promised packages in dev/api-surface.txt remain SemVer-compatible
-      # with the latest release tag (#1368, #1398).
+      # with the latest release tag (#1368, #1398). Also runs on
+      # CHANGELOG.md-only PRs so **BREAKING:** acknowledgements stay
+      # validated (#1427).
       - name: API compatibility (apidiff)
+        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true'
         run: dev/ci/presubmits/verify-apidiff
+      # Stability-promise sync (internal/testutil) and recipe overlay-pin
+      # checks (examples/internal/recipecheck) parse CHANGELOG.md directly;
+      # run them on CHANGELOG.md-only PRs too (full test-unit already covers
+      # them when go_required != 'false').
+      - name: Changelog invariants (surface & recipe pins)
+        if: steps.classify.outputs.go_required == 'false' && steps.classify.outputs.changelog_changed == 'true'
+        run: go test -count=1 ./internal/testutil ./examples/internal/recipecheck
       # Every harness script pins its config with -c, so a .agents/ at
       # the repo root cannot silently re-parent the runs (#1116). A step
       # in `test` for the same reasons as the guards above: it needs the
@@ -123,12 +130,15 @@ jobs:
       # *required* check rather than adding a name branch protection
       # would have to be taught.
       - name: Harness config pins
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-harness-config-pinned
       - name: Test
+        if: steps.classify.outputs.go_required != 'false'
         # Provider-gated tests (anthropic-vertex) skip cleanly in CI
         # without GCP creds — see models/anthropic/vertex_test.go.
         run: dev/ci/presubmits/test-unit
       - name: Evals (deterministic)
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/evals
       # The credential-free examples still run and exit 0 (#852). A step
       # in `test` for the same reasons as the guards above: it needs the
@@ -137,41 +147,51 @@ jobs:
       # would have to be taught. The whole set is ~5s including the
       # build, so it does not need a paths filter of its own.
       - name: Examples smoke
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/examples-smoke
       - name: GKE drill (offline)
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-gke-drill
       - name: Terraform
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-terraform
       # The release-notes composer degrades an over-long body instead of
-      # handing GitHub one it will 422 into an empty release (#894). A
-      # step in `test` for the same reasons as the two above, plus one
-      # of its own: the release workflow is the only other caller, and
-      # by the time it runs the tag is already pushed. It builds its own
-      # throwaway git repo under $TMPDIR, so it needs neither the module
-      # cache nor this checkout's tag history — a few seconds of bash.
+      # handing GitHub one it will 422 into an empty release (#894), and
+      # validates [Unreleased] bullet caps (#1387). Also runs on
+      # CHANGELOG.md-only PRs.
       - name: Release notes
+        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true'
         run: dev/ci/presubmits/verify-release-notes
-      - name: Action and base-image pins
-        run: dev/ci/presubmits/verify-action-pins
       - name: Coverage summary
+        if: steps.classify.outputs.go_required != 'false'
         run: |
           echo "## Coverage" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           go tool cover -func=coverage.out | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.classify.outputs.go_required != 'false'
         with:
           name: coverage
           path: coverage.out
           retention-days: 14
           if-no-files-found: error
+      - name: Non-Go fast path
+        if: steps.classify.outputs.go_required == 'false'
+        run: echo "non-Go change — skipped Go build/test pipeline"
 
   lint:
     name: lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Classify changes
+        id: classify
+        uses: ./.github/actions/classify-changes
       - uses: ./.github/actions/go-toolchain
+        if: steps.classify.outputs.go_required != 'false'
         with:
           # setup-go@v5 owns the Go module + build caches.
           cache-dependency-path: '**/go.sum'
@@ -184,30 +204,54 @@ jobs:
       # without the cache; deterministic results are worth more than
       # the savings.
       - name: Format
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-go-format
       - name: golangci-lint
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/lint-go
+      - name: Non-Go fast path
+        if: steps.classify.outputs.go_required == 'false'
+        run: echo "non-Go change — no Go to lint"
 
   tidy:
     name: go mod tidy is clean
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Classify changes
+        id: classify
+        uses: ./.github/actions/classify-changes
       - uses: ./.github/actions/go-toolchain
+        if: steps.classify.outputs.go_required != 'false'
       - name: Verify tidy
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-mod-tidy
+      - name: Non-Go fast path
+        if: steps.classify.outputs.go_required == 'false'
+        run: echo "non-Go change — go.mod unaffected"
 
   vuln:
     name: govulncheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Classify changes
+        id: classify
+        uses: ./.github/actions/classify-changes
       - uses: ./.github/actions/go-toolchain
+        if: steps.classify.outputs.go_required != 'false'
       - name: Vuln scan
+        if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-vuln
+      - name: Non-Go fast path
+        if: steps.classify.outputs.go_required == 'false'
+        run: echo "non-Go change — no Go to scan"
 
-  # `version fallback` moved to its own workflow
-  # (.github/workflows/version-fallback.yml) so it runs on
-  # markdown-only PRs too — this workflow's `paths-ignore` skips
-  # docs, but the check is required by branch protection. Skipped
-  # runs would block docs PRs from merging indefinitely.
+  # `version fallback` lives in its own workflow
+  # (.github/workflows/version-fallback.yml) so it stays a distinct,
+  # lightweight required check on every PR regardless of whether `ci.yml`
+  # takes the Go or non-Go path.

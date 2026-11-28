@@ -27,7 +27,7 @@ Before deleting any remote branch, check for an open PR pointed at it.
 ## 1a. A stacked child gets no real CI until it targets `main`
 
 `ci.yml` runs on `pull_request: branches: [main]`, as do `docs-lint`,
-`go-toolchain`, `version-fallback`, `ci-docs` and the PR-time agent
+`go-toolchain`, `version-fallback`, and the PR-time agent
 attribution check. A PR based on another feature branch gets only the
 workflows without that filter — in practice `review-gate`; `test`,
 `lint`, `apidiff` and `govulncheck` never run on it. A green check list
@@ -78,10 +78,10 @@ gh pr view <N> --json mergeStateStatus
 | `CLEAN` | ready |
 | `UNKNOWN` | recomputing; re-poll in ~20s |
 
-`CLEAN` with zero failed checks is not enough on a PR that touches Go.
-`ci-docs.yml`'s no-op jobs reuse the required check names, so confirm that
-the real `CI` run concluded `success` (`gh run list --branch <b>`) before an
-`--admin` merge (#1271).
+`ci.yml` alone owns `test`, `lint`, `go mod tidy is clean`, and `govulncheck`
+(#1271), classifying diffs per job so mixed Go+docs PRs always run the real
+Go pipeline. Still confirm that `CI` has completed with `success` on the
+current `headRefOid` before an `--admin` merge.
 
 Straight after a push it is just registration lag — wait 30s before
 concluding anything. `main` moves faster than a full CI cycle, so a green PR

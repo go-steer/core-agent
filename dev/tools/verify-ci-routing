@@ -1,0 +1,1209 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# CI change classifier and workflow-routing integrity check (#1271).
+#
+# Why this exists:
+#   `.github/workflows/ci-docs.yml` used to run companion no-op jobs carrying
+#   the same names as branch protection's four required CI checks (`test`,
+#   `lint`, `go mod tidy is clean`, `govulncheck`). Because GitHub's `paths:`
+#   filter fires when ANY changed file matches, a mixed Go + docs PR ran both
+#   workflows and let the 4-second no-op satisfy branch protection while the
+#   real Go pipeline was still running or failing.
+#
+#   `.github/workflows/ci.yml` now owns those four required check names alone,
+#   with no top-level `paths:` / `paths-ignore:` filter and no job-level `if:`
+#   or `needs:` (a skipped job emits `conclusion: skipped`, which branch
+#   protection treats as passing). Each job invokes this script via
+#   `./.github/actions/classify-changes` to decide at step level whether to run
+#   the full Go pipeline or the fast non-Go path, failing closed on any
+#   ambiguity.
+#
+# Modes:
+#   verify-ci-routing                       # --self-test + --check-workflows
+#   verify-ci-routing --self-test           # fixture & temp git-repo tests
+#   verify-ci-routing --check-workflows     # verify workflow & //go:embed invariants
+#   verify-ci-routing --classify --event E [--before SHA] [--github-output F] [--repo DIR]
+#   verify-ci-routing --classify-stdin-z    # classify NUL-delimited paths on stdin
+
+set -euo pipefail
+. "$(dirname "$0")/common.sh"
+
+_CLEANUP_PATHS=()
+_cleanup() {
+  local p
+  for p in "${_CLEANUP_PATHS[@]+${_CLEANUP_PATHS[@]}}"; do
+    [[ -n "$p" ]] && rm -rf "$p"
+  done
+}
+trap _cleanup EXIT
+
+register_cleanup() {
+  _CLEANUP_PATHS+=("$1")
+}
+
+# is_non_go_path PATH — returns 0 iff PATH is strictly in the non-Go fast-path
+# allowlist and is NOT compiled via //go:embed or asserted by Go unit tests /
+# Go-gated presubmits. Fail-closed: any unknown or ambiguous path returns 1
+# (full Go pipeline runs).
+is_non_go_path() {
+  local p="$1"
+  [[ -n "$p" ]] || return 1
+
+  # Reject control characters (newlines), leading /, ./, or .. traversal.
+  if [[ "$p" == *$'\n'* ]]; then
+    return 1
+  fi
+  case "$p" in
+    /*|./*|..|../*|*/..|*/../*) return 1 ;;
+  esac
+
+  # Explicit Go-tested and presubmit-tested docs asserted directly by
+  # `go test ./...` or `verify-gke-drill`:
+  #   - README.md                                                    (internal/imagepin/lookout.go -> TestWatcherTagInDocsIsCurrent)
+  #   - docs/compatibility-policy.md                                 (internal/testutil/surface_test.go)
+  #   - docs/persona-library.md                                      (pkg/instruction/personas_test.go::TestPersonaLibraryIsDocumented)
+  #   - docs/site/src/content/docs/concepts/metrics.md               (pkg/telemetry/dashboard_test.go)
+  #   - docs/site/src/content/docs/concepts/permissions.md           (pkg/permissions/auto_bundles_test.go)
+  #   - docs/site/src/content/docs/reference/troubleshooting-agent.md (internal/imagepin/lookout.go -> TestWatcherTagInDocsIsCurrent)
+  #   - docs/site/src/content/docs/examples/index.md                 (internal/imagepin/lookout.go + examples/kube-platform-agent/recipe_test.go)
+  #   - dev/uat/selfdev-soak/approver-instructions.md                (dev/uat/selfdev-soak/render_test.go)
+  #   - dev/uat/gke-drill/SCORECARD.md, SCORECARD-D.md               (dev/uat/gke-drill/selftest.sh via verify-gke-drill)
+  #   - dev/uat/gke-drill/runs/*                                     (examples/gke-platform-agent/gated_apply_test.go)
+  case "$p" in
+    README.md|\
+    docs/compatibility-policy.md|\
+    docs/persona-library.md|\
+    docs/site/src/content/docs/concepts/metrics.md|\
+    docs/site/src/content/docs/concepts/permissions.md|\
+    docs/site/src/content/docs/reference/troubleshooting-agent.md|\
+    docs/site/src/content/docs/examples/index.md|\
+    dev/uat/selfdev-soak/approver-instructions.md|\
+    dev/uat/gke-drill/SCORECARD.md|\
+    dev/uat/gke-drill/SCORECARD-D.md|\
+    dev/uat/gke-drill/runs/*)
+      return 1
+      ;;
+  esac
+
+  # Go source trees, embedded personas/prompts, committed recipes, and eval
+  # fixtures: even .md files here are compiled via //go:embed or tested by
+  # go test / evals.
+  case "$p" in
+    pkg/*|internal/*|cmd/*|examples/*|.agents/*|dev/evals/*)
+      return 1
+      ;;
+  esac
+
+  # Explicit non-Go allowlist.
+  case "$p" in
+    # Markdown outside the Go-tested/embedded trees above (docs/, SKILLS/,
+    # dev/ READMEs & UAT notes, extras/ READMEs, root AGENTS.md, CHANGELOG.md,
+    # CONTRIBUTING.md, CODE_OF_CONDUCT.md). CHANGELOG.md is additionally
+    # flagged via changelog_changed so `test` still runs verify-apidiff,
+    # verify-release-notes, and the changelog Go invariant tests on it.
+    *.md)
+      return 0
+      ;;
+    # Astro/Starlight docs site sources (built by docs.yml).
+    docs/site/*)
+      return 0
+      ;;
+    # Root image-build config (guarded by verify-action-pins and go-toolchain.yml).
+    Dockerfile|.dockerignore)
+      return 0
+      ;;
+    # Release and docs workflows (direct children of .github/workflows/ only;
+    # guarded by verify-action-pins and verify-ci-routing in `test`).
+    .github/workflows/release*.yml|.github/workflows/docs*.yml)
+      [[ "$p" != .github/workflows/*/* ]] && return 0
+      return 1
+      ;;
+    # License chore.
+    LICENSE)
+      return 0
+      ;;
+  esac
+
+  return 1
+}
+
+GO_REQUIRED=true
+CHANGELOG_CHANGED=false
+CLASSIFY_REASON=""
+
+# classify_paths_stdin_z — read NUL-delimited repo-relative paths on stdin and
+# set GO_REQUIRED, CHANGELOG_CHANGED, CLASSIFY_REASON. Also inspects a trailing
+# non-NUL-terminated record so manual `--classify-stdin-z` callers fail closed
+# rather than silently dropping the last entry.
+classify_paths_stdin_z() {
+  local count=0
+  local go_req=false
+  local changelog=false
+  local first_go=""
+  local p
+
+  while IFS= read -r -d '' p || [[ -n "$p" ]]; do
+    count=$((count + 1))
+    if [[ "$p" == "CHANGELOG.md" ]]; then
+      changelog=true
+    fi
+    if ! is_non_go_path "$p"; then
+      go_req=true
+      if [[ -z "$first_go" ]]; then
+        first_go="$p"
+      fi
+    fi
+  done
+
+  if [[ "$count" -eq 0 ]]; then
+    GO_REQUIRED=true
+    CHANGELOG_CHANGED=false
+    CLASSIFY_REASON="empty changed-file list (fail closed)"
+    return 0
+  fi
+
+  GO_REQUIRED="$go_req"
+  CHANGELOG_CHANGED="$changelog"
+  if [[ "$go_req" == "true" ]]; then
+    CLASSIFY_REASON="Go-relevant change detected (${first_go}; ${count} file(s) changed)"
+  elif [[ "$changelog" == "true" ]]; then
+    CLASSIFY_REASON="non-Go change with CHANGELOG.md (${count} file(s) changed)"
+  else
+    CLASSIFY_REASON="non-Go change only (${count} file(s) changed)"
+  fi
+}
+
+# classify_git_repo REPO EVENT BEFORE — compute changed files in REPO for a
+# GitHub Actions event and classify them, failing closed on any ambiguity.
+classify_git_repo() {
+  local repo="$1" event="$2" before="$3"
+  local base_ref="" head_ref="HEAD"
+
+  case "$event" in
+    pull_request)
+      # actions/checkout on pull_request checks out refs/pull/<N>/merge, a
+      # 2-parent merge commit where HEAD^1 is the live base branch and HEAD^2
+      # is the PR head. Diffing HEAD^1..HEAD yields the exact net files this PR
+      # changes relative to live main, even when main has advanced since fork.
+      if git -C "$repo" rev-parse --verify -q "HEAD^2" >/dev/null 2>&1 \
+         && git -C "$repo" rev-parse --verify -q "HEAD^1" >/dev/null 2>&1; then
+        base_ref="HEAD^1"
+        head_ref="HEAD"
+      else
+        GO_REQUIRED=true
+        CHANGELOG_CHANGED=false
+        CLASSIFY_REASON="pull_request checkout is not a 2-parent merge commit (fail closed)"
+        return 0
+      fi
+      ;;
+    push)
+      # On push, github.event.before is the prior branch tip (all-zeros on a
+      # brand-new branch). Require it to resolve to a real commit; otherwise
+      # fail closed.
+      if [[ -n "$before" && ! "$before" =~ ^0+$ ]] \
+         && git -C "$repo" cat-file -e "${before}^{commit}" 2>/dev/null; then
+        base_ref="$before"
+        head_ref="HEAD"
+      else
+        GO_REQUIRED=true
+        CHANGELOG_CHANGED=false
+        CLASSIFY_REASON="push before-SHA missing, all-zeros, or unreachable (fail closed)"
+        return 0
+      fi
+      ;;
+    *)
+      GO_REQUIRED=true
+      CHANGELOG_CHANGED=false
+      CLASSIFY_REASON="unsupported event '${event}' (fail closed)"
+      return 0
+      ;;
+  esac
+
+  local tmp_diff rc=0
+  tmp_diff="$(mktemp)"
+  register_cleanup "$tmp_diff"
+  # --no-renames emits BOTH old and new paths on `git mv pkg/a.go docs/a.md`;
+  # -z NUL-delimits paths and disables C-quoting of spaces/special bytes.
+  git -C "$repo" diff --name-only --no-renames -z "$base_ref" "$head_ref" >"$tmp_diff" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    rm -f "$tmp_diff"
+    GO_REQUIRED=true
+    CHANGELOG_CHANGED=false
+    CLASSIFY_REASON="git diff failed for ${base_ref}..${head_ref} (fail closed)"
+    return 0
+  fi
+
+  classify_paths_stdin_z <"$tmp_diff"
+  rm -f "$tmp_diff"
+}
+
+emit_classification() {
+  local gh_out="${1:-}"
+  printf 'go_required=%s\n' "$GO_REQUIRED"
+  printf 'changelog_changed=%s\n' "$CHANGELOG_CHANGED"
+  printf 'reason=%s\n' "$CLASSIFY_REASON" >&2
+  if [[ -n "$gh_out" ]]; then
+    {
+      printf 'go_required=%s\n' "$GO_REQUIRED"
+      printf 'changelog_changed=%s\n' "$CHANGELOG_CHANGED"
+    } >>"$gh_out"
+  fi
+}
+
+# check_workflows ROOT — verify static workflow-routing and //go:embed
+# invariants under ROOT.
+check_workflows() {
+  local root="$1"
+  local failed=0
+
+  python3 - "$root" <<'PY' || failed=1
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+wf_dir = root / ".github" / "workflows"
+ci_path = wf_dir / "ci.yml"
+action_path = root / ".github" / "actions" / "classify-changes" / "action.yml"
+
+REQUIRED_CHECKS = {
+    "test",
+    "lint",
+    "go mod tidy is clean",
+    "govulncheck",
+}
+
+errors: list[str] = []
+
+KEY_RE = re.compile(
+    r"""^(?:"((?:\\.|[^"\\])+)"|'((?:''|[^'])+)'|([A-Za-z0-9_.-]+))\s*:(.*)$"""
+)
+BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?[0-9]*[+-]?$")
+FLOW_PATHS_RE = re.compile(
+    r"""(?:^|[{,\s])(?:"paths(?:-ignore)?"|'paths(?:-ignore)?'|paths(?:-ignore)?)\s*:"""
+)
+
+
+def strip_comment(s: str) -> str:
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch == "\\" and in_dq:
+            i += 2
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq and (i == 0 or s[i - 1].isspace()):
+            return s[:i].rstrip()
+        i += 1
+    return s.rstrip()
+
+
+def unquote(s: str) -> str:
+    s = strip_comment(s).strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return re.sub(r'\\(.)', r'\1', s[1:-1])
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def split_key_val(text: str) -> tuple[str, str] | None:
+    m = KEY_RE.match(text)
+    if not m:
+        return None
+    if m.group(1) is not None:
+        key = re.sub(r'\\(.)', r'\1', m.group(1))
+    elif m.group(2) is not None:
+        key = m.group(2).replace("''", "'")
+    else:
+        key = m.group(3)
+    return key, m.group(4)
+
+
+def starts_block_scalar(val: str) -> bool:
+    return bool(BLOCK_SCALAR_RE.match(strip_comment(val).strip()))
+
+
+def parse_workflow(path: pathlib.Path) -> tuple[list[tuple[int, str]], list[dict]]:
+    """Parse top-level `on:` lines and `jobs:` (including per-step dicts).
+
+    Handles quoted YAML keys (`"on":`, `'paths-ignore':`, `"if":`), both
+    aligned and indented sequence dashes under `steps:`, and skips block
+    scalar bodies (`run: |`, `run: >`, etc.) so shell snippets are never
+    mistaken for workflow YAML keys.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    on_lines: list[tuple[int, str]] = []
+    jobs: list[dict] = []
+
+    section: str | None = None
+    job_indent: int | None = None
+    prop_indent: int | None = None
+    cur_job: dict | None = None
+
+    in_steps = False
+    steps_key_indent: int | None = None
+    step_dash_indent: int | None = None
+    step_prop_indent: int | None = None
+    cur_step: dict | None = None
+    in_with = False
+    with_key_indent: int | None = None
+
+    block_scalar_owner_indent: int | None = None
+
+    def apply_step_kv(step: dict, key: str, val: str, line_indent: int) -> None:
+        nonlocal in_with, with_key_indent, block_scalar_owner_indent
+        if starts_block_scalar(val):
+            block_scalar_owner_indent = line_indent
+        if key == "id":
+            step["id"] = unquote(val)
+        elif key == "uses":
+            step["uses"] = unquote(val)
+        elif key == "if":
+            step["has_if"] = True
+        elif key == "continue-on-error":
+            step["continue_on_error"] = unquote(val).lower()
+        elif key == "with":
+            in_with = True
+            with_key_indent = line_indent
+        else:
+            in_with = False
+            with_key_indent = None
+
+    for lineno, raw in enumerate(lines, start=1):
+        stripped = raw.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(stripped)
+
+        if block_scalar_owner_indent is not None:
+            if indent > block_scalar_owner_indent:
+                continue
+            block_scalar_owner_indent = None
+
+        if indent == 0:
+            cur_job = None
+            job_indent = None
+            prop_indent = None
+            in_steps = False
+            cur_step = None
+            in_with = False
+            kv = split_key_val(stripped)
+            if kv:
+                key, rest = kv
+                if starts_block_scalar(rest):
+                    block_scalar_owner_indent = 0
+                if key == "on":
+                    section = "on"
+                    if rest.strip():
+                        on_lines.append((lineno, rest))
+                elif key == "jobs":
+                    section = "jobs"
+                else:
+                    section = None
+            else:
+                section = None
+            continue
+
+        if section == "on":
+            kv = split_key_val(stripped)
+            if kv and starts_block_scalar(kv[1]):
+                block_scalar_owner_indent = indent
+            on_lines.append((lineno, stripped))
+            continue
+
+        if section != "jobs":
+            continue
+
+        if job_indent is None:
+            job_indent = indent
+        if indent == job_indent:
+            in_steps = False
+            cur_step = None
+            in_with = False
+            kv = split_key_val(stripped)
+            if kv:
+                jid, _ = kv
+                cur_job = {
+                    "id": jid,
+                    "line": lineno,
+                    "name": jid,
+                    "name_line": lineno,
+                    "has_if": False,
+                    "if_line": None,
+                    "has_needs": False,
+                    "needs_line": None,
+                    "steps": [],
+                }
+                jobs.append(cur_job)
+                prop_indent = None
+            continue
+
+        if cur_job is None or indent < job_indent:
+            continue
+
+        # Handle lines inside a job's `steps:` block, including sequence dashes
+        # aligned with `steps:` (`indent == steps_key_indent`).
+        if in_steps:
+            if indent < steps_key_indent or (
+                indent == steps_key_indent and not re.match(r"^-(?:\s|$)", stripped)
+            ):
+                in_steps = False
+                cur_step = None
+                in_with = False
+            else:
+                if in_with and indent <= with_key_indent:
+                    in_with = False
+                    with_key_indent = None
+
+                # New sequence item (`- ...`)?
+                dash_m = re.match(r"^-(?:\s+(.*))?$", stripped)
+                if dash_m and (step_dash_indent is None or indent == step_dash_indent):
+                    step_dash_indent = indent
+                    cur_step = {
+                        "line": lineno,
+                        "id": "",
+                        "uses": "",
+                        "has_if": False,
+                        "continue_on_error": "",
+                        "with": {},
+                    }
+                    cur_job["steps"].append(cur_step)
+                    in_with = False
+                    with_key_indent = None
+                    step_prop_indent = None
+                    rest = (dash_m.group(1) or "").strip()
+                    if rest:
+                        # Indentation of key after `- ` (e.g. `      - uses:` -> +2).
+                        after_dash = indent + (len(stripped) - len(rest))
+                        step_prop_indent = after_dash
+                        kv = split_key_val(rest)
+                        if kv:
+                            apply_step_kv(cur_step, kv[0], kv[1], after_dash)
+                    continue
+
+                if cur_step is not None:
+                    if in_with and indent > with_key_indent:
+                        kv = split_key_val(stripped)
+                        if kv:
+                            if starts_block_scalar(kv[1]):
+                                block_scalar_owner_indent = indent
+                            cur_step["with"][kv[0]] = unquote(kv[1])
+                        continue
+                    if step_prop_indent is None:
+                        step_prop_indent = indent
+                    if indent == step_prop_indent:
+                        kv = split_key_val(stripped)
+                        if kv:
+                            apply_step_kv(cur_step, kv[0], kv[1], indent)
+                continue
+
+        if prop_indent is None:
+            prop_indent = indent
+        if indent == prop_indent:
+            kv = split_key_val(stripped)
+            if kv:
+                pkey, pval = kv
+                if starts_block_scalar(pval):
+                    block_scalar_owner_indent = indent
+                if pkey == "name":
+                    cur_job["name"] = unquote(pval)
+                    cur_job["name_line"] = lineno
+                elif pkey == "if":
+                    cur_job["has_if"] = True
+                    cur_job["if_line"] = lineno
+                elif pkey == "needs":
+                    cur_job["has_needs"] = True
+                    cur_job["needs_line"] = lineno
+                elif pkey == "steps":
+                    in_steps = True
+                    steps_key_indent = indent
+                    step_dash_indent = None
+                    step_prop_indent = None
+                    cur_step = None
+                    in_with = False
+                    with_key_indent = None
+
+    return on_lines, jobs
+
+
+if not wf_dir.is_dir():
+    errors.append(f"missing workflow directory: {wf_dir}")
+elif not ci_path.is_file():
+    errors.append("missing .github/workflows/ci.yml")
+else:
+    wf_files = sorted(
+        p for p in wf_dir.iterdir()
+        if p.is_file() and p.suffix in (".yml", ".yaml")
+    )
+    ci_required_seen: dict[str, int] = {}
+
+    for wf in wf_files:
+        rel = wf.relative_to(root).as_posix()
+        on_lines, jobs = parse_workflow(wf)
+
+        if wf == ci_path:
+            if not on_lines:
+                errors.append(f"{rel}:1: ci.yml is missing a top-level `on:` trigger block")
+            for lineno, text in on_lines:
+                cleaned = strip_comment(text)
+                kv = split_key_val(cleaned)
+                if (kv and kv[0] in ("paths", "paths-ignore")) or FLOW_PATHS_RE.search(cleaned):
+                    errors.append(
+                        f"{rel}:{lineno}: ci.yml must not filter triggers with paths/paths-ignore "
+                        f"(use ./.github/actions/classify-changes inside jobs instead; #1271)"
+                    )
+
+            for job in jobs:
+                jname = job["name"]
+                if jname not in REQUIRED_CHECKS:
+                    continue
+                ci_required_seen[jname] = ci_required_seen.get(jname, 0) + 1
+                if job["has_if"]:
+                    errors.append(
+                        f"{rel}:{job['if_line']}: required job {jname!r} must not have a job-level `if:` "
+                        f"(a skipped check satisfies branch protection)"
+                    )
+                if job["has_needs"]:
+                    errors.append(
+                        f"{rel}:{job['needs_line']}: required job {jname!r} must not have `needs:` "
+                        f"(an upstream failure/cancel skips downstream required checks)"
+                    )
+
+                checkout_idx = None
+                classify_idx = None
+                for idx, step in enumerate(job["steps"]):
+                    uses = step["uses"]
+                    if uses.startswith("actions/checkout@"):
+                        if step["with"].get("fetch-depth") == "0" and not step["has_if"] and checkout_idx is None:
+                            checkout_idx = idx
+                    elif uses == "./.github/actions/classify-changes":
+                        classify_idx = idx
+                        if step["id"] != "classify":
+                            errors.append(
+                                f"{rel}:{step['line']}: required job {jname!r} classify-changes step must set `id: classify`"
+                            )
+                        if step["has_if"]:
+                            errors.append(
+                                f"{rel}:{step['line']}: required job {jname!r} classify-changes step must not have an `if:` condition"
+                            )
+                        if step["continue_on_error"] == "true":
+                            errors.append(
+                                f"{rel}:{step['line']}: required job {jname!r} classify-changes step must not set `continue-on-error: true`"
+                            )
+
+                if checkout_idx is None:
+                    errors.append(
+                        f"{rel}:{job['line']}: required job {jname!r} must check out via actions/checkout with fetch-depth: 0 "
+                        f"so HEAD^1 and push before-SHAs are reachable"
+                    )
+                if classify_idx is None:
+                    errors.append(
+                        f"{rel}:{job['line']}: required job {jname!r} must call ./.github/actions/classify-changes"
+                    )
+                elif checkout_idx is not None and classify_idx < checkout_idx:
+                    errors.append(
+                        f"{rel}:{job['line']}: required job {jname!r} must run actions/checkout before ./.github/actions/classify-changes"
+                    )
+        else:
+            for job in jobs:
+                jname = job["name"]
+                if jname in REQUIRED_CHECKS:
+                    errors.append(
+                        f"{rel}:{job['name_line']}: workflow duplicates required CI check name {jname!r} "
+                        f"(only .github/workflows/ci.yml may own {sorted(REQUIRED_CHECKS)}; #1271)"
+                    )
+
+    for req in sorted(REQUIRED_CHECKS):
+        count = ci_required_seen.get(req, 0)
+        if count == 0:
+            errors.append(f".github/workflows/ci.yml: missing required check job {req!r}")
+        elif count > 1:
+            errors.append(f".github/workflows/ci.yml: required check job {req!r} defined {count} times")
+
+if not action_path.is_file():
+    errors.append("missing .github/actions/classify-changes/action.yml")
+else:
+    action_text = action_path.read_text(encoding="utf-8")
+    if "dev/tools/verify-ci-routing --classify" not in action_text:
+        errors.append(
+            ".github/actions/classify-changes/action.yml must invoke `dev/tools/verify-ci-routing --classify`"
+        )
+
+if errors:
+    for e in errors:
+        print(f"verify-ci-routing: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+  # Verify every file matched by a Go //go:embed directive in the repo is
+  # classified as go_required=true so embedded non-Go assets can never bypass
+  # the Go pipeline.
+  local embed_file
+  while IFS= read -r -d '' embed_file; do
+    if is_non_go_path "$embed_file"; then
+      echo "verify-ci-routing: //go:embed target '${embed_file}' is classified as non-Go (must require Go CI)" >&2
+      failed=1
+    fi
+  done < <(python3 - "$root" <<'PY'
+import glob
+import os
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+seen: set[str] = set()
+EMBED_LINE_RE = re.compile(r"^//go:embed[ \t]+(.+)$")
+TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|`[^`]*`|[^\s]+')
+
+
+def unquote_embed_token(tok: str) -> str:
+    if tok.startswith("all:"):
+        tok = tok[len("all:"):]
+    if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
+        tok = re.sub(r'\\(.)', r'\1', tok[1:-1])
+    elif len(tok) >= 2 and tok[0] == "`" and tok[-1] == "`":
+        tok = tok[1:-1]
+    if tok.startswith("all:"):
+        tok = tok[len("all:"):]
+    return tok
+
+
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames[:] = [d for d in dirnames if d not in (".git", "vendor", "node_modules", ".worktrees")]
+    for fn in filenames:
+        if not fn.endswith(".go"):
+            continue
+        p = pathlib.Path(dirpath) / fn
+        try:
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            m = EMBED_LINE_RE.match(line)
+            if not m:
+                continue
+            for raw_tok in TOKEN_RE.findall(m.group(1)):
+                tok = unquote_embed_token(raw_tok)
+                if not tok:
+                    continue
+                pattern = str(p.parent / tok)
+                for match in glob.glob(pattern):
+                    mp = pathlib.Path(match)
+                    if mp.is_dir():
+                        for sub in mp.rglob("*"):
+                            if sub.is_file():
+                                rel = sub.relative_to(root).as_posix()
+                                if rel not in seen:
+                                    seen.add(rel)
+                                    sys.stdout.buffer.write(rel.encode("utf-8") + b"\0")
+                    elif mp.is_file():
+                        rel = mp.relative_to(root).as_posix()
+                        if rel not in seen:
+                            seen.add(rel)
+                            sys.stdout.buffer.write(rel.encode("utf-8") + b"\0")
+PY
+  )
+
+  return "$failed"
+}
+
+self_test() {
+  local failures=0
+  local tmp
+  tmp="$(mktemp -d)"
+  register_cleanup "$tmp"
+
+  fail_case() {
+    echo "verify-ci-routing self-test FAIL: $*" >&2
+    failures=$((failures + 1))
+  }
+
+  expect_paths() {
+    local label="$1" want_go="$2" want_cl="$3"
+    shift 3
+    if [[ $# -eq 0 ]]; then
+      classify_paths_stdin_z </dev/null
+    else
+      classify_paths_stdin_z < <(printf '%s\0' "$@")
+    fi
+    if [[ "$GO_REQUIRED" != "$want_go" || "$CHANGELOG_CHANGED" != "$want_cl" ]]; then
+      fail_case "${label}: got go_required=${GO_REQUIRED} changelog_changed=${CHANGELOG_CHANGED}, want go_required=${want_go} changelog_changed=${want_cl}"
+    fi
+  }
+
+  # mutate_file FILE OLD NEW — portable (no GNU sed -i) replacement that
+  # asserts OLD matched and FILE actually changed.
+  mutate_file() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+old, new = sys.argv[2], sys.argv[3]
+before = p.read_text(encoding="utf-8")
+if old not in before:
+    print(f"mutate_file: target not found in {p}: {old!r}", file=sys.stderr)
+    sys.exit(1)
+after = before.replace(old, new, 1)
+if after == before:
+    print(f"mutate_file: mutation left {p} unchanged", file=sys.stderr)
+    sys.exit(1)
+p.write_text(after, encoding="utf-8")
+PY
+  }
+
+  # expect_workflow_fail LABEL DIR SUBSTR — asserts check_workflows fails on
+  # DIR AND its stderr contains SUBSTR (not merely non-zero exit).
+  expect_workflow_fail() {
+    local label="$1" dir="$2" want_sub="$3"
+    local err_out="" rc=0
+    err_out="$(check_workflows "$dir" 2>&1)" || rc=$?
+    if [[ "$rc" -eq 0 ]]; then
+      fail_case "${label}: check_workflows exited 0, want failure matching '${want_sub}'"
+    elif [[ "$err_out" != *"$want_sub"* ]]; then
+      fail_case "${label}: check_workflows failed for wrong reason; want '${want_sub}', got: ${err_out}"
+    fi
+  }
+
+  # 1. Pure path classification tests.
+  expect_paths "docs-only CONTRIBUTING" false false "CONTRIBUTING.md"
+  expect_paths "docs-only multiple docs + site" false false \
+    "docs/north-star.md" \
+    "docs/site/src/content/docs/reference/configuration.md" \
+    "docs/site/astro.config.mjs" \
+    "LICENSE" \
+    "CONTRIBUTING.md" \
+    "CODE_OF_CONDUCT.md" \
+    "AGENTS.md"
+  expect_paths "docs-only with spaces" false false "docs/my notes (draft).md"
+  expect_paths "docs-only root Dockerfile + release workflow" false false \
+    "Dockerfile" ".dockerignore" ".github/workflows/release.yml" ".github/workflows/docs-lint.yml"
+  expect_paths "docs-only CHANGELOG.md" false true "CHANGELOG.md"
+  expect_paths "docs + CHANGELOG.md (T0 shape)" false true \
+    "docs/site/src/content/docs/reference/configuration.md" "CHANGELOG.md"
+
+  # Mixed Go + docs (the exact #1271 bug class!) -> MUST require full Go CI.
+  expect_paths "mixed Go + docs (#1271)" true false "CONTRIBUTING.md" "pkg/agent/agent.go"
+  expect_paths "mixed Go + CHANGELOG (#1271)" true true "CHANGELOG.md" "pkg/agent/agent.go"
+  expect_paths "Go-only" true false "cmd/core-agent/main.go"
+  expect_paths "go.mod change" true false "go.mod"
+
+  # Fail-closed on workflows, actions, dev scripts, unknown files, empty list.
+  expect_paths "ci.yml edit (fail closed)" true false ".github/workflows/ci.yml"
+  expect_paths "review-gate.yml edit (fail closed)" true false ".github/workflows/review-gate.yml"
+  expect_paths "nested workflow under docs subdir (fail closed)" true false ".github/workflows/docs/sub.yml"
+  expect_paths "composite action edit (fail closed)" true false ".github/actions/classify-changes/action.yml"
+  expect_paths "unknown file (fail closed)" true false "Makefile"
+  expect_paths "empty file list (fail closed)" true false
+  expect_paths "non-root Dockerfile (fail closed)" true false "examples/deploy/ax/Dockerfile"
+  expect_paths "traversal path (fail closed)" true false "../CONTRIBUTING.md"
+  expect_paths "leading slash (fail closed)" true false "/CONTRIBUTING.md"
+
+  # Unterminated trailing record on stdin-z must NOT be silently dropped.
+  classify_paths_stdin_z < <(printf 'CONTRIBUTING.md\0pkg/a.go')
+  if [[ "$GO_REQUIRED" != "true" ]]; then
+    fail_case "unterminated trailing stdin-z record: got go_required=${GO_REQUIRED}, want true"
+  fi
+
+  # Go-embedded / Go-tested / presubmit-tested markdown carve-outs -> MUST require full Go CI.
+  expect_paths "README.md (TestWatcherTagInDocsIsCurrent)" true false "README.md"
+  expect_paths "embedded persona md" true false "pkg/instruction/personas/core.md"
+  expect_paths "embedded example prompt md" true false "examples/bouncer-preflight/prompts/checker_prompt.md"
+  expect_paths "example recipe README tested by Go" true false "examples/kode-gopher/README.md"
+  expect_paths "example skill md" true false "examples/kube-platform-agent/cluster/skills/gke-reliability/SKILL.md"
+  expect_paths "self-dev recipe md" true false ".agents/AGENTS.md"
+  expect_paths "eval fixture md" true false "dev/evals/fixtures/cluster-image-pull/workspace/NOTES.md"
+  expect_paths "compatibility-policy.md (surface_test)" true false "docs/compatibility-policy.md"
+  expect_paths "persona-library.md (personas_test)" true false "docs/persona-library.md"
+  expect_paths "metrics.md (dashboard_test)" true false "docs/site/src/content/docs/concepts/metrics.md"
+  expect_paths "permissions.md (auto_bundles_test)" true false "docs/site/src/content/docs/concepts/permissions.md"
+  expect_paths "troubleshooting-agent.md (imagepin)" true false "docs/site/src/content/docs/reference/troubleshooting-agent.md"
+  expect_paths "examples/index.md (imagepin + recipe_test)" true false "docs/site/src/content/docs/examples/index.md"
+  expect_paths "approver-instructions.md (render_test)" true false "dev/uat/selfdev-soak/approver-instructions.md"
+  expect_paths "SCORECARD.md (verify-gke-drill)" true false "dev/uat/gke-drill/SCORECARD.md"
+  expect_paths "SCORECARD-D.md (verify-gke-drill)" true false "dev/uat/gke-drill/SCORECARD-D.md"
+  expect_paths "gke-drill run record (gated_apply_test)" true false "dev/uat/gke-drill/runs/2026-10-13-std-simian-test-a.md"
+
+  # 2. Real git repo tests (pull_request merge commit, stale main, renames,
+  #    spaces, push before-SHA, unreachable before-SHA, non-merge PR checkout).
+  local repo="$tmp/repo"
+  git init -q -b main "$repo"
+  git -C "$repo" config user.email "ci-test@example.com"
+  git -C "$repo" config user.name "CI Test"
+  git -C "$repo" config commit.gpgsign false
+  mkdir -p "$repo/pkg/foo" "$repo/docs"
+  printf 'package foo\n' >"$repo/pkg/foo/a.go"
+  printf '# Contributing\n' >"$repo/CONTRIBUTING.md"
+  printf '# Changelog\n' >"$repo/CHANGELOG.md"
+  git -C "$repo" add .
+  git -C "$repo" commit -qm "base"
+  local base_sha
+  base_sha="$(git -C "$repo" rev-parse HEAD)"
+
+  # Advance main with a Go change AFTER the PR branches, so a stale base
+  # would falsely look like a Go change unless HEAD^1..HEAD is diffed.
+  git -C "$repo" checkout -q -b pr-docs "$base_sha"
+  printf '# Docs note\n' >"$repo/docs/my notes.md"
+  git -C "$repo" add "docs/my notes.md"
+  git -C "$repo" commit -qm "docs: add note with space"
+  local pr_docs_sha
+  pr_docs_sha="$(git -C "$repo" rev-parse HEAD)"
+
+  git -C "$repo" checkout -q main
+  printf 'package foo\n// updated on main\n' >"$repo/pkg/foo/a.go"
+  git -C "$repo" add pkg/foo/a.go
+  git -C "$repo" commit -qm "feat: main moves ahead with Go change"
+  local main_ahead_sha
+  main_ahead_sha="$(git -C "$repo" rev-parse HEAD)"
+
+  # Simulate GitHub's refs/pull/N/merge commit: HEAD^1=main_ahead, HEAD^2=pr_docs.
+  git -C "$repo" checkout -q --detach "$main_ahead_sha"
+  git -C "$repo" merge --no-ff --no-edit -q "$pr_docs_sha"
+  classify_git_repo "$repo" "pull_request" ""
+  if [[ "$GO_REQUIRED" != "false" || "$CHANGELOG_CHANGED" != "false" ]]; then
+    fail_case "git PR docs-only behind moving main: got go=${GO_REQUIRED} cl=${CHANGELOG_CHANGED}, want false false"
+  fi
+
+  # Simulate mixed Go + docs PR merge commit -> MUST require Go CI.
+  git -C "$repo" checkout -q -b pr-mixed "$base_sha"
+  printf 'package foo\nfunc B() {}\n' >"$repo/pkg/foo/b.go"
+  printf '# Updated\n' >"$repo/CONTRIBUTING.md"
+  printf '## [Unreleased]\n' >>"$repo/CHANGELOG.md"
+  git -C "$repo" add .
+  git -C "$repo" commit -qm "feat: mixed Go + docs"
+  local pr_mixed_sha
+  pr_mixed_sha="$(git -C "$repo" rev-parse HEAD)"
+  git -C "$repo" checkout -q --detach "$main_ahead_sha"
+  git -C "$repo" merge --no-ff --no-edit -q "$pr_mixed_sha"
+  classify_git_repo "$repo" "pull_request" ""
+  if [[ "$GO_REQUIRED" != "true" || "$CHANGELOG_CHANGED" != "true" ]]; then
+    fail_case "git PR mixed Go+docs+CHANGELOG: got go=${GO_REQUIRED} cl=${CHANGELOG_CHANGED}, want true true"
+  fi
+
+  # Simulate rename laundering (`git mv pkg/foo/a.go docs/a.md`) -> MUST require Go CI.
+  git -C "$repo" checkout -q -b pr-rename "$main_ahead_sha"
+  mkdir -p "$repo/docs"
+  git -C "$repo" mv pkg/foo/a.go docs/a.md
+  git -C "$repo" commit -qm "refactor: rename Go file to markdown"
+  local pr_rename_sha
+  pr_rename_sha="$(git -C "$repo" rev-parse HEAD)"
+  git -C "$repo" checkout -q --detach "$main_ahead_sha"
+  git -C "$repo" merge --no-ff --no-edit -q "$pr_rename_sha"
+  classify_git_repo "$repo" "pull_request" ""
+  if [[ "$GO_REQUIRED" != "true" ]]; then
+    fail_case "git PR rename laundering (git mv pkg/foo/a.go docs/a.md): got go=${GO_REQUIRED}, want true"
+  fi
+
+  # Simulate pull_request where checkout is NOT a merge commit -> fail closed.
+  git -C "$repo" checkout -q --detach "$pr_docs_sha"
+  classify_git_repo "$repo" "pull_request" ""
+  if [[ "$GO_REQUIRED" != "true" ]]; then
+    fail_case "git PR non-merge checkout: got go=${GO_REQUIRED}, want true (fail closed)"
+  fi
+
+  # Simulate push to main: docs-only commit with valid BEFORE.
+  git -C "$repo" checkout -q main
+  local before_docs
+  before_docs="$(git -C "$repo" rev-parse HEAD)"
+  printf 'more docs\n' >>"$repo/CONTRIBUTING.md"
+  git -C "$repo" add CONTRIBUTING.md
+  git -C "$repo" commit -qm "docs: contributing tweak"
+  classify_git_repo "$repo" "push" "$before_docs"
+  if [[ "$GO_REQUIRED" != "false" || "$CHANGELOG_CHANGED" != "false" ]]; then
+    fail_case "git push docs-only: got go=${GO_REQUIRED} cl=${CHANGELOG_CHANGED}, want false false"
+  fi
+
+  # Simulate multi-commit push where commit 1 touched Go and commit 2 touched docs.
+  local before_multi="$base_sha"
+  classify_git_repo "$repo" "push" "$before_multi"
+  if [[ "$GO_REQUIRED" != "true" ]]; then
+    fail_case "git multi-commit push (Go then docs): got go=${GO_REQUIRED}, want true"
+  fi
+
+  # Simulate push with all-zeros BEFORE or unreachable BEFORE -> fail closed.
+  classify_git_repo "$repo" "push" "0000000000000000000000000000000000000000"
+  if [[ "$GO_REQUIRED" != "true" ]]; then
+    fail_case "git push all-zeros before: got go=${GO_REQUIRED}, want true"
+  fi
+  classify_git_repo "$repo" "push" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+  if [[ "$GO_REQUIRED" != "true" ]]; then
+    fail_case "git push unreachable before: got go=${GO_REQUIRED}, want true"
+  fi
+
+  # Unsupported event -> fail closed.
+  classify_git_repo "$repo" "workflow_dispatch" ""
+  if [[ "$GO_REQUIRED" != "true" ]]; then
+    fail_case "unsupported event: got go=${GO_REQUIRED}, want true"
+  fi
+
+  # 3. Workflow-integrity guard fixture tests (valid + every broken shape).
+  local wf_good="$tmp/wf-good"
+  mkdir -p "$wf_good/.github/workflows" "$wf_good/.github/actions/classify-changes"
+  cat >"$wf_good/.github/actions/classify-changes/action.yml" <<'EOF'
+runs:
+  using: composite
+  steps:
+    - run: dev/tools/verify-ci-routing --classify
+EOF
+  cat >"$wf_good/.github/workflows/ci.yml" <<'EOF'
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@0000000000000000000000000000000000000000 # v7
+        with:
+          fetch-depth: 0
+      - id: classify
+        uses: ./.github/actions/classify-changes
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@0000000000000000000000000000000000000000 # v7
+        with:
+          fetch-depth: 0
+      - id: classify
+        uses: ./.github/actions/classify-changes
+  tidy:
+    name: go mod tidy is clean
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@0000000000000000000000000000000000000000 # v7
+        with:
+          fetch-depth: 0
+      - id: classify
+        uses: ./.github/actions/classify-changes
+  vuln:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@0000000000000000000000000000000000000000 # v7
+        with:
+          fetch-depth: 0
+      - id: classify
+        uses: ./.github/actions/classify-changes
+EOF
+  if ! check_workflows "$wf_good" 2>/dev/null; then
+    fail_case "check_workflows rejected valid fixture"
+  fi
+
+  # Valid YAML formatting edge case: aligned sequence dashes + quoted values + quoted "on":.
+  local wf_aligned="$tmp/wf-aligned"
+  cp -R "$wf_good" "$wf_aligned"
+  cat >"$wf_aligned/.github/workflows/ci.yml" <<'EOF'
+name: CI
+"on":
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+jobs:
+  test:
+    name: "test"
+    runs-on: ubuntu-latest
+    steps:
+    - uses: 'actions/checkout@0000000000000000000000000000000000000000' # v7
+      with:
+        fetch-depth: '0'
+    - id: "classify"
+      uses: './.github/actions/classify-changes'
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@0000000000000000000000000000000000000000 # v7
+      with:
+        fetch-depth: "0"
+    - id: classify
+      uses: ./.github/actions/classify-changes
+  tidy:
+    name: go mod tidy is clean
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@0000000000000000000000000000000000000000 # v7
+      with:
+        fetch-depth: 0
+    - id: classify
+      uses: ./.github/actions/classify-changes
+  vuln:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@0000000000000000000000000000000000000000 # v7
+      with:
+        fetch-depth: 0
+    - id: classify
+      uses: ./.github/actions/classify-changes
+EOF
+  if ! check_workflows "$wf_aligned" 2>/dev/null; then
+    fail_case "check_workflows rejected valid YAML with aligned sequence dashes and quoted values"
+  fi
+
+  # Broken fixture 1: companion workflow duplicates required check name (the #1271 shape).
+  local wf_dup="$tmp/wf-dup"
+  cp -R "$wf_good" "$wf_dup"
+  cat >"$wf_dup/.github/workflows/ci-docs.yml" <<'EOF'
+name: CI (non-Go)
+on:
+  pull_request:
+    paths: ['**/*.md']
+"jobs":
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+EOF
+  expect_workflow_fail "duplicate check name (quoted jobs:)" "$wf_dup" "workflow duplicates required CI check name 'test'"
+
+  # Broken fixture 2: ci.yml has paths-ignore (including quoted "on": and "paths-ignore":).
+  local wf_pi="$tmp/wf-pi"
+  cp -R "$wf_good" "$wf_pi"
+  mutate_file "$wf_pi/.github/workflows/ci.yml" \
+    $'on:\n  push:\n    branches: [main]' \
+    $'"on":\n  push:\n    branches: [main]\n    "paths-ignore":\n      - "**/*.md"'
+  expect_workflow_fail "quoted paths-ignore in ci.yml" "$wf_pi" "must not filter triggers with paths/paths-ignore"
+
+  # Broken fixture 3: required job has quoted job-level `"if":` (skip bypasses branch protection).
+  local wf_if="$tmp/wf-if"
+  cp -R "$wf_good" "$wf_if"
+  mutate_file "$wf_if/.github/workflows/ci.yml" \
+    $'    name: lint' \
+    $'    name: lint\n    "if": github.event_name == '\''pull_request'\'''
+  expect_workflow_fail "quoted job-level if: on required check" "$wf_if" "required job 'lint' must not have a job-level \`if:\`"
+
+  # Broken fixture 4: required job has quoted `"needs":` (upstream failure skips required check).
+  local wf_needs="$tmp/wf-needs"
+  cp -R "$wf_good" "$wf_needs"
+  mutate_file "$wf_needs/.github/workflows/ci.yml" \
+    $'    name: lint' \
+    $'    name: lint\n    "needs": classify'
+  expect_workflow_fail "quoted job-level needs: on required check" "$wf_needs" "required job 'lint' must not have \`needs:\`"
+
+  # Broken fixture 5: fetch-depth: 0 appears only inside a `run: |` block scalar, NOT on actions/checkout.
+  local wf_heredoc="$tmp/wf-heredoc"
+  cp -R "$wf_good" "$wf_heredoc"
+  mutate_file "$wf_heredoc/.github/workflows/ci.yml" \
+    $'  lint:\n    name: lint\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@0000000000000000000000000000000000000000 # v7\n        with:\n          fetch-depth: 0' \
+    $'  lint:\n    name: lint\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@0000000000000000000000000000000000000000 # v7\n      - run: |\n          echo "fetch-depth: 0"'
+  expect_workflow_fail "fetch-depth inside run heredoc" "$wf_heredoc" "required job 'lint' must check out via actions/checkout with fetch-depth: 0"
+
+  # Broken fixture 6: classify-changes step has step-level `if:` or missing `id: classify`.
+  local wf_step_if="$tmp/wf-step-if"
+  cp -R "$wf_good" "$wf_step_if"
+  mutate_file "$wf_step_if/.github/workflows/ci.yml" \
+    $'  vuln:\n    name: govulncheck\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@0000000000000000000000000000000000000000 # v7\n        with:\n          fetch-depth: 0\n      - id: classify\n        uses: ./.github/actions/classify-changes' \
+    $'  vuln:\n    name: govulncheck\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@0000000000000000000000000000000000000000 # v7\n        with:\n          fetch-depth: 0\n      - uses: ./.github/actions/classify-changes\n        if: always()'
+  expect_workflow_fail "classify-changes step miswired" "$wf_step_if" "classify-changes step must set \`id: classify\`"
+
+  # Broken fixture 7: //go:embed references non-Go markdown (plain, quoted all:, space, tab).
+  local wf_embed="$tmp/wf-embed"
+  cp -R "$wf_good" "$wf_embed"
+  mkdir -p "$wf_embed/docs/sub dir"
+  printf '# Embedded\n' >"$wf_embed/docs/sub dir/prompt.md"
+  printf '# Spaced\n' >"$wf_embed/docs/my prompt.md"
+  printf 'package docs\nimport _ "embed"\n//go:embed\t"all:sub dir" "my prompt.md"\nvar Prompt string\n' >"$wf_embed/docs/embed.go"
+  expect_workflow_fail "//go:embed quoted all: + space + tab" "$wf_embed" "//go:embed target 'docs/sub dir/prompt.md' is classified as non-Go"
+  expect_workflow_fail "//go:embed spaced filename" "$wf_embed" "//go:embed target 'docs/my prompt.md' is classified as non-Go"
+
+  rm -rf "$tmp"
+  if [[ "$failures" -ne 0 ]]; then
+    echo "verify-ci-routing: self-test FAILED (${failures} failure(s))" >&2
+    return 1
+  fi
+  echo "verify-ci-routing: OK (self-test)"
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  dev/tools/verify-ci-routing
+  dev/tools/verify-ci-routing --self-test
+  dev/tools/verify-ci-routing --check-workflows [--repo DIR]
+  dev/tools/verify-ci-routing --classify --event EVENT [--before SHA] [--github-output FILE] [--repo DIR]
+  dev/tools/verify-ci-routing --classify-stdin-z [--github-output FILE]
+EOF
+}
+
+main() {
+  local mode="all"
+  local event=""
+  local before=""
+  local gh_out=""
+  local repo=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --self-test)        mode="self-test"; shift ;;
+      --check-workflows)  mode="check-workflows"; shift ;;
+      --classify)         mode="classify"; shift ;;
+      --classify-stdin-z) mode="classify-stdin-z"; shift ;;
+      --event)            event="${2:?--event requires a value}"; shift 2 ;;
+      --before)
+        if [[ $# -lt 2 ]]; then
+          echo "verify-ci-routing: --before requires an argument (may be empty)" >&2
+          exit 2
+        fi
+        before="$2"
+        shift 2
+        ;;
+      --github-output)    gh_out="${2:?--github-output requires a path}"; shift 2 ;;
+      --repo)             repo="${2:?--repo requires a path}"; shift 2 ;;
+      -h|--help)          usage; exit 0 ;;
+      *)                  echo "verify-ci-routing: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+  done
+
+  if [[ -z "$repo" ]]; then
+    repo="$(repo_root)"
+  fi
+
+  case "$mode" in
+    self-test)
+      self_test
+      ;;
+    check-workflows)
+      check_workflows "$repo"
+      echo "verify-ci-routing: OK (workflows and //go:embed routing)"
+      ;;
+    classify)
+      classify_git_repo "$repo" "$event" "$before"
+      emit_classification "$gh_out"
+      ;;
+    classify-stdin-z)
+      classify_paths_stdin_z
+      emit_classification "$gh_out"
+      ;;
+    all)
+      self_test
+      check_workflows "$repo"
+      echo "verify-ci-routing: OK (workflows and //go:embed routing)"
+      ;;
+  esac
+}
+
+main "$@"

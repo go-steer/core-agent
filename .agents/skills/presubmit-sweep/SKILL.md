@@ -55,8 +55,8 @@ Three of them are the ones most often wrongly assumed to be conditional:
   drill (offline)" and needs no cluster and no credentials. The scripts that
   need a live cluster are the `e2e-*` pair.
 - **`verify-docs-lint`** and **`verify-version-fallback`** live in their own
-  workflows with **no** `paths:` filter, precisely because `ci.yml` skips
-  markdown-only changes and these two guard markdown drift.
+  workflows with **no** `paths:` filter, running fast on every PR even when
+  `ci.yml` takes its non-Go fast path.
 - **`verify-no-agent-attribution`** also has its own unfiltered workflow. It
   scans the commits in `origin/main..HEAD`, so run it after you commit. CI
   also scans the PR title and body, which a local run can't see.

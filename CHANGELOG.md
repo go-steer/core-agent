@@ -21,6 +21,7 @@ Remaining packages under `pkg/` (`agentenv`, `approval`, `attach`, `attachadapte
 - **Bump `core-models` and `core-models/adkv2` to `v0.16.0` and `genai` to `v1.79.1`.** Claude 5.5 request rules, Gemini 4 thinking levels, and the otel/trace fix for GO-2026-6974; anthropic-sdk-go becomes indirect. ([#1605](https://github.com/go-steer/core-agent/issues/1605))
 
 #### Bug or Regression
+- **Keep tool declarations on the final-report call (`pkg/agent`).** `final_report` withdraws tools via dispatch and function calling (NONE, or VALIDATED to `finish_task`), so Claude 5.5 accepts the replayed thinking. ([#1623](https://github.com/go-steer/core-agent/issues/1623))
 - **Frame a compaction summary at index 0 (`pkg/agent`).** With `WithCompactor`, a session starting with its summary or checkpoint now gets the user-role rewrite and handover framing instead of the bare summary. ([#1598](https://github.com/go-steer/core-agent/issues/1598))
 - **A Gemini stream that fails mid-answer fails the call (`pkg/models/gemini`).** genai v1.79.1 (via core-models v0.16.0) raises an SSE error event as `genai.APIError` rather than completing with the partial text; a test pins it. ([#1600](https://github.com/go-steer/core-agent/issues/1600))
 - **Gate Gemini parallelism quirk on enabled tools (`pkg/agent`).** Omits disabled file, grep, shell, and edit examples across direct tools and toolsets, and skips the quirk on tool-less agents. ([#1608](https://github.com/go-steer/core-agent/issues/1608))

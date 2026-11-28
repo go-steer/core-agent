@@ -476,8 +476,8 @@ type Agent struct {
 	// maxSteps bounds the number of tool-call cycles within a single Run /
 	// RunWithContents turn (WithMaxSteps, #1500). Zero or negative means
 	// unbounded. When finalReport is true (WithFinalReport), reaching
-	// maxSteps grants one additional tool-less model call with a user-role
-	// synthesis nudge before stopping the turn.
+	// maxSteps grants one additional model call, with tools withdrawn and a
+	// user-role synthesis nudge, before stopping the turn.
 	maxSteps    int
 	finalReport bool
 }
@@ -729,15 +729,18 @@ func WithMaxWallclock(d time.Duration) Option {
 // RunWithContents invocation (#1500). Zero or negative disables the cap.
 // When the agent reaches n tool-call cycles in a single turn and attempts
 // another model call, the turn is stopped (or, when paired with
-// WithFinalReport(true), granted one final tool-less model call to
-// synthesize findings gathered so far).
+// WithFinalReport(true), granted one final model call, with tools
+// withdrawn, to synthesize findings gathered so far).
 func WithMaxSteps(n int) Option {
 	return func(o *options) { o.maxSteps = n }
 }
 
 // WithFinalReport configures whether hitting WithMaxSteps grants one
-// final tool-less model call with a user-role synthesis nudge rather than
-// stopping the turn immediately (#1500).
+// final model call with a user-role synthesis nudge rather than stopping
+// the turn immediately (#1500). The call keeps the tool declarations the
+// turn was sent with and withdraws the tools through function calling
+// NONE, so models that bind thinking to the declared tool set (Claude
+// 5.5) accept the turn's replayed thinking (#1623).
 func WithFinalReport(enabled bool) Option {
 	return func(o *options) { o.finalReport = enabled }
 }

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1020,7 +1021,8 @@ Diagnose the pod and call finish_task.
 		t.Fatalf("functiontool.New: %v", err)
 	}
 
-	var secondCallTools []string
+	var firstCallTools, secondCallTools []string
+	var secondCallMode genai.FunctionCallingConfigMode
 	llm := &scriptedFacadeLLM{
 		name: "gemini-2.5-flash",
 		steps: []func(*adkmodel.LLMRequest) (*adkmodel.LLMResponse, error){
@@ -1037,7 +1039,8 @@ Diagnose the pod and call finish_task.
 				}, nil
 			},
 			// Subagent turn 1 (normal): calls read_file -> exhausts MaxTurns=1.
-			func(_ *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
+			func(req *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
+				firstCallTools = declaredFunctionNames(req)
 				return &adkmodel.LLMResponse{
 					Content: &genai.Content{
 						Role: genai.RoleModel,
@@ -1052,15 +1055,11 @@ Diagnose the pod and call finish_task.
 					TurnComplete: true,
 				}, nil
 			},
-			// Subagent turn 2 (final report turn): only finish_task should be offered!
+			// Subagent turn 2 (final report turn): the declarations stay as
+			// turn 1 sent them (#1623); only finish_task is dispatched.
 			func(req *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
-				if req.Config != nil {
-					for _, gt := range req.Config.Tools {
-						for _, fd := range gt.FunctionDeclarations {
-							secondCallTools = append(secondCallTools, fd.Name)
-						}
-					}
-				}
+				secondCallTools = declaredFunctionNames(req)
+				secondCallMode = functionCallingMode(req)
 				return &adkmodel.LLMResponse{
 					Content: &genai.Content{
 						Role: genai.RoleModel,
@@ -1101,8 +1100,11 @@ Diagnose the pod and call finish_task.
 	if err != nil {
 		t.Fatalf("RunWorkload: %v", err)
 	}
-	if len(secondCallTools) != 1 || secondCallTools[0] != FinishTaskToolName {
-		t.Errorf("second subagent call tools = %v, want only [%s]", secondCallTools, FinishTaskToolName)
+	if !slices.Contains(firstCallTools, FinishTaskToolName) || !reflect.DeepEqual(secondCallTools, firstCallTools) {
+		t.Errorf("second subagent call tools = %v, want turn 1's %v (finish_task included)", secondCallTools, firstCallTools)
+	}
+	if secondCallMode != genai.FunctionCallingConfigModeValidated {
+		t.Errorf("second subagent call function calling mode = %q, want VALIDATED (finish_task only)", secondCallMode)
 	}
 	if !strings.Contains(res.Text, "best-effort report after budget hit") {
 		t.Errorf("RunWorkload Text = %q, want final report summary", res.Text)
@@ -1298,7 +1300,7 @@ func TestWithMaxSteps_EnforcesPerTurnCapAndFinalReport(t *testing.T) {
 		}
 	})
 
-	t.Run("final_report grants one tool-less synthesis call on workload max_turns", func(t *testing.T) {
+	t.Run("final_report grants one tool-withdrawn synthesis call on workload max_turns", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		if err := os.MkdirAll(filepath.Join(dir, "specialists"), 0o755); err != nil {
@@ -1326,14 +1328,18 @@ budget:
 
 		var (
 			providerCalls       int
-			thirdCallToolCount  int
+			firstCallTools      []string
+			thirdCallTools      []string
+			thirdCallMode       genai.FunctionCallingConfigMode
 			sawFinalReportNudge bool
 		)
+
 		llm := &scriptedFacadeLLM{
 			name: "gemini-2.5-flash",
 			steps: []func(*adkmodel.LLMRequest) (*adkmodel.LLMResponse, error){
-				func(_ *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
+				func(req *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
 					providerCalls++
+					firstCallTools = declaredFunctionNames(req)
 					return &adkmodel.LLMResponse{
 						Content: &genai.Content{
 							Role:  genai.RoleModel,
@@ -1354,13 +1360,8 @@ budget:
 				},
 				func(req *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
 					providerCalls++
-					if req.Config != nil {
-						for _, gt := range req.Config.Tools {
-							if gt != nil {
-								thirdCallToolCount += len(gt.FunctionDeclarations)
-							}
-						}
-					}
+					thirdCallTools = declaredFunctionNames(req)
+					thirdCallMode = functionCallingMode(req)
 					for _, c := range req.Contents {
 						if c == nil || c.Role != genai.RoleUser {
 							continue
@@ -1399,8 +1400,12 @@ budget:
 		if providerCalls != 3 {
 			t.Fatalf("providerCalls = %d, want 3 (2 tool cycles + 1 tool-less final report)", providerCalls)
 		}
-		if thirdCallToolCount != 0 {
-			t.Errorf("thirdCallToolCount = %d, want 0 (all tools stripped on final report call)", thirdCallToolCount)
+		// The final-report call withdraws tools through function
+		// calling NONE and leaves the declarations as the first call
+		// sent them: Claude 5.5 rejects replayed thinking under a
+		// changed tool list (#1623).
+		if len(firstCallTools) == 0 || !reflect.DeepEqual(thirdCallTools, firstCallTools) || thirdCallMode != genai.FunctionCallingConfigModeNone {
+			t.Errorf("third call tools = %v mode %q, want the first call's %v with mode NONE", thirdCallTools, thirdCallMode, firstCallTools)
 		}
 		if !sawFinalReportNudge {
 			t.Error("third call did not receive ChatFinalReportInstruction user nudge")

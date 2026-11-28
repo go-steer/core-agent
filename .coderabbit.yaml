@@ -1,0 +1,30 @@
+# CodeRabbit is an advisory second reviewer on this repository while
+# go-steer/surveyor runs in shadow mode: both review the same pull requests
+# so their comments can be compared on real changes. It never blocks a
+# merge. Kept quiet on purpose: important comments inline, nothing else.
+# Schema: https://coderabbit.ai/integrations/schema.v2.json
+language: en-US
+reviews:
+  profile: quiet
+  request_changes_workflow: false
+  auto_approvals:
+    enabled: false
+  auto_review:
+    enabled: true
+    drafts: false
+  high_level_summary: false
+  review_status: false
+  review_info: false
+  collapse_walkthrough: true
+  changed_files_summary: false
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  assess_linked_issues: false
+  related_issues: false
+  related_prs: false
+  suggested_labels: false
+  suggested_reviewers: false
+  in_progress_fortune: false
+  poem: false
+  path_filters:
+    - "!**/go.sum"

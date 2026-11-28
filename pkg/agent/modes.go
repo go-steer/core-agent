@@ -595,13 +595,39 @@ func withTurnStepGate(ctx context.Context, agentName string, maxSteps int, final
 	})
 }
 
+// The final-report call withdraws an agent's tools without touching
+// the tool declarations the model sees (req.Config.Tools). Claude 5.5
+// binds every thinking block's signature to the conversation prefix
+// that produced it, and the declared tool set is part of that prefix:
+// a request that replays earlier thinking under a different tool list
+// is a 400 ("The `tools` list differs from the one this block was
+// created with", #1623). The final-report call always replays the
+// turn's thinking, so removing declarations there failed every capped
+// run that had thought before. Instead:
+//
+//   - dispatch (req.Tools, which ADK consults to run a call and which
+//     never reaches the wire) keeps only what the call may still use,
+//     so a call to a withdrawn tool comes back as an error result and
+//     nothing runs;
+//   - in Chat mode the call also sets function calling to NONE (Anthropic
+//     tool_choice "none"), which lies outside the bound prefix.
+//
+// Task mode leaves function calling as it was: the only way to narrow
+// it to finish_task is ANY with one allowed name, which core-models maps
+// to a forced tool_choice that Claude 5.5 and thinking requests refuse.
+
 func stripToChatFinalReport(req *adkmodel.LLMRequest, reason string) {
 	if req == nil {
 		return
 	}
 	req.Tools = nil
-	if req.Config != nil {
-		req.Config.Tools = nil
+	if req.Config != nil && len(req.Config.Tools) > 0 {
+		var tc genai.ToolConfig
+		if req.Config.ToolConfig != nil {
+			tc = *req.Config.ToolConfig
+		}
+		tc.FunctionCallingConfig = &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone}
+		req.Config.ToolConfig = &tc
 	}
 	nudge := fmt.Sprintf(ChatFinalReportInstruction, reason)
 	req.Contents = append(req.Contents, genai.NewContentFromText(nudge, genai.RoleUser))
@@ -616,24 +642,6 @@ func stripToFinalReport(req *adkmodel.LLMRequest, reason string) {
 			req.Tools = map[string]any{FinishTaskToolName: ft}
 		} else {
 			req.Tools = nil
-		}
-	}
-	if req.Config != nil {
-		var kept []*genai.FunctionDeclaration
-		for _, t := range req.Config.Tools {
-			if t == nil {
-				continue
-			}
-			for _, fd := range t.FunctionDeclarations {
-				if fd != nil && fd.Name == FinishTaskToolName {
-					kept = append(kept, fd)
-				}
-			}
-		}
-		if len(kept) > 0 {
-			req.Config.Tools = []*genai.Tool{{FunctionDeclarations: kept}}
-		} else {
-			req.Config.Tools = nil
 		}
 	}
 	nudge := fmt.Sprintf(FinalReportInstruction, reason)

@@ -1340,7 +1340,8 @@ type AgentConfig struct {
 	MaxWallclockSeconds int `json:"max_wallclock_seconds,omitempty"`
 
 	// FinalReport grants a task subagent that hits its turn/cost/wallclock
-	// ceiling one tool-less call to emit its final report (#1402).
+	// ceiling one more call, with only finish_task callable, to emit its
+	// final report (#1402).
 	FinalReport bool `json:"final_report,omitempty"`
 }
 

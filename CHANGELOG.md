@@ -22,6 +22,7 @@ Remaining packages under `pkg/` (`agentenv`, `approval`, `attach`, `attachadapte
 
 #### Bug or Regression
 - **Frame a compaction summary at index 0 (`pkg/agent`).** With `WithCompactor`, a session starting with its summary or checkpoint now gets the user-role rewrite and handover framing instead of the bare summary. ([#1598](https://github.com/go-steer/core-agent/issues/1598))
+- **A Gemini stream that fails mid-answer fails the call (`pkg/models/gemini`).** genai v1.79.1 (via core-models v0.16.0) raises an SSE error event as `genai.APIError` rather than completing with the partial text; a test pins it. ([#1600](https://github.com/go-steer/core-agent/issues/1600))
 - **Gate Gemini parallelism quirk on enabled tools (`pkg/agent`).** Omits disabled file, grep, shell, and edit examples across direct tools and toolsets, and skips the quirk on tool-less agents. ([#1608](https://github.com/go-steer/core-agent/issues/1608))
 - **Keep subagent descriptions out of child ADK identity prompts (`pkg/agent`, `cmd/core-agent`).** Adds `agent.WithSubagentDescription` so `spec.Description` stays on parent tools without ADK echoing routing prose to the child. ([#1607](https://github.com/go-steer/core-agent/issues/1607))
 - **Skip digest wrap on subagents without `retrieve_raw` (`cmd/core-agent`, `pkg/mcp`).** Disables MCP and survey digesting when a subagent omits `retrieve_raw`, preserving `tools: []` and avoiding dead `call_id`s. ([#1604](https://github.com/go-steer/core-agent/issues/1604))

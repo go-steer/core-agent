@@ -189,9 +189,11 @@ There is one long-lived branch, `main`. Work happens on short-lived branches
 - **Merging.** A PR merges when branch protection's required checks are green.
   The live list:
   `gh api repos/go-steer/core-agent/branches/main/protection/required_status_checks --jq '.contexts[]'`.
-  On a docs-only PR, `ci-docs.yml` emits no-op passes for `test`, `lint`,
-  `go mod tidy is clean` and `govulncheck`. The other required checks run
-  for real.
+  `ci.yml` alone owns `test`, `lint`, `go mod tidy is clean` and `govulncheck`
+  and classifies changed files in-job via `dev/tools/verify-ci-routing` so
+  non-Go PRs skip the heavy Go steps while mixed Go+docs PRs always run the
+  full Go pipeline (#1271). The other required checks run in their own
+  workflows on every PR.
 - **Run presubmits before every push.** Run everything in
   `dev/ci/presubmits/` except the two `e2e-*` scripts. They are the same
   scripts CI runs, so a green local sweep is the same green run. Glob the
@@ -255,8 +257,8 @@ There is one long-lived branch, `main`. Work happens on short-lived branches
   [contributor-pitfalls § stacked PRs](./docs/contributor-pitfalls.md#stacked-prs-and-the-changelog-version-heading-duplication).
 - **Admin merge.** `gh pr merge <N> --admin --squash --delete-branch` is the
   maintainer path for the rebase cascade and for release commits. It is not a
-  way to skip review on contributor PRs. On a Go PR, confirm that the real
-  `CI` run passed: `ci-docs.yml`'s no-op jobs reuse the required check names.
+  way to skip review on contributor PRs. Confirm every required check on the
+  current `headRefOid` concluded `success` before merging.
 - **"No checks reported" means the PR is DIRTY, not that CI is broken.**
   Check `gh pr view <N> --json mergeStateStatus` first. See
   [contributor-pitfalls § DIRTY](./docs/contributor-pitfalls.md#no-checks-reported-means-the-pr-is-dirty).

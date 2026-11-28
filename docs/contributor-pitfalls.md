@@ -165,11 +165,14 @@ before concluding anything.
 - **A preceding `git fetch` disarms `--force-with-lease`.** The lease compares
   against the remote-tracking ref that the fetch just updated, so it will
   happily overwrite someone else's push.
-- **The docs-only workflow reuses the required check names.** `ci-docs.yml`
-  runs no-op jobs under the same names as the required checks, so on a
-  Go-touching PR a green check list is not proof that the real `CI` run
-  passed. Confirm the `CI` run's conclusion (`gh run list --branch <b>`)
-  before an `--admin` merge (#1271).
+- **Never duplicate required CI check names across workflows.** `ci-docs.yml`
+  previously emitted 4-second no-op passes under the same check names as
+  `ci.yml`, which let mixed Go+docs PRs satisfy branch protection before the
+  real Go jobs finished (#1271). `ci.yml` now owns `test`, `lint`, `go mod
+  tidy is clean`, and `govulncheck` alone via in-job classification
+  (`dev/tools/verify-ci-routing`), and `verify-ci-routing` fails if another
+  workflow reuses those names or if `ci.yml` regains `paths-ignore`, job-level
+  `if:`, or `needs:`.
 
 ---
 

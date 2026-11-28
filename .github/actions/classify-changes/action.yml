@@ -1,0 +1,41 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Classify changes
+description: >
+  Decide whether the current PR or push needs the full Go pipeline or can take
+  the non-Go fast path, failing closed on any ambiguity (#1271).
+
+outputs:
+  go_required:
+    description: "'true' if the full Go pipeline must run, 'false' for non-Go-only changes."
+    value: ${{ steps.classify.outputs.go_required }}
+  changelog_changed:
+    description: "'true' if CHANGELOG.md changed, 'false' otherwise."
+    value: ${{ steps.classify.outputs.changelog_changed }}
+
+runs:
+  using: composite
+  steps:
+    - id: classify
+      shell: bash
+      env:
+        EVENT: ${{ github.event_name }}
+        BEFORE: ${{ github.event.before }}
+      run: |
+        set -euo pipefail
+        dev/tools/verify-ci-routing --classify \
+          --event "$EVENT" \
+          --before "$BEFORE" \
+          --github-output "$GITHUB_OUTPUT"

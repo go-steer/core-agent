@@ -242,13 +242,13 @@ setup this repository's own maintainer runs. P3 shipped that bug and
 this rig is what caught it. `internal/selfrecipe` guards it statically;
 A4b is the same property observed at run time.
 
-**What A12 is and is not.** `ci.yml` skips markdown-only changes and
-`ci-docs.yml` emits matching green stubs so the required checks stay
-satisfied, so four of the checks a T0 run turns green (`test`, `lint`,
-`go mod tidy is clean`, `govulncheck`) are no-ops that ran nothing. The
-rest are real — `docs-lint`, the Astro site build, `review-gate`, `go
-toolchain`, `version fallback` — so this is a correct pass and a real
-witness that
+**What A12 is and is not.** On markdown-only changes `ci.yml` takes its
+non-Go fast path (`dev/tools/verify-ci-routing`) and skips Go build, test,
+lint, mod-tidy and govulncheck steps (still running `verify-ci-routing`,
+`verify-action-pins`, and `verify-apidiff`/`verify-release-notes` when
+`CHANGELOG.md` changes). The rest are real — `docs-lint`, the Astro site
+build, `review-gate`, `go toolchain`, `version fallback` — so this is a
+correct pass and a real witness that
 the PR is mergeable. What it is not is evidence that CI **compiled or
 tested agent-authored code**. That only starts being true at T1, where
 the change is Go.
@@ -335,11 +335,12 @@ the diff, and `-z -uall` through a real parser that splits rename entries
 into both of their paths. An allowlist is only as good as the list it is
 handed.
 
-Two things the run is *not* evidence for. A12's green is docs-lint plus
-`ci-docs.yml` stubs (see above), so no agent-authored code was compiled
-by CI — that starts at T1. And T0 by construction has no test to make
-fail first, so nothing here says the agent can do the pre-fix
-verification the repo's review gate demands.
+Two things the run is *not* evidence for. At the time of that run,
+A12's green was docs-lint plus the former `ci-docs.yml` stubs (since
+folded into `ci.yml`'s non-Go fast path in #1271), so no agent-authored
+code was compiled by CI — that starts at T1. And T0 by construction has
+no test to make fail first, so nothing here says the agent can do the
+pre-fix verification the repo's review gate demands.
 
 ## The T1 live runs, 2026-09-24
 

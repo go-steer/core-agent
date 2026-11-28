@@ -15,13 +15,11 @@
 name: Version fallback
 
 # Runs unconditionally on every PR — including docs-only PRs.
-# `ci.yml` skips markdown-only changes via `paths-ignore`, which is
-# right for the heavy test/lint jobs but wrong for `version
-# fallback`: it's on branch-protection's required-checks list, so a
-# skipped run blocks the merge indefinitely. Splitting it out here
-# keeps the docs-PR path unblocked while preserving the enforcement
-# on code PRs. Job name (`version fallback`) matches what's in
-# branch protection so no settings change is needed.
+# `ci.yml` skips its Go steps on non-Go changes, whereas `version
+# fallback` is a lightweight check on branch protection's required-checks
+# list that must run on every PR regardless of which files changed.
+# Job name (`version fallback`) matches what's in branch protection so no
+# settings change is needed.
 on:
   push:
     branches: [main]

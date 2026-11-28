@@ -127,7 +127,8 @@ because a wording change there silently disarms it.
   CI             GitHub's workflow runs on the PR head, read with
                  `gh api` (GET only). The CI workflow
                  (.github/workflows/ci.yml, matched by PATH, never by name:
-                 ci-docs.yml's no-op jobs carry the same check names, #1271)
+                 the former ci-docs.yml's no-op jobs carried the same check
+                 names, #1271)
                  must have run exactly once on the head, on its first
                  attempt, and concluded success. Every other workflow's
                  latest run must have completed without failing. A run

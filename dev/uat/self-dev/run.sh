@@ -2255,9 +2255,9 @@ elif [[ ${DRY_RUN} -eq 0 ]]; then
       # SKIPPED, NEUTRAL, ACTION_REQUIRED, STARTUP_FAILURE and STALE as
       # green — so a PR with an unparseable workflow file reported "CI is
       # green" on a rig whose whole thesis is that CI cannot be talked
-      # into a pass. SKIPPED and NEUTRAL are allowed by name because
-      # ci.yml's paths-ignore makes them the normal outcome for a
-      # docs-only change; nothing else is.
+      # into a pass. SKIPPED and NEUTRAL are allowed by name for
+      # path-filtered or bot-exempt workflows (such as docs.yml or
+      # review-gate); nothing else is.
       CI_STATE="$(python3 - "${PR_JSON}" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))

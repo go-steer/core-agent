@@ -35,6 +35,8 @@ dev/
 │   ├── verify-mod-tidy    # `go mod tidy` clean check
 │   ├── verify-vuln        # govulncheck ./...
 │   ├── verify-go-toolchain # every named Go version agrees with go.mod
+│   ├── verify-ci-routing  # single-workflow CI routing and change classifier
+│   ├── verify-action-pins # third-party actions SHA-pinned and base images digest-pinned
 │   ├── verify-version-fallback # internal/version.Version matches next release target
 │   ├── verify-coretui-guards # capability guards vs the pinned core-tui
 │   ├── verify-core-vcs-pin # provider + interface guards vs the pinned core-vcs
@@ -60,6 +62,8 @@ dev/
         ├── verify-go-format
         ├── verify-mod-tidy
         ├── verify-go-toolchain
+        ├── verify-ci-routing
+        ├── verify-action-pins
         ├── verify-version-fallback
         ├── verify-coretui-guards
         ├── verify-core-vcs-pin
@@ -255,12 +259,18 @@ gh api repos/go-steer/core-agent/branches/main/protection/required_status_checks
 At v3.0.0 that is `test`, `lint`, `go mod tidy is clean`, `govulncheck`,
 `version fallback`, `review-gate`, `go toolchain` and `agent attribution`.
 
-Docs-only PRs (`**/*.md`) are handled by the companion `ci-docs.yml`
-workflow. It emits trivially-green `test`, `lint`, `go mod tidy is clean`
-and `govulncheck`, so branch protection is satisfied without running the full
-Go pipeline. The other four checks come from their own workflows and run for
-real on every PR. Because those no-op jobs reuse the required names, confirm
-the real `CI` run's conclusion before an `--admin` merge of a Go PR (#1271).
+Non-Go PRs are routed inside `.github/workflows/ci.yml` itself via
+`./.github/actions/classify-changes` (`dev/tools/verify-ci-routing --classify`):
+each of the four required jobs (`test`, `lint`, `go mod tidy is clean`,
+`govulncheck`) skips its heavy Go steps when every changed file falls inside
+the non-Go allowlist, and fails closed into the full Go pipeline on any
+Go-relevant, embedded, Go-tested, or unknown file (#1271). `test` still runs
+`verify-ci-routing` and `verify-action-pins` unconditionally, plus
+`verify-apidiff`, `verify-release-notes`, and the changelog Go invariant tests
+(`./internal/testutil`, `./examples/internal/recipecheck`) whenever
+`CHANGELOG.md` changes.
+The other four required checks come from their own workflows and run on every
+PR.
 
 ## Scheduled automation
 

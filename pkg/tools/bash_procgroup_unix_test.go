@@ -167,3 +167,47 @@ func TestBash_ALeftoverGetsSIGTERMEvenWhenTheShellExitedFirst(t *testing.T) {
 		}
 	}
 }
+
+// TestBash_CancelSendsTheGroupOneSIGTERM: when the command's Cancel has
+// already sent the group SIGTERM, the cleanup after Wait must not send a
+// second. Some programs take a second SIGTERM as "quit now" and skip their
+// graceful shutdown. The child traps TERM, logs each one and keeps
+// running while holding the tool's stdout, so Wait waits out WaitDelay and
+// the cleanup runs well after the first signal was handled; the two can't
+// coalesce into one pending signal.
+func TestBash_CancelSendsTheGroupOneSIGTERM(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	terms, pidFile := filepath.Join(dir, "terms"), filepath.Join(dir, "pid")
+	fn := bashFunc(permissions.New(permissions.Options{Mode: permissions.ModeYolo}), config.DefaultConfig())
+	cmd := fmt.Sprintf(`sh -c 'trap "echo T >> %s" TERM; echo $$ > %s; while :; do sleep 0.05; done' 2>/dev/null & sleep 30`, terms, pidFile)
+	c, cancel := context.WithCancel(context.Background())
+	go func() {
+		for {
+			if b, err := os.ReadFile(pidFile); err == nil && len(b) > 0 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+	done := make(chan struct{})
+	go func() {
+		_, _ = fn(cancelableToolCtx{ctx: c}, bashArgs{Command: cmd, TimeoutSeconds: 60})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(bashWaitDelay + bashGroupGrace + 10*time.Second):
+		t.Fatal("the bash tool did not return after the cancel")
+	}
+	time.Sleep(200 * time.Millisecond)
+	b, err := os.ReadFile(terms)
+	if err != nil {
+		t.Fatalf("the child never got SIGTERM: %v", err)
+	}
+	if n := strings.Count(string(b), "T"); n != 1 {
+		t.Fatalf("the child got SIGTERM %d times, want exactly 1", n)
+	}
+}

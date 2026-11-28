@@ -253,6 +253,15 @@ The rule applies to the built-in catalog only. Tools wired outside `tools.Build`
 
 `alert` applies the rule *inside* a tool: a configured target whose `url_env` isn't set in this process can never deliver, so it is dropped from the target list the description enumerates, and a build where no target survives registers no `alert` tool at all. See [Undeliverable targets are dropped at startup](/reference/configuration/#undeliverable-targets-are-dropped-at-startup).
 
+## How a cancelled `bash` call ends (Unix)
+
+On Unix, each `bash` call runs in its own process group ([#1597](https://github.com/go-steer/core-agent/issues/1597)). When the call is cancelled, by its timeout or because the turn's context ended, the whole group gets SIGTERM, not only the shell. That reaches a `nohup ... &` child, a grandchild that redirected its output away, and a foreground child the shell was waiting on. Whatever is still running once the shell has exited gets 2 seconds, then SIGKILL. A process that leaves the group itself (`setsid`, `setpgid`) is out of reach. Other platforms keep the old behaviour, which kills the shell alone.
+
+Two consequences follow from running in a separate group:
+
+- **A command that reads `/dev/tty` stops.** If core-agent has a controlling terminal, the call's group is a background job to it, so anything that opens `/dev/tty` to prompt (`stty`, `sudo`, an `ssh` or git credential prompt) is stopped with SIGTTIN until the call's timeout, instead of failing at once. Give such commands their input non-interactively (`sudo -n`, `GIT_TERMINAL_PROMPT=0`, `ssh -o BatchMode=yes`).
+- **A terminal's Ctrl-C reaches core-agent, not the command.** Headless `core-agent -p` catches SIGINT and SIGHUP, as it does SIGTERM, and cancels the turn, so the call's group is cleaned up before it exits with 130 or 129. A second Ctrl-C exits at once. An embedder that runs the `bash` tool in its own program must do the same: cancel the tool's context on the signals it wants to stop on, and let the call return, rather than exit while a call is running. Otherwise the command is orphaned.
+
 ## Output truncation
 
 Every tool's output is capped per-call by `cfg.MaxBytes` and `cfg.MaxLines` (see [Configuration](/reference/configuration/)). When a result hits the cap, the response includes a `truncated: true` flag and the model sees only the head — preventing a single oversize `grep` or `bash` output from blowing the context window.

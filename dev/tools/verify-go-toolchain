@@ -108,7 +108,7 @@ self_test() {
     set -euo pipefail
     . "$1"
     resolve_toolchain "$2" > "$3"
-  ' _ "$(dirname "$0")/common.sh" "$tmp/gonly.mod" "$tmp/out" 2>/dev/null || rc=$?
+  ' _ "$(repo_root)/dev/tools/common.sh" "$tmp/gonly.mod" "$tmp/out" 2>/dev/null || rc=$?
   if [[ "$rc" -ne 0 ]]; then
     echo "self-test: go-directive fallback aborted (exit ${rc})" >&2
     failed=1
@@ -125,7 +125,7 @@ self_test() {
     shopt -s inherit_errexit
     . "$1"
     resolve_toolchain "$2"
-  ' _ "$(dirname "$0")/common.sh" "$tmp/gonly.mod" 2>/dev/null || true)"
+  ' _ "$(repo_root)/dev/tools/common.sh" "$tmp/gonly.mod" 2>/dev/null || true)"
   if [[ "$got" != "1.26.6" ]]; then
     echo "self-test: fallback under inherit_errexit -> got '${got}', want '1.26.6'" >&2
     failed=1

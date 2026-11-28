@@ -13,18 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Fail when any Go file isn't gofmt -s + goimports clean.
+# Fail when any Go file in this worktree isn't gofmt -s + goimports clean.
 #
-# Read-only — never modifies sources. Run dev/tools/fix-go-format to
-# auto-fix anything reported here.
+# Read-only — never modifies sources. Scopes to git-tracked and untracked
+# non-ignored .go files via run_on_go_files so nested worktrees (such as
+# .worktrees/* and .claude/worktrees/*) are never walked (#1160). Run
+# dev/tools/fix-go-format to auto-fix anything reported here.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 cd "$(repo_root)"
 
 ensure_tool goimports golang.org/x/tools/cmd/goimports@latest
 
-bad_fmt=$(gofmt -s -l .)
-bad_imports=$(goimports -l -local github.com/go-steer/core-agent .)
+bad_fmt=$(run_on_go_files gofmt -s -l)
+bad_imports=$(run_on_go_files goimports -l -local github.com/go-steer/core-agent)
 
 if [[ -n "$bad_fmt" || -n "$bad_imports" ]]; then
   if [[ -n "$bad_fmt" ]]; then

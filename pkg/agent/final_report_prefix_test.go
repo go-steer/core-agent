@@ -165,6 +165,15 @@ func mustJSON(v any) string {
 	return string(b)
 }
 
+// functionCallingMode reports the function calling mode a request sets,
+// or "" when it sets none.
+func functionCallingMode(req *adkmodel.LLMRequest) genai.FunctionCallingConfigMode {
+	if req == nil || req.Config == nil || req.Config.ToolConfig == nil || req.Config.ToolConfig.FunctionCallingConfig == nil {
+		return ""
+	}
+	return req.Config.ToolConfig.FunctionCallingConfig.Mode
+}
+
 func newPingTool(t *testing.T, runs *atomic.Int32) adktool.Tool {
 	t.Helper()
 	type pingIn struct{}
@@ -404,6 +413,16 @@ func TestStripToFinalReport_KeepsDeclarations(t *testing.T) {
 			t.Error("caller's ToolConfig was mutated in place")
 		}
 	})
+	t.Run("task without finish_task declared", func(t *testing.T) {
+		t.Parallel()
+		req := &adkmodel.LLMRequest{Config: &genai.GenerateContentConfig{
+			Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{Name: "read_file"}}}},
+		}}
+		stripToFinalReport(req, "max_turns limit of 1")
+		if req.Config.ToolConfig != nil {
+			t.Errorf("ToolConfig = %+v, want unset: allowing an undeclared function is a 400 on Gemini", req.Config.ToolConfig)
+		}
+	})
 	t.Run("chat without declarations", func(t *testing.T) {
 		t.Parallel()
 		req := &adkmodel.LLMRequest{Config: &genai.GenerateContentConfig{}}
@@ -425,12 +444,71 @@ func TestStripToFinalReport_KeepsDeclarations(t *testing.T) {
 		if len(req.Tools) != 1 || req.Tools[FinishTaskToolName] != 2 {
 			t.Errorf("dispatch = %v, want only %s", req.Tools, FinishTaskToolName)
 		}
-		if req.Config.ToolConfig != nil {
-			t.Errorf("ToolConfig = %+v, want untouched (forced tool choice is a 400 on Claude 5.5)", req.Config.ToolConfig)
+		// VALIDATED, not ANY: one allowed name under ANY is a forced
+		// tool_choice, a 400 on Claude 5.5.
+		fcc := req.Config.ToolConfig.FunctionCallingConfig
+		if fcc == nil || fcc.Mode != genai.FunctionCallingConfigModeValidated ||
+			strings.Join(fcc.AllowedFunctionNames, ",") != FinishTaskToolName {
+			t.Errorf("FunctionCallingConfig = %+v, want VALIDATED allowing only %s", fcc, FinishTaskToolName)
 		}
 		last := req.Contents[len(req.Contents)-1]
 		if last.Role != genai.RoleUser || !strings.Contains(last.Parts[0].Text, FinishTaskToolName) {
 			t.Errorf("last content = %+v, want the finish_task nudge", last)
 		}
 	})
+}
+
+// TestStripToFinalReport_AnthropicWire sends a task-mode request and its
+// final-report rewrite through the real Anthropic adapter: the tools
+// bytes are unchanged and no tool_choice is sent (VALIDATED is auto to
+// Anthropic; a forced choice would be a 400 on Claude 5.5). The Chat
+// rewrite sends tool_choice none over the same tools bytes.
+func TestStripToFinalReport_AnthropicWire(t *testing.T) {
+	script := &sseScript{steps: []string{textTurn("a"), textTurn("b"), textTurn("c")}}
+	srv := httptest.NewServer(script)
+	t.Cleanup(srv.Close)
+	t.Setenv(anthropic.EnvBaseURL, srv.URL)
+	p, err := anthropic.New("test-key")
+	if err != nil {
+		t.Fatalf("anthropic.New: %v", err)
+	}
+	m, err := p.Model(context.Background(), "claude-opus-5-5")
+	if err != nil {
+		t.Fatalf("Model: %v", err)
+	}
+	newReq := func() *adkmodel.LLMRequest {
+		return &adkmodel.LLMRequest{
+			Contents: []*genai.Content{genai.NewContentFromText("diagnose the pod", genai.RoleUser)},
+			Tools:    map[string]any{"read_file": 1, FinishTaskToolName: 2},
+			Config: &genai.GenerateContentConfig{Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{
+				{Name: "read_file", Description: "Reads a file."},
+				{Name: FinishTaskToolName, Description: "Reports the result."},
+			}}}},
+		}
+	}
+	task, chat := newReq(), newReq()
+	stripToFinalReport(task, "max_turns limit of 1")
+	stripToChatFinalReport(chat, "max_steps limit of 1")
+	for _, req := range []*adkmodel.LLMRequest{newReq(), task, chat} {
+		for _, err := range m.GenerateContent(context.Background(), req, false) {
+			if err != nil {
+				t.Fatalf("GenerateContent: %v", err)
+			}
+		}
+	}
+	reqs := script.requests(t)
+	if len(reqs) != 3 {
+		t.Fatalf("got %d requests, want 3", len(reqs))
+	}
+	for i, name := range []string{"task", "chat"} {
+		if got := reqs[i+1]["tools"]; !bytes.Equal(reqs[0]["tools"], got) {
+			t.Errorf("%s final-report tools = %s, want %s", name, got, reqs[0]["tools"])
+		}
+	}
+	if tc := reqs[1]["tool_choice"]; len(tc) != 0 {
+		t.Errorf("task final-report tool_choice = %s, want unset", tc)
+	}
+	if tc := string(reqs[2]["tool_choice"]); !strings.Contains(tc, `"none"`) {
+		t.Errorf("chat final-report tool_choice = %s, want none", tc)
+	}
 }

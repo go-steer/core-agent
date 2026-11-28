@@ -199,7 +199,7 @@ type SubagentBudgets struct {
 	// MaxWallclock caps elapsed time from the start of the delegation.
 	MaxWallclock time.Duration
 	// FinalReport grants a task-mode subagent one extra model call, with
-	// only finish_task callable, to invoke it when it hits MaxTurns or MaxCostUSD
+	// only finish_task allowed, to invoke it when it hits MaxTurns or MaxCostUSD
 	// after already gathering evidence (#1402, #1455).
 	FinalReport bool
 }

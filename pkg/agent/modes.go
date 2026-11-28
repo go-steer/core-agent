@@ -513,14 +513,14 @@ func gated(agentName string, schema *genai.Schema, taskMode bool, caller []llmag
 // FinalReportInstruction is the user-role nudge appended to a refused
 // specialist's last request when the gate grants it one more call to report.
 const FinalReportInstruction = "You have reached your call limit for this delegation (%s) and your investigation " +
-	"tools have been removed. Call " + FinishTaskToolName + " now to report what you have already found from the " +
+	"tools are no longer available and calls to them will fail. Call " + FinishTaskToolName + " now to report what you have already found from the " +
 	"evidence above. If an aspect of the request was not yet checked, say so in the report rather than guessing."
 
 // ChatFinalReportInstruction is the user-role nudge appended to a Chat-mode
 // agent's last request when it hits its per-turn step limit (WithMaxSteps)
 // and FinalReport is enabled (#1500).
 const ChatFinalReportInstruction = "You have reached your step limit for this turn (%s) and your tools " +
-	"have been removed. Respond now with your final report based on the evidence already gathered above. " +
+	"are no longer available. Respond now with your final report based on the evidence already gathered above. " +
 	"If an aspect of the request was not yet checked, say so in the response rather than guessing."
 
 // FinalReportGate is an optional extension of CallGate for agents that have
@@ -612,23 +612,19 @@ func withTurnStepGate(ctx context.Context, agentName string, maxSteps int, final
 //   - in Chat mode the call also sets function calling to NONE (Anthropic
 //     tool_choice "none"), which lies outside the bound prefix.
 //
-// Task mode leaves function calling as it was: the only way to narrow
-// it to finish_task is ANY with one allowed name, which core-models maps
-// to a forced tool_choice that Claude 5.5 and thinking requests refuse.
+//   - in Task mode the call sets function calling to VALIDATED with
+//     finish_task as the only allowed name. Gemini constrains the call to
+//     it, OpenAI Responses sends it as allowed_tools, and core-models
+//     sends Anthropic no tool_choice at all. ANY with one allowed name
+//     would be a forced tool_choice, which Claude 5.5 and thinking
+//     requests refuse.
 
 func stripToChatFinalReport(req *adkmodel.LLMRequest, reason string) {
 	if req == nil {
 		return
 	}
 	req.Tools = nil
-	if req.Config != nil && len(req.Config.Tools) > 0 {
-		var tc genai.ToolConfig
-		if req.Config.ToolConfig != nil {
-			tc = *req.Config.ToolConfig
-		}
-		tc.FunctionCallingConfig = &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone}
-		req.Config.ToolConfig = &tc
-	}
+	setFunctionCalling(req, &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone})
 	nudge := fmt.Sprintf(ChatFinalReportInstruction, reason)
 	req.Contents = append(req.Contents, genai.NewContentFromText(nudge, genai.RoleUser))
 }
@@ -644,8 +640,48 @@ func stripToFinalReport(req *adkmodel.LLMRequest, reason string) {
 			req.Tools = nil
 		}
 	}
+	if slices.Contains(declaredFunctionNames(req), FinishTaskToolName) {
+		setFunctionCalling(req, &genai.FunctionCallingConfig{
+			Mode:                 genai.FunctionCallingConfigModeValidated,
+			AllowedFunctionNames: []string{FinishTaskToolName},
+		})
+	}
 	nudge := fmt.Sprintf(FinalReportInstruction, reason)
 	req.Contents = append(req.Contents, genai.NewContentFromText(nudge, genai.RoleUser))
+}
+
+// setFunctionCalling sets fcc on a request that declares tools, copying
+// the ToolConfig so the rest of it (retrieval, server-side tool flags)
+// is kept and a shared one is never written through.
+func setFunctionCalling(req *adkmodel.LLMRequest, fcc *genai.FunctionCallingConfig) {
+	if req.Config == nil || len(req.Config.Tools) == 0 {
+		return
+	}
+	var tc genai.ToolConfig
+	if req.Config.ToolConfig != nil {
+		tc = *req.Config.ToolConfig
+	}
+	tc.FunctionCallingConfig = fcc
+	req.Config.ToolConfig = &tc
+}
+
+// declaredFunctionNames lists the function declarations req sends.
+func declaredFunctionNames(req *adkmodel.LLMRequest) []string {
+	var out []string
+	if req.Config == nil {
+		return out
+	}
+	for _, gt := range req.Config.Tools {
+		if gt == nil {
+			continue
+		}
+		for _, fd := range gt.FunctionDeclarations {
+			if fd != nil {
+				out = append(out, fd.Name)
+			}
+		}
+	}
+	return out
 }
 
 // newSubagentDispatcher wraps a ModeTask or ModeSingleTurn adkagent.Agent

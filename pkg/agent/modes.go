@@ -513,14 +513,14 @@ func gated(agentName string, schema *genai.Schema, taskMode bool, caller []llmag
 // FinalReportInstruction is the user-role nudge appended to a refused
 // specialist's last request when the gate grants it one more call to report.
 const FinalReportInstruction = "You have reached your call limit for this delegation (%s) and your investigation " +
-	"tools are no longer available and calls to them will fail. Call " + FinishTaskToolName + " now to report what you have already found from the " +
+	"tools have been removed. Call " + FinishTaskToolName + " now to report what you have already found from the " +
 	"evidence above. If an aspect of the request was not yet checked, say so in the report rather than guessing."
 
 // ChatFinalReportInstruction is the user-role nudge appended to a Chat-mode
 // agent's last request when it hits its per-turn step limit (WithMaxSteps)
 // and FinalReport is enabled (#1500).
 const ChatFinalReportInstruction = "You have reached your step limit for this turn (%s) and your tools " +
-	"are no longer available. Respond now with your final report based on the evidence already gathered above. " +
+	"have been removed. Respond now with your final report based on the evidence already gathered above. " +
 	"If an aspect of the request was not yet checked, say so in the response rather than guessing."
 
 // FinalReportGate is an optional extension of CallGate for agents that have

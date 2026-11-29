@@ -168,6 +168,14 @@ type ApproverContext interface {
 	Audit(ApproverAudit)
 }
 
+// ApproverServedBiller is an optional interface that an ApproverContext
+// implementation may also satisfy to receive both the requested model ID
+// and the provider response's echoed ModelVersion (#1548). Contexts
+// that do not implement it continue to receive ApproverContext.Bill.
+type ApproverServedBiller interface {
+	BillWithServedModel(requestedModel, servedModel string, usage *genai.GenerateContentResponseUsageMetadata)
+}
+
 type approverContextKey struct{}
 
 // WithApproverContext returns ctx carrying ac for the gate's approver.

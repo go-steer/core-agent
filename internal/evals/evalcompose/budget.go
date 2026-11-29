@@ -287,12 +287,13 @@ func (m *Meter) ScopeSnapshot(name string) (tokens int64, costUSD float64, turns
 
 func priceEvent(lim Limits, reportedModel string, delta int64, call Call) (cost float64, priced bool) {
 	if lim.Pricer != nil {
-		model := reportedModel
-		if model == "" {
-			model = lim.Model
+		if reportedModel != "" {
+			if c, ok := lim.Pricer.PriceCall(lim.Backend, reportedModel, call); ok {
+				return c, true
+			}
 		}
-		if model != "" {
-			if c, ok := lim.Pricer.PriceCall(lim.Backend, model, call); ok {
+		if lim.Model != "" && lim.Model != reportedModel {
+			if c, ok := lim.Pricer.PriceCall(lim.Backend, lim.Model, call); ok {
 				return c, true
 			}
 		}

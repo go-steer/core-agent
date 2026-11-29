@@ -306,3 +306,40 @@ func TestBuildMCPDigestLLMFallback_DoesNotBillTheBoundAgent(t *testing.T) {
 		t.Errorf("bound agent's tracker recorded %d turn(s); want 0 — the calling session picks the cost up from the savings sidecar", got)
 	}
 }
+
+type switchedDigestLLM struct {
+	requested string
+	served    string
+}
+
+func (l switchedDigestLLM) Name() string { return l.requested }
+
+func (l switchedDigestLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		yield(&adkmodel.LLMResponse{
+			Content:      genai.NewContentFromText("short digest", genai.RoleModel),
+			ModelVersion: l.served,
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount: 1000, CandidatesTokenCount: 100, TotalTokenCount: 1100,
+			},
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func TestBuildMCPDigestLLMFallback_PropagatesServedModelVersion(t *testing.T) {
+	t.Parallel()
+
+	a := newTestAgent(t, "app", "u", "sess-digest-served")
+	prov := &countingProvider{inner: switchedDigestLLM{requested: "gemini-4-hydrogen", served: "gemini-4-carbon"}}
+	fn := BuildMCPDigestLLMFallback(&a, prov, "gemini-4-hydrogen")
+
+	res, err := fn(context.Background(), []byte(`{"pods":[{"name":"api-7d9"}]}`))
+	if err != nil {
+		t.Fatalf("fallback: %v", err)
+	}
+	if res.SubagentModel != "gemini-4-carbon" || res.SubagentRequestedModel != "gemini-4-hydrogen" {
+		t.Errorf("fallback result = (SubagentModel=%q, SubagentRequestedModel=%q), want (gemini-4-carbon, gemini-4-hydrogen)",
+			res.SubagentModel, res.SubagentRequestedModel)
+	}
+}

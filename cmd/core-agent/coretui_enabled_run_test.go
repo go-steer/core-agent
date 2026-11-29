@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"iter"
+	"math"
 	"testing"
 	"time"
 
@@ -289,5 +290,63 @@ func TestCoreAgentAdapterRun_StaleDrainIsNotTheNextTask(t *testing.T) {
 	}
 	if got := inner.ApproverTask(); got != "deploy staging" {
 		t.Errorf("ApproverTask() = %q, want the typed turn's own text", got)
+	}
+}
+
+type servedModelTUILLM struct {
+	requested string
+	served    string
+}
+
+func (l *servedModelTUILLM) Name() string { return l.requested }
+
+func (l *servedModelTUILLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		yield(&adkmodel.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ok"}}},
+			ModelVersion: l.served,
+			TurnComplete: true,
+			FinishReason: genai.FinishReasonStop,
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount: 1_000_000, CandidatesTokenCount: 100_000, TotalTokenCount: 1_100_000,
+			},
+		}, nil)
+	}
+}
+
+func TestCoreAgentAdapterRun_PricesOnServedModelVersion(t *testing.T) {
+	const requested = "gemini-4-hydrogen"
+	wantCarbon := usage.PriceFor("gemini-4-carbon", nil).CostUSD(1_000_000, 100_000)
+
+	inner, err := agent.New(&servedModelTUILLM{requested: requested, served: "gemini-4-carbon"}, agent.WithName("test"))
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	tracker := usage.NewTracker()
+	adapter := &coreAgentAdapter{
+		inner: inner,
+		deps: tuiDeps{
+			Cfg:     &config.Config{Model: config.ModelConfig{Provider: "vertex", Name: requested}},
+			Tracker: tracker,
+		},
+	}
+
+	var lastEvent coretui.Event
+	for ev, runErr := range adapter.Run(context.Background(), "hi") {
+		if runErr != nil {
+			t.Fatalf("adapter.Run: %v", runErr)
+		}
+		lastEvent = ev
+	}
+
+	turns := tracker.All()
+	if len(turns) != 1 {
+		t.Fatalf("turns = %d, want 1", len(turns))
+	}
+	if turns[0].Model != "gemini-4-carbon" || turns[0].RequestedModel != requested || math.Abs(turns[0].CostUSD-wantCarbon) > 1e-9 {
+		t.Errorf("turn = %+v, want Model=gemini-4-carbon RequestedModel=%q CostUSD=%.6f", turns[0], requested, wantCarbon)
+	}
+	if lastEvent.Model != "gemini-4-carbon" || math.Abs(lastEvent.CostUSD-wantCarbon) > 1e-9 {
+		t.Errorf("TUI event = (Model=%q CostUSD=%.6f), want (gemini-4-carbon, %.6f)", lastEvent.Model, lastEvent.CostUSD, wantCarbon)
 	}
 }

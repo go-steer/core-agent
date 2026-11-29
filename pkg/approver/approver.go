@@ -201,10 +201,15 @@ func (a *Approver) generate(ctx context.Context, user string) (string, error) {
 	ctx = models.WithoutPromptCache(ctx)
 	ctx = models.AsSideCall(models.WithoutBuiltins(ctx), "approver")
 
-	var usage *genai.GenerateContentResponseUsageMetadata
+	var usageMeta *genai.GenerateContentResponseUsageMetadata
+	var servedModel string
 	defer func() {
-		if ac, ok := permissions.ApproverContextFromContext(ctx); ok && usage != nil {
-			ac.Bill(a.modelID, usage)
+		if ac, ok := permissions.ApproverContextFromContext(ctx); ok && usageMeta != nil {
+			if sb, ok := ac.(permissions.ApproverServedBiller); ok {
+				sb.BillWithServedModel(a.modelID, servedModel, usageMeta)
+				return
+			}
+			ac.Bill(a.modelID, usageMeta)
 		}
 	}()
 	var b strings.Builder
@@ -215,8 +220,11 @@ func (a *Approver) generate(ctx context.Context, user string) (string, error) {
 		if resp == nil {
 			continue
 		}
+		if resp.ModelVersion != "" {
+			servedModel = resp.ModelVersion
+		}
 		if resp.UsageMetadata != nil {
-			usage = resp.UsageMetadata
+			usageMeta = resp.UsageMetadata
 		}
 		if resp.Content == nil || resp.Partial {
 			continue

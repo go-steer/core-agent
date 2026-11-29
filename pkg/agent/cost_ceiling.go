@@ -690,7 +690,17 @@ func trackerModelTurnCounts(turns []usage.Turn) map[string]int {
 	counts := make(map[string]int)
 	for _, turn := range turns {
 		if !turn.Side {
-			counts[turn.Model]++
+			// Preflight estimates are tagged with the requested model
+			// (before the response arrives), so count completed turns
+			// under RequestedModel when the server echoed a different
+			// served ModelVersion (#1548). Otherwise every call whose
+			// ModelVersion differs from the requested alias would leave
+			// its preflight estimate permanently unsettled.
+			key := turn.RequestedModel
+			if key == "" {
+				key = turn.Model
+			}
+			counts[key]++
 		}
 	}
 	return counts

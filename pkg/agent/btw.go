@@ -114,6 +114,7 @@ func (a *Agent) AskSideQuestion(ctx context.Context, question string) (string, e
 	var lastIn, lastOut int
 	var lastMeta *genai.GenerateContentResponseUsageMetadata
 	var lastCustom map[string]any
+	var lastModelVersion string
 	var b strings.Builder
 	var detail string
 	for resp, err := range a.model.GenerateContent(models.AsSideCall(ctx, "btw"), req, false) {
@@ -129,13 +130,16 @@ func (a *Agent) AskSideQuestion(ctx context.Context, question string) (string, e
 				// A refusal still costs tokens (twice over, since the
 				// adapter retried) — record what we saw before giving up
 				// so the cost the operator is shown stays honest.
-				a.recordInternalLLMUsage(lastIn, lastOut, lastMeta, lastCustom)
+				a.recordInternalLLMUsage(a.model.Name(), lastModelVersion, lastIn, lastOut, lastMeta, lastCustom)
 				return "", &SideQuestionEmptyError{Detail: detail}
 			}
 			return "", fmt.Errorf("agent: AskSideQuestion: generate: %w", err)
 		}
 		if d := emptyAnswerDetail(resp); d != "" {
 			detail = d
+		}
+		if resp != nil && resp.ModelVersion != "" {
+			lastModelVersion = resp.ModelVersion
 		}
 		if resp != nil && resp.UsageMetadata != nil {
 			lastIn = int(resp.UsageMetadata.PromptTokenCount)
@@ -160,7 +164,7 @@ func (a *Agent) AskSideQuestion(ctx context.Context, question string) (string, e
 			}
 		}
 	}
-	a.recordInternalLLMUsage(lastIn, lastOut, lastMeta, lastCustom)
+	a.recordInternalLLMUsage(a.model.Name(), lastModelVersion, lastIn, lastOut, lastMeta, lastCustom)
 	out := strings.TrimSpace(b.String())
 	if out == "" {
 		return "", &SideQuestionEmptyError{Detail: detail}

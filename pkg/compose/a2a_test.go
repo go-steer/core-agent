@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"math"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -972,5 +973,69 @@ func TestA2ABackend_GetTaskAndCancelTaskRejectContextID(t *testing.T) {
 	got, found, err := b2.GetTask(ctx, "task-real-id")
 	if err != nil || !found || got.ContextID != "ctx-not-a-task-id" {
 		t.Errorf("GetTask(taskId) = %+v found=%v err=%v, want found=true ContextID=ctx-not-a-task-id", got, found, err)
+	}
+}
+
+func TestA2ABackend_PricesOnServedModelVersion(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	const requested = "gemini-4-hydrogen"
+	hydrogen := usage.PriceFor(requested, nil)
+	wantCarbon := usage.PriceFor("gemini-4-carbon", nil).CostUSD(1_000_000, 100_000)
+
+	model := &scriptedA2AModel{
+		name: requested,
+		fn: func(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+			return func(yield func(*adkmodel.LLMResponse, error) bool) {
+				yield(&adkmodel.LLMResponse{
+					Content:      genai.NewContentFromText("ok", genai.RoleModel),
+					ModelVersion: "gemini-4-carbon",
+					UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+						PromptTokenCount: 1_000_000, CandidatesTokenCount: 100_000, TotalTokenCount: 1_100_000,
+					},
+					TurnComplete: true,
+					FinishReason: genai.FinishReasonStop,
+				}, nil)
+			}
+		},
+	}
+
+	reg := attach.NewSessionRegistry()
+	deps := SessionFactoryDeps{
+		DaemonCtx:      ctx,
+		Model:          model,
+		PricingRate:    hydrogen,
+		Template:       permissions.New(permissions.Options{Mode: permissions.ModeAllow}),
+		Registry:       reg,
+		NoCompact:      true,
+		CheckpointMode: config.CheckpointModeOff,
+	}
+	backend := NewA2ABackend(A2ABackendOptions{
+		DaemonCtx:   ctx,
+		Registry:    reg,
+		FactoryDeps: &deps,
+	})
+	if _, err := backend.SendMessage(ctx, attach.A2ATaskRequest{
+		TaskID:             "task-served-1548",
+		ContextID:          "ctx-served-1548",
+		TaskIDGenerated:    true,
+		ContextIDGenerated: true,
+		Text:               "check",
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	entries := reg.List()
+	if len(entries) != 1 {
+		t.Fatalf("entries = %d, want 1", len(entries))
+	}
+	turns := agentFromRegistrant(entries[0].Agent).Tracker().All()
+	if len(turns) != 1 {
+		t.Fatalf("turns = %d, want 1", len(turns))
+	}
+	if turns[0].Model != "gemini-4-carbon" || turns[0].RequestedModel != requested || math.Abs(turns[0].CostUSD-wantCarbon) > 1e-9 {
+		t.Errorf("A2A turn = %+v, want Model=gemini-4-carbon RequestedModel=%q CostUSD=%.6f",
+			turns[0], requested, wantCarbon)
 	}
 }

@@ -43,10 +43,11 @@ const (
 // WakeLoopOptions configures WakeLoop. The zero value is usable:
 // no usage accounting, turn errors to stderr, no debug tracing.
 type WakeLoopOptions struct {
-	// Tracker receives one AppendUsage per completed turn (keyed by
-	// Model, priced by Pricing) via the usage.TurnTap discipline —
-	// overwrite-per-event, commit exactly once on TurnComplete.
-	// Nil disables accounting.
+	// Tracker receives one AppendUsage per completed turn via the
+	// usage.TurnTap discipline — overwrite-per-event, commit exactly
+	// once on TurnComplete. Each turn resolves served ModelVersion
+	// before Model via usage.ResolvePricingRefreshed, using Pricing as
+	// the no-catalog fallback (#930, #1548). Nil disables accounting.
 	Tracker *usage.Tracker
 	Model   string
 	Pricing usage.Pricing
@@ -224,7 +225,9 @@ func WakeLoop(ctx context.Context, a *agent.Agent, opts WakeLoopOptions) {
 						// /pricing refreshes, and in multi-session mode
 						// opts.Pricing was resolved once when the session
 						// was constructed (#930).
-						opts.Tracker.AppendUsage(opts.Model, u, usage.PriceForRefreshed(opts.Model, opts.Pricing))
+						billedModel, rate := resolveRunnerPricing(a, opts.Pricing, u.ModelVersion, opts.Model)
+						u.RequestedModel = opts.Model
+						opts.Tracker.AppendUsage(billedModel, u, rate)
 					}
 					if runErr != nil {
 						lastErr = runErr

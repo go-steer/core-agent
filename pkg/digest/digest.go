@@ -123,9 +123,10 @@ type Savings struct {
 	// Agentic path only. Zero on structural / passthrough. Populated
 	// by the caller after invoking the small-tier subagent, from
 	// the subagent's ResponseUsage.
-	SubagentModel        string
-	SubagentInputTokens  int
-	SubagentOutputTokens int
+	SubagentModel          string
+	SubagentRequestedModel string
+	SubagentInputTokens    int
+	SubagentOutputTokens   int
 
 	// The two cache buckets inside SubagentInputTokens. Carried so
 	// whoever prices this later can price the turn rather than the

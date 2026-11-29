@@ -119,9 +119,10 @@ type SubagentOptions struct {
 
 	// ParentTracker is the usage.Tracker the DELEGATING agent bills
 	// to. Every model turn the subagent takes is appended to it,
-	// priced by the subagent's own model — so a delegated turn lands
-	// in /usage, in /stats, and, most importantly, under the session
-	// and per-turn cost ceilings.
+	// priced served-first (ModelVersion before the subagent's requested
+	// model, #1548) on the subagent's own billing backend — so a
+	// delegated turn lands in /usage, in /stats, and, most importantly,
+	// under the session and per-turn cost ceilings.
 	//
 	// It has to be the parent's rather than Inner's, and it has to be
 	// passed in rather than read off Inner, because a subagent
@@ -727,13 +728,15 @@ func runSubagentInvocation(
 		}
 		history.record(innerModelName, u)
 		turns++
-		if billTo != nil && innerModelName != "" {
-			billTo.AppendUsage(innerModelName, u, budget.price)
+		billedModel, turnPrice := opts.Inner.resolvePrice(u.ModelVersion, innerModelName)
+		u.RequestedModel = innerModelName
+		if billTo != nil && billedModel != "" {
+			billTo.AppendUsage(billedModel, u, turnPrice)
 		}
 		// Priced whether or not there is a tracker: a cost cap is a
 		// safety limit, and it has to hold for a host that wired no
 		// ledger just as much as for one that did.
-		spent := budget.addSpent(budget.price.CostUSDForTurn(u))
+		spent := budget.addSpent(turnPrice.CostUSDForTurn(u))
 
 		// Turn-count caps are checked after the turn is billed. The
 		// cost cap also has a request preflight above; this settled

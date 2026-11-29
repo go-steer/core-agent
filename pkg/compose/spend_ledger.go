@@ -30,12 +30,14 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"google.golang.org/adk/v2/session"
 
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/eventlog"
+	"github.com/go-steer/core-agent/v3/pkg/pricing"
 	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
 
@@ -102,6 +104,7 @@ func spendRecordFromTurn(turn usage.Turn) eventlog.SpendRecord {
 		EventID:                  turn.EventID,
 		Author:                   turn.Model,
 		Model:                    turn.Model,
+		RequestedModel:           turn.RequestedModel,
 		Backend:                  turn.Backend,
 		Side:                     turn.Side,
 		Tokens:                   int64(turn.InputTokens + turn.OutputTokens + turn.ThoughtsTokens),
@@ -132,8 +135,13 @@ func turnFromSpendRecord(rec eventlog.SpendRecord) usage.Turn {
 		rec.OutputTokens == 0 && rec.ThoughtsTokens == 0 && rec.ToolUseTokens == 0 && rec.Tokens > 0 {
 		inTok = int(rec.Tokens)
 	}
+	requested := rec.RequestedModel
+	if requested == model {
+		requested = ""
+	}
 	return usage.Turn{
 		Model:                    model,
+		RequestedModel:           requested,
 		InputTokens:              inTok,
 		CachedInputTokens:        int(rec.CachedInputTokens),
 		CacheCreationInputTokens: int(rec.CacheCreationInputTokens),
@@ -237,13 +245,8 @@ func restoreResumedTracker(deps SessionFactoryDeps, user, sid string, tracker *u
 			}
 		}
 	}
-	err := usage.RebuildTrackerFromEvents(ctx, tracker, eventsSeq, modelName,
-		func(model string) usage.Pricing {
-			if model == "" || model == modelName {
-				return pricingRate
-			}
-			return usage.PriceFor(model, deps.Cfg)
-		})
+	err := usage.RebuildTrackerFromEventsWithResolver(ctx, tracker, eventsSeq, modelName,
+		rebuildPricingResolver(deps.Cfg, modelName, pricingRate))
 	if err != nil {
 		// Non-fatal — the session still functions, just with
 		// zero baseline aggregate. Log so operators can spot
@@ -269,4 +272,77 @@ func restoreResumedTracker(deps SessionFactoryDeps, user, sid string, tracker *u
 		}
 	}
 	return spendRestoredFromEvents, tracker.Totals().Turns
+}
+
+// rebuildPricingResolver builds the pair-and-backend-aware pricing
+// resolver passed to usage.RebuildTrackerFromEventsWithResolver on the
+// event-stream fallback path (#1434, #1548).
+//
+// Routing rules:
+//   - Child events carrying an explicit backend different from the
+//     parent's resolve authoritatively on that backend (using cfg's
+//     one-shot catalog when no global catalog is installed, so declared
+//     and isolated profile rules apply identically to live execution).
+//   - Parent-session turns (requested == modelName) preserve operator
+//     overrides from cfg (including on dated snapshots like
+//     "claude-opus-4-6-20260205") or the caller's pinned pricingRate
+//     when no catalog is installed.
+//   - Non-parent models on the same backend (subagents, approver
+//     side_usage, digest savings) resolve pair-aware through the same
+//     catalog so cfg.Model.Pricing overrides on those models also beat
+//     builtin exact snapshots.
+func rebuildPricingResolver(cfg *config.Config, modelName string, pricingRate usage.Pricing) func(backend, served, requested string) (string, usage.Pricing) {
+	var cfgCat *pricing.Catalog
+	if cfg != nil && usage.KnownModelsCount() == 0 {
+		cfgCat, _ = usage.NewCatalogFromConfig(cfg, "", "")
+	}
+	defaultBackend := pricingRate.Backend
+	if defaultBackend == "" && cfg != nil {
+		defaultBackend = usage.BackendFor(cfg)
+	}
+	return func(backend, served, requested string) (string, usage.Pricing) {
+		if backend != "" && !strings.EqualFold(backend, defaultBackend) {
+			return usage.ResolvePricingOnCatalog(cfgCat, backend, served, requested)
+		}
+		if requested == modelName || (requested == "" && served == modelName) {
+			if cfg != nil && hasOperatorOverride(cfgCat, defaultBackend, cfg, served, requested) {
+				if cfgCat != nil {
+					return usage.ResolvePricingOnCatalog(cfgCat, defaultBackend, served, requested)
+				}
+				return usage.ResolvePricingFor(served, requested, cfg)
+			}
+			return usage.ResolvePricingRefreshed(served, requested, pricingRate)
+		}
+		if cfgCat != nil {
+			return usage.ResolvePricingOnCatalog(cfgCat, defaultBackend, served, requested)
+		}
+		if cfg != nil {
+			return usage.ResolvePricingFor(served, requested, cfg)
+		}
+		return usage.ResolvePricingOn(defaultBackend, served, requested)
+	}
+}
+
+func hasOperatorOverride(cfgCat *pricing.Catalog, backend string, cfg *config.Config, served, requested string) bool {
+	for _, candidate := range []string{served, requested} {
+		if candidate == "" {
+			continue
+		}
+		if cfgCat != nil {
+			if _, src, found := cfgCat.LookupForWithSource(backend, candidate); found && isOperatorPricingSource(src) {
+				return true
+			}
+			continue
+		}
+		if p, src := usage.PriceForWithSource(candidate, cfg); !p.Unpriced && isOperatorPricingSource(src) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOperatorPricingSource(src string) bool {
+	return src == pricing.SourceCfgOverride ||
+		src == pricing.SourceProjectFile ||
+		src == pricing.SourceUserManual
 }

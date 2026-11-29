@@ -445,3 +445,38 @@ func TestServiceDelete_CleansUpRootAndSubsessionTree(t *testing.T) {
 		t.Errorf("keepSID spend calls = %d, want 1", stKeep.Session.Calls)
 	}
 }
+
+func TestSpendStorePersistsRequestedModel(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, db := openSpendStore(t)
+
+	rec := SpendRecord{
+		EventID:        "ev-switch-1",
+		Author:         "gemini-4-carbon",
+		Model:          "gemini-4-carbon",
+		RequestedModel: "gemini-4-hydrogen",
+		Backend:        "vertex",
+		Tokens:         1_100_000,
+		InputTokens:    1_000_000,
+		OutputTokens:   100_000,
+		CostUSD:        3.0,
+	}
+	if err := s.Append(ctx, spendTestApp, spendTestUser, spendTestSID, rec); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	reopened, err := NewSpendStore(ctx, db)
+	if err != nil {
+		t.Fatalf("NewSpendStore: %v", err)
+	}
+	hist, err := reopened.History(ctx, spendTestApp, spendTestUser, spendTestSID)
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if len(hist) != 1 {
+		t.Fatalf("History len = %d, want 1", len(hist))
+	}
+	if hist[0].Model != "gemini-4-carbon" || hist[0].RequestedModel != "gemini-4-hydrogen" {
+		t.Errorf("restored row = %+v, want Model=gemini-4-carbon RequestedModel=gemini-4-hydrogen", hist[0])
+	}
+}

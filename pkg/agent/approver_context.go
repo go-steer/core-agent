@@ -183,7 +183,10 @@ type approverBill struct {
 	usage usage.TurnUsage
 }
 
-var _ permissions.ApproverContext = (*turnApprover)(nil)
+var (
+	_ permissions.ApproverContext      = (*turnApprover)(nil)
+	_ permissions.ApproverServedBiller = (*turnApprover)(nil)
+)
 
 func newTurnApprover(a *Agent) *turnApprover {
 	return &turnApprover{a: a, pending: make(map[string]permissions.ApproverCall)}
@@ -206,18 +209,28 @@ func (t *turnApprover) RecentCalls() []permissions.ApproverCall {
 // side call: it counts toward the session's spend and the ceilings, and
 // is not a measurement of the conversation.
 func (t *turnApprover) Bill(model string, meta *genai.GenerateContentResponseUsageMetadata) {
+	t.BillWithServedModel(model, "", meta)
+}
+
+// BillWithServedModel implements permissions.ApproverServedBiller,
+// pricing the approver call on servedModel (the response's echoed
+// ModelVersion) when priced and falling back to requestedModel (#1548).
+func (t *turnApprover) BillWithServedModel(requestedModel, servedModel string, meta *genai.GenerateContentResponseUsageMetadata) {
 	if meta == nil {
 		return
 	}
 	u := usage.TurnUsageFromMetadata(meta, nil)
+	billedModel, rate := t.a.resolvePrice(servedModel, requestedModel)
+	u.ModelVersion = servedModel
+	u.RequestedModel = requestedModel
 	if t.a.tracker != nil {
-		t.a.tracker.AppendSideUsage(model, u, t.a.price(model))
+		t.a.tracker.AppendSideUsage(billedModel, u, rate)
 	}
 	// And durably, so a restart does not hand the cost ceilings back
 	// the money the approver spent (#643).
 	t.mu.Lock()
 	if len(t.bills) < maxApproverAudits {
-		t.bills = append(t.bills, approverBill{model: model, usage: u})
+		t.bills = append(t.bills, approverBill{model: billedModel, usage: u})
 	}
 	t.mu.Unlock()
 }

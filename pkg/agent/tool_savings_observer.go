@@ -87,12 +87,9 @@ func (a *Agent) observeToolSavings(ev *session.Event) {
 		return
 	}
 	for i, p := range ev.Content.Parts {
-		rec, ok := extractSavingsRecord(p, a.BillingBackend())
+		rec, ok := extractSavingsRecordWith(p, a.resolvePrice)
 		if !ok {
 			continue
-		}
-		if rec.SubagentModel != "" && a.pricingCatalog != nil {
-			rec.SubagentCostUSD = a.price(rec.SubagentModel).CostUSDForTurn(rec.SubagentTurn())
 		}
 		a.tracker.AppendDigestSavings(rec)
 		var eventID string
@@ -129,7 +126,7 @@ func (a *Agent) chargeDigestSubagent(rec usage.DigestSavingsRecord) {
 }
 
 func (a *Agent) chargeDigestSubagentWithEventID(rec usage.DigestSavingsRecord, eventID string) {
-	if rec.SubagentModel == "" {
+	if rec.SubagentModel == "" && rec.SubagentRequestedModel == "" {
 		return
 	}
 	if rec.SubagentInputTokens <= 0 && rec.SubagentOutputTokens <= 0 {
@@ -143,12 +140,14 @@ func (a *Agent) chargeDigestSubagentWithEventID(rec usage.DigestSavingsRecord, e
 	// maybeEnforceCostCeiling reads these totals (#771).
 	u := rec.SubagentTurn()
 	u.EventID = eventID
+	billedModel, rate := a.resolvePrice(rec.SubagentModel, rec.SubagentRequestedModel)
+	u.RequestedModel = rec.SubagentRequestedModel
 	// Side usage (#1191): the summarizer's prompt is one tool result,
 	// not the conversation, so it must not become Last() — that would
 	// report its input as the context fill, look the window up by the
 	// small digest model, and drop the #975 pending estimate. Its cost
 	// still lands in Totals, which is what the ceilings read.
-	a.tracker.AppendSideUsage(rec.SubagentModel, u, a.price(rec.SubagentModel))
+	a.tracker.AppendSideUsage(billedModel, u, rate)
 	a.recordSubtaskUsage(rec.SubagentInputTokens, rec.SubagentOutputTokens, rec.SubagentCostUSD)
 }
 
@@ -168,6 +167,12 @@ func (a *Agent) chargeDigestSubagentWithEventID(rec usage.DigestSavingsRecord, e
 // Both accepted; unknown shapes are silently dropped so a malformed
 // sidecar can't crash the tap goroutine.
 func extractSavingsRecord(p *genai.Part, backend string) (usage.DigestSavingsRecord, bool) {
+	return extractSavingsRecordWith(p, func(served, requested string) (string, usage.Pricing) {
+		return usage.ResolvePricingOn(backend, served, requested)
+	})
+}
+
+func extractSavingsRecordWith(p *genai.Part, resolveFn func(served, requested string) (string, usage.Pricing)) (usage.DigestSavingsRecord, bool) {
 	if p == nil || p.FunctionResponse == nil {
 		return usage.DigestSavingsRecord{}, false
 	}
@@ -182,6 +187,7 @@ func extractSavingsRecord(p *genai.Part, backend string) (usage.DigestSavingsRec
 	origTokens := savingsIntField(raw, "original_tokens_est")
 	digestTokens := savingsIntField(raw, "digest_tokens_est")
 	subModel, _ := raw["subagent_model"].(string)
+	subRequested, _ := raw["subagent_requested_model"].(string)
 	subIn := savingsIntField(raw, "subagent_input_tokens")
 	subOut := savingsIntField(raw, "subagent_output_tokens")
 	subCachedIn := savingsIntField(raw, "subagent_cached_input_tokens")
@@ -193,6 +199,7 @@ func extractSavingsRecord(p *genai.Part, backend string) (usage.DigestSavingsRec
 		Path:                               path,
 		ParentTokensSaved:                  origTokens - digestTokens,
 		SubagentModel:                      subModel,
+		SubagentRequestedModel:             subRequested,
 		SubagentInputTokens:                subIn,
 		SubagentOutputTokens:               subOut,
 		SubagentCachedInputTokens:          subCachedIn,
@@ -200,7 +207,12 @@ func extractSavingsRecord(p *genai.Part, backend string) (usage.DigestSavingsRec
 		SubagentCacheCreation1hInputTokens: subCacheWrite1h,
 		SubagentThoughtsTokens:             subThoughts,
 	}
-	if subModel != "" {
+	if subModel != "" || subRequested != "" {
+		billedModel, rate := resolveFn(subModel, subRequested)
+		rec.SubagentModel = billedModel
+		if rec.SubagentRequestedModel == billedModel {
+			rec.SubagentRequestedModel = ""
+		}
 		// CostUSDForTurn, not CostUSD. CostUSD takes (in, out) and
 		// bills the whole prompt at the base input rate; this path is
 		// the session's ledger and its cost ceiling, so it has to use
@@ -208,7 +220,7 @@ func extractSavingsRecord(p *genai.Part, backend string) (usage.DigestSavingsRec
 		// (#263, #771). A sidecar from an older producer carries no
 		// buckets, which prices identically to the old behaviour —
 		// correctly, since a turn with no cache activity has none.
-		rec.SubagentCostUSD = usage.PriceOn(backend, subModel).CostUSDForTurn(rec.SubagentTurn())
+		rec.SubagentCostUSD = rate.CostUSDForTurn(rec.SubagentTurn())
 	}
 	return rec, true
 }

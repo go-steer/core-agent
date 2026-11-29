@@ -267,7 +267,7 @@ func (ad *Adapter) AttachUsage() attach.UsageInfo {
 	var overallUncachedRef float64
 	perModelUncachedRef := make(map[string]float64, len(byModel))
 	for i, t := range turns {
-		p := usage.PriceOn(t.Backend, t.Model)
+		_, p := usage.ResolvePricingOn(t.Backend, t.Model, t.RequestedModel)
 		// Thoughts go in the output argument, because the reference is
 		// the same turn with the cache turned off and not a cheaper turn:
 		// CostUSDForTurn bills them at the output rate (#927), so leaving
@@ -372,6 +372,7 @@ func turnToAttach(turnIdx int, t usage.Turn, uncachedRef float64) attach.UsageTu
 		Turn:                     turnIdx,
 		At:                       t.At,
 		Model:                    t.Model,
+		RequestedModel:           t.RequestedModel,
 		InputTokens:              int64(t.InputTokens),
 		InputTokensCached:        int64(t.CachedInputTokens),
 		InputTokensCacheWrite:    int64(t.CacheCreationInputTokens),

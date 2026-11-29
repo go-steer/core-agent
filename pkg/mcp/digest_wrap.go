@@ -70,10 +70,11 @@ func (s spanCtxToolContext) Value(key any) any           { return s.span.Value(k
 // closure supplying LLMFallback and captures the *Agent needed to
 // invoke RunSubtask in that closure's environment.
 type LLMFallbackResult struct {
-	Text                 string
-	SubagentModel        string
-	SubagentInputTokens  int
-	SubagentOutputTokens int
+	Text                   string
+	SubagentModel          string
+	SubagentRequestedModel string
+	SubagentInputTokens    int
+	SubagentOutputTokens   int
 
 	// The two cache buckets inside SubagentInputTokens. Optional in
 	// the sense that a fallback with no cache activity leaves them
@@ -334,6 +335,7 @@ func (d digestingTool) Run(ctx agent.Context, args any) (map[string]any, error) 
 	// the fallback path.
 	var (
 		fbModel        string
+		fbRequested    string
 		fbIn           int
 		fbCachedIn     int
 		fbCacheWrite   int
@@ -349,6 +351,7 @@ func (d digestingTool) Run(ctx agent.Context, args any) (map[string]any, error) 
 				return "", err
 			}
 			fbModel = r.SubagentModel
+			fbRequested = r.SubagentRequestedModel
 			fbIn = r.SubagentInputTokens
 			fbCachedIn = r.SubagentCachedInputTokens
 			fbCacheWrite = r.SubagentCacheCreationInputTokens
@@ -380,6 +383,9 @@ func (d digestingTool) Run(ctx agent.Context, args any) (map[string]any, error) 
 	// zero.
 	if res.Savings != nil && res.Method == digest.MethodLLMFallback {
 		res.Savings.SubagentModel = fbModel
+		if fbRequested != "" && fbRequested != fbModel {
+			res.Savings.SubagentRequestedModel = fbRequested
+		}
 		res.Savings.SubagentInputTokens = fbIn
 		res.Savings.SubagentCachedInputTokens = fbCachedIn
 		res.Savings.SubagentCacheCreationInputTokens = fbCacheWrite
@@ -421,6 +427,9 @@ func (d digestingTool) Run(ctx agent.Context, args any) (map[string]any, error) 
 		}
 		if res.Savings.SubagentModel != "" {
 			sv["subagent_model"] = res.Savings.SubagentModel
+			if res.Savings.SubagentRequestedModel != "" && res.Savings.SubagentRequestedModel != res.Savings.SubagentModel {
+				sv["subagent_requested_model"] = res.Savings.SubagentRequestedModel
+			}
 			sv["subagent_input_tokens"] = res.Savings.SubagentInputTokens
 			sv["subagent_output_tokens"] = res.Savings.SubagentOutputTokens
 			// Written even when zero. This sidecar is the only channel

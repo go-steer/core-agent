@@ -1574,7 +1574,6 @@ func collectFacadeTurn(
 		lastTurnText string
 		lastOutput   any
 		tap          usage.TurnTap
-		rate         = a.price(modelName)
 	)
 	for ev, err := range a.Run(WithOperatorTask(ctx, prompt), prompt) {
 		if err != nil {
@@ -1589,7 +1588,9 @@ func collectFacadeTurn(
 		collectFinalText(&sb, ev)
 		tap.Observe(ev)
 		if turnUsage, ok := tap.Commit(ev); ok {
-			tracker.AppendUsage(modelName, turnUsage, rate)
+			billedModel, rate := a.resolvePrice(turnUsage.ModelVersion, modelName)
+			turnUsage.RequestedModel = modelName
+			tracker.AppendUsage(billedModel, turnUsage, rate)
 		}
 	}
 

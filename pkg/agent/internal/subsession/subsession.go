@@ -158,11 +158,14 @@ func InLineage(ctx context.Context, name string) bool {
 type BranchInjectingService struct {
 	Inner  session.Service
 	Branch string
-	// Model, when non-empty, populates LLMResponse.ModelVersion (when
-	// the provider left it blank) and stamps CustomMetadata["model_version"]
-	// on UsageMetadata-bearing events so RebuildTrackerFromEvents can
-	// price delegated and background subagent turns under their own model
-	// after ADK database serialization (#1359).
+	// Model, when non-empty, stamps CustomMetadata["requested_model"]
+	// (the model the caller requested, #1548), populates
+	// LLMResponse.ModelVersion when the provider left it blank, and
+	// mirrors LLMResponse.ModelVersion into
+	// CustomMetadata["model_version"] on UsageMetadata-bearing events so
+	// RebuildTrackerFromEvents can resolve served-first pricing with
+	// fallback to the requested model after ADK database serialization
+	// (#1359, #1548).
 	Model string
 	// Backend, when non-empty, stamps CustomMetadata["billing_backend"]
 	// on UsageMetadata-bearing events so a subagent running on a
@@ -203,8 +206,16 @@ func (s *BranchInjectingService) AppendEvent(ctx context.Context, sess session.S
 			ev.Branch = s.Branch
 		}
 		if ev.UsageMetadata != nil {
-			if s.Model != "" && ev.ModelVersion == "" {
-				ev.ModelVersion = s.Model
+			if s.Model != "" {
+				if ev.CustomMetadata == nil {
+					ev.CustomMetadata = map[string]any{}
+				}
+				if _, exists := ev.CustomMetadata[usage.RequestedModelMetadataKey]; !exists {
+					ev.CustomMetadata[usage.RequestedModelMetadataKey] = s.Model
+				}
+				if ev.ModelVersion == "" {
+					ev.ModelVersion = s.Model
+				}
 			}
 			if ev.ModelVersion != "" {
 				if ev.CustomMetadata == nil {

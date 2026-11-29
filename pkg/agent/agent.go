@@ -1478,6 +1478,16 @@ func (a *Agent) BillingBackend() string {
 	return a.billingBackend
 }
 
+// PricingCatalog returns the per-agent pricing catalog attached via
+// WithPricingCatalog, or nil when the agent uses the process-wide
+// catalog.
+func (a *Agent) PricingCatalog() *pricing.Catalog {
+	if a == nil {
+		return nil
+	}
+	return a.pricingCatalog
+}
+
 // priceOn returns the rate for modelName on backend, consulting this agent's
 // pricingCatalog when set before falling back to usage.PriceOn.
 func (a *Agent) priceOn(backend, modelName string) usage.Pricing {
@@ -1490,6 +1500,18 @@ func (a *Agent) priceOn(backend, modelName string) usage.Pricing {
 // price returns the rate for modelName on this agent's billing backend.
 func (a *Agent) price(modelName string) usage.Pricing {
 	return a.priceOn(a.BillingBackend(), modelName)
+}
+
+// resolvePrice picks the billed model ID and rate on this agent's
+// billing backend, trying servedModel (the response's echoed
+// ModelVersion) before requestedModel while preserving operator
+// overrides over builtin exact snapshots (#1548).
+func (a *Agent) resolvePrice(servedModel, requestedModel string) (string, usage.Pricing) {
+	var cat *pricing.Catalog
+	if a != nil {
+		cat = a.pricingCatalog
+	}
+	return usage.ResolvePricingOnCatalog(cat, a.BillingBackend(), servedModel, requestedModel)
 }
 
 // SubagentNames returns the resolved tool names of the declarative
@@ -1697,6 +1719,7 @@ func (a *Agent) SetOperatorEventEmitter(f func(eventType string, payload any)) {
 				TokensOut:          last.OutputTokens,
 				CostUSD:            last.CostUSD,
 				Model:              last.Model,
+				RequestedModel:     last.RequestedModel,
 			}
 		}
 		a.emit(wire.EventUsageUpdate, update)

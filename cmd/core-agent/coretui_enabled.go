@@ -826,9 +826,11 @@ func (a *coreAgentAdapter) Run(ctx context.Context, prompt string) iter.Seq2[cor
 			}
 			if u, ok := tap.Commit(ev); ok {
 				if a.deps.Tracker != nil && a.deps.Cfg != nil {
-					pricing := usage.PriceFor(modelName, a.deps.Cfg)
-					turn := a.deps.Tracker.AppendUsage(modelName, u, pricing)
+					billedModel, pricing := usage.ResolvePricingFor(u.ModelVersion, modelName, a.deps.Cfg)
+					u.RequestedModel = modelName
+					turn := a.deps.Tracker.AppendUsage(billedModel, u, pricing)
 					te.CostUSD = turn.CostUSD
+					te.Model = turn.Model
 				}
 			}
 			if ev.Content != nil {

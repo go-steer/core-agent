@@ -179,6 +179,39 @@ func TestRenderUsage_PerModelSection(t *testing.T) {
 	}
 }
 
+func TestRenderUsage_ServedModelDiffersFromRequested(t *testing.T) {
+	t.Parallel()
+	info := UsageInfo{
+		Overall: UsageTotals{
+			Turns: 2, InputTokens: 20_000, InputTokensUncached: 20_000, OutputTokens: 1_000, CostUSD: 0.0438,
+		},
+		PerModel: map[string]UsageTotals{
+			"gemini-4-hydrogen": {Turns: 1, InputTokens: 10_000, OutputTokens: 500, CostUSD: 0.0188},
+			"gemini-4-carbon":   {Turns: 1, InputTokens: 10_000, OutputTokens: 500, CostUSD: 0.0250},
+		},
+		PerTurn: []UsageTurn{
+			{
+				Turn: 1, At: time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC),
+				Model: "gemini-4-hydrogen", InputTokens: 10_000, OutputTokens: 500, CostUSD: 0.0188,
+			},
+			{
+				Turn: 2, At: time.Date(2026, 11, 15, 10, 0, 5, 0, time.UTC),
+				Model: "gemini-4-carbon", RequestedModel: "gemini-4-hydrogen",
+				InputTokens: 10_000, OutputTokens: 500, CostUSD: 0.0250,
+			},
+		},
+	}
+	got := RenderUsage(info)
+	line1 := extractLineWith(t, got, "#1 ")
+	if strings.Contains(line1, "requested") {
+		t.Errorf("turn 1 (same model) must not show requested annotation: %q", line1)
+	}
+	line2 := extractLineWith(t, got, "#2 ")
+	if !strings.Contains(line2, "4-carbon (requested 4-hydrogen)") {
+		t.Errorf("turn 2 (switched model) missing served/requested annotation: %q", line2)
+	}
+}
+
 func TestRenderUsage_LongSessionTruncation(t *testing.T) {
 	t.Parallel()
 	// 50 turns → per-turn section caps at 20 with a "(last 20 of 50)"

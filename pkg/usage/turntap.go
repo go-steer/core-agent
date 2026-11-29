@@ -58,19 +58,30 @@ import (
 //	    stampFinalCost(turn.CostUSD)
 //	}
 type TurnTap struct {
-	last TurnUsage
+	last         TurnUsage
+	modelVersion string
 }
 
 // Observe updates the last-seen usage from ev.UsageMetadata, plus the
-// cache-write sidecar on ev.CustomMetadata. Ignores events without
-// UsageMetadata (and nil events); safe to call for every event in the
-// iterator.
+// cache-write sidecar on ev.CustomMetadata and any echoed ModelVersion.
+// Ignores events without UsageMetadata for token counts (while still
+// capturing an earlier chunk's ModelVersion when present) and nil
+// events; safe to call for every event in the iterator.
 func (t *TurnTap) Observe(ev *session.Event) {
-	if ev == nil || ev.UsageMetadata == nil {
+	if ev == nil {
+		return
+	}
+	if mv := eventModelVersion(ev); mv != "" {
+		t.modelVersion = mv
+	}
+	if ev.UsageMetadata == nil {
 		return
 	}
 	t.last = TurnUsageFromMetadata(ev.UsageMetadata, ev.CustomMetadata)
 	t.last.EventID = ev.ID
+	if t.modelVersion != "" {
+		t.last.ModelVersion = t.modelVersion
+	}
 }
 
 // Commit returns (per-turn totals, true) exactly when ev is a
@@ -81,18 +92,28 @@ func (t *TurnTap) Observe(ev *session.Event) {
 // The returned TurnUsage.EventID is the committing event's ID when it
 // has one, else the ID of the last usage-bearing chunk observed — the
 // per-turn identity the durable spend ledger keys on (#1433).
+// TurnUsage.ModelVersion carries the last non-empty ModelVersion seen
+// during this turn (#1548).
 func (t *TurnTap) Commit(ev *session.Event) (TurnUsage, bool) {
 	if ev == nil || !ev.TurnComplete {
 		return TurnUsage{}, false
 	}
+	if mv := eventModelVersion(ev); mv != "" {
+		t.modelVersion = mv
+	}
 	if t.last.InputTokens == 0 && t.last.OutputTokens == 0 {
+		t.modelVersion = ""
 		return TurnUsage{}, false
 	}
 	u := t.last
 	if ev.ID != "" {
 		u.EventID = ev.ID
 	}
+	if t.modelVersion != "" {
+		u.ModelVersion = t.modelVersion
+	}
 	t.last = TurnUsage{}
+	t.modelVersion = ""
 	return u, true
 }
 

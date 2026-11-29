@@ -91,7 +91,7 @@ func streamTurn(ctx context.Context, a *agent.Agent, m adkmodel.LLM, prompt stri
 	// Headless's -p prompt and the REPL's typed lines are the
 	// operator's own words, the auto-mode approver's task (#1175). A
 	// REPL wake turn arrives here with an empty prompt and adds none.
-	events := tapTracker(a.Run(agent.WithOperatorTask(ctx, prompt), prompt), effectiveTracker, m.Name(), pricing)
+	events := tapTrackerForAgent(a.Run(agent.WithOperatorTask(ctx, prompt), prompt), a, effectiveTracker, m.Name(), pricing)
 	if cfg.format == OutputFormatJSON || cfg.format == OutputFormatStreamJSON {
 		if err := writeJSONTurn(tapMessages(events, cfg.onMessage()), stdout, effectiveTracker, m.Name(), cfg.format); err != nil {
 			return ExitAgentError, fmt.Errorf("runner: agent run: %w", err)
@@ -115,20 +115,38 @@ func streamTurn(ctx context.Context, a *agent.Agent, m adkmodel.LLM, prompt stri
 // REPL as well as one-shot headless — replCore drives every turn
 // through streamTurn — so the stale window was the whole life of an
 // interactive session, not a single prompt. pricing stays the fallback
-// for callers with no installed catalog; see usage.PriceForRefreshed.
+// for callers with no installed catalog; see usage.ResolvePricingRefreshed.
 func tapTracker(events iter.Seq2[*session.Event, error], tracker *usage.Tracker, modelName string, pricing usage.Pricing) iter.Seq2[*session.Event, error] {
+	return tapTrackerForAgent(events, nil, tracker, modelName, pricing)
+}
+
+func tapTrackerForAgent(events iter.Seq2[*session.Event, error], a *agent.Agent, tracker *usage.Tracker, modelName string, pricing usage.Pricing) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		var tap usage.TurnTap
 		for ev, err := range events {
 			tap.Observe(ev)
 			if u, ok := tap.Commit(ev); ok && tracker != nil {
-				tracker.AppendUsage(modelName, u, usage.PriceForRefreshed(modelName, pricing))
+				billedModel, rate := resolveRunnerPricing(a, pricing, u.ModelVersion, modelName)
+				u.RequestedModel = modelName
+				tracker.AppendUsage(billedModel, u, rate)
 			}
 			if !yield(ev, err) {
 				return
 			}
 		}
 	}
+}
+
+func resolveRunnerPricing(a *agent.Agent, fallback usage.Pricing, served, requested string) (string, usage.Pricing) {
+	if fallback.Backend == "" && a != nil {
+		fallback.Backend = a.BillingBackend()
+	}
+	if a != nil {
+		if cat := a.PricingCatalog(); cat != nil {
+			return usage.ResolvePricingOnCatalog(cat, fallback.Backend, served, requested)
+		}
+	}
+	return usage.ResolvePricingRefreshed(served, requested, fallback)
 }
 
 // WriteSummary emits a one-line usage tally suitable for shell

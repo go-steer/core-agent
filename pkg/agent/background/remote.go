@@ -29,6 +29,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/agent/autonomous"
 	"github.com/go-steer/core-agent/v3/pkg/memory"
+	coretools "github.com/go-steer/core-agent/v3/pkg/tools"
 )
 
 // RemoteAgentSpawner is implemented by consumers who want the parent
@@ -246,7 +247,8 @@ func NewSpawnRemoteAgentTool(spawner RemoteAgentSpawner, mgr *Manager) (tool.Too
 			},
 			Memory: memSpec,
 		}
-		h, err := spawner.Spawn(toolCtx, spec)
+		spawnCtx := coretools.WithoutMutationLock(toolCtx)
+		h, err := spawner.Spawn(spawnCtx, spec)
 		if err != nil {
 			return spawnRemoteAgentResult{
 				Name:   args.Name,
@@ -261,7 +263,7 @@ func NewSpawnRemoteAgentTool(spawner RemoteAgentSpawner, mgr *Manager) (tool.Too
 			mgr.registerRemote(h, spec)
 		}
 		status := "running"
-		if st, err := h.Status(toolCtx); err == nil {
+		if st, err := h.Status(spawnCtx); err == nil {
 			status = st.String()
 		}
 		return spawnRemoteAgentResult{
@@ -371,7 +373,7 @@ func (m *Manager) fanInRemote(rh RemoteAgentHandle, bh *Handle, name string) {
 				kind, text = "stopped", "stopped by parent"
 			}
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
-				m.pushAlert(Alert{
+				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: text,
 					Kind: kind, Timestamp: nowOr(ev.Timestamp),
 				})
@@ -399,7 +401,7 @@ func (m *Manager) fanInRemote(rh RemoteAgentHandle, bh *Handle, name string) {
 				kind, text = "stopped", "stopped by parent"
 			}
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
-				m.pushAlert(Alert{
+				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: text,
 					Kind: kind, Timestamp: nowOr(ev.Timestamp),
 				})
@@ -413,7 +415,7 @@ func (m *Manager) fanInRemote(rh RemoteAgentHandle, bh *Handle, name string) {
 			bh.mu.Unlock()
 			finalize(StatusStopped)
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
-				m.pushAlert(Alert{
+				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: ev.Text,
 					Kind: "stopped", Timestamp: nowOr(ev.Timestamp),
 				})
@@ -461,7 +463,7 @@ func (m *Manager) finalizeClosedRemoteStream(rh RemoteAgentHandle, bh *Handle, n
 		bh.mu.Unlock()
 		finalize(StatusStopped)
 		if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
-			m.pushAlert(Alert{
+			m.pushTerminalAlert(bh, Alert{
 				From: name, Text: "stopped by parent",
 				Kind: "stopped", Timestamp: time.Now(),
 			})
@@ -490,7 +492,7 @@ func (m *Manager) finalizeClosedRemoteStream(rh RemoteAgentHandle, bh *Handle, n
 				if text == "" {
 					text = "(no detail provided)"
 				}
-				m.pushAlert(Alert{
+				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: text,
 					Kind: "completed", Timestamp: time.Now(),
 				})
@@ -504,7 +506,7 @@ func (m *Manager) finalizeClosedRemoteStream(rh RemoteAgentHandle, bh *Handle, n
 			bh.mu.Unlock()
 			finalize(StatusStopped)
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
-				m.pushAlert(Alert{
+				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: "remote subagent stopped",
 					Kind: "stopped", Timestamp: time.Now(),
 				})
@@ -521,7 +523,7 @@ func (m *Manager) finalizeClosedRemoteStream(rh RemoteAgentHandle, bh *Handle, n
 	finalize(StatusFailed)
 	if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
 		alertText := closedStreamMsg + "\n\nstop_reason: " + string(StopError) + "\n" + AbsorbDisclosure
-		m.pushAlert(Alert{
+		m.pushTerminalAlert(bh, Alert{
 			From: name, Text: alertText,
 			Kind: "failed", Timestamp: time.Now(),
 		})

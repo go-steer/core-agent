@@ -25,6 +25,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/agent/internal/subsession"
 	"github.com/go-steer/core-agent/v3/pkg/models"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
+	"github.com/go-steer/core-agent/v3/pkg/tools"
 )
 
 type queuedServiceEvent struct {
@@ -229,7 +230,7 @@ func prepareSubtaskContext(
 	maxWallclock time.Duration,
 	branch, appName, userID, sessionID string,
 ) (context.Context, *models.PriorSuccess, func()) {
-	subCtx, cancel := context.WithTimeout(ctx, maxWallclock)
+	subCtx, cancel := context.WithTimeout(tools.WithoutMutationLock(ctx), maxWallclock)
 	served := models.NewPriorSuccess()
 	subCtx = models.WithPriorSuccess(subCtx, served)
 	subCtx, flush := withSubagentSessionEvents(subCtx, branch, appName, userID, sessionID)

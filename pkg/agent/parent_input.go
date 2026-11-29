@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-steer/core-agent/v3/pkg/agent/internal/subsession"
 	"github.com/go-steer/core-agent/v3/pkg/models"
+	"github.com/go-steer/core-agent/v3/pkg/tools"
 )
 
 // SubagentAttachInput is the attach / inherit item name that appends the
@@ -176,5 +177,8 @@ func buildSubagentChildContext(toolCtx context.Context, name, request string) (c
 	// instruction and tools, so the delegation gets its own record (#1247).
 	served := models.NewPriorSuccess()
 	childCtx = models.WithPriorSuccess(childCtx, served)
+	// Strip any parent mutation-lock release hook so code inside the
+	// synchronous child cannot accidentally unlock the parent's serializer (#1563).
+	childCtx = tools.WithoutMutationLock(childCtx)
 	return childCtx, served
 }

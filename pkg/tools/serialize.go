@@ -15,6 +15,7 @@
 package tools
 
 import (
+	"context"
 	"sync"
 
 	"google.golang.org/adk/v2/agent"
@@ -128,9 +129,10 @@ func IsReadOnlyToolName(name string) bool {
 type MutationSerializer = sync.Mutex
 
 // SerializeMutating wraps every mutating tool in ts so its Run holds
-// mu for the duration — read-only tools pass through untouched and
-// keep dispatching concurrently. Wrap ALL of one agent's tools with
-// ONE serializer.
+// mu until it returns or releases it early via ReleaseMutationLock(ctx)
+// (#460, #1563); read-only tools pass through untouched and keep
+// dispatching concurrently. Wrap ALL of one agent's tools with ONE
+// serializer.
 func SerializeMutating(ts []adktool.Tool, mu *MutationSerializer) []adktool.Tool {
 	out := make([]adktool.Tool, len(ts))
 	for i, t := range ts {
@@ -140,9 +142,10 @@ func SerializeMutating(ts []adktool.Tool, mu *MutationSerializer) []adktool.Tool
 }
 
 // SerializeMutatingToolset wraps a toolset so every mutating tool it
-// yields serializes on mu. Tools resolve lazily (MCP toolsets fetch
-// on demand), so classification happens per Tools() call — which is
-// also when a server's readOnlyHint has just come off the wire.
+// yields serializes on mu (with early release via ReleaseMutationLock).
+// Tools resolve lazily (MCP toolsets fetch on demand), so classification
+// happens per Tools() call — which is also when a server's readOnlyHint
+// has just come off the wire.
 func SerializeMutatingToolset(ts adktool.Toolset, mu *MutationSerializer) adktool.Toolset {
 	if ts == nil {
 		return nil
@@ -177,11 +180,64 @@ func serializeOne(t adktool.Tool, mu *MutationSerializer) adktool.Tool {
 	return &serializedTool{inner: t, mu: mu}
 }
 
-// serializedTool holds the agent's mutation lock across Run. Same
+// serializedTool holds the agent's mutation lock across Run unless the
+// tool releases it early via ReleaseMutationLock(ctx) (#1563). Same
 // wrapping shape as gatedTool.
 type serializedTool struct {
 	inner adktool.Tool
 	mu    *MutationSerializer
+}
+
+type mutationLockReleaseKey struct{}
+
+// ReleaseMutationLock releases the per-agent mutation lock held for the
+// currently executing tool call, if any (#1563). Calling it more than
+// once, concurrently, or on a nil or unlocked context is a safe no-op;
+// the serializer's deferred unlock becomes a no-op once released.
+//
+// Tools that serialize their launch step but block afterward on work
+// that cannot touch the parent's shared working tree (such as
+// spawn_agent {wait: true} for a read-only, worktree-isolated, or
+// remote child) call this after launching and before waiting so sibling
+// calls in the same model response can proceed concurrently.
+func ReleaseMutationLock(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if release, ok := ctx.Value(mutationLockReleaseKey{}).(func()); ok && release != nil {
+		release()
+	}
+}
+
+// WithoutMutationLock returns a derived context with any active
+// mutation-lock release hook cleared, so a spawned child agent or
+// background goroutine inheriting ctx's values cannot accidentally
+// release the caller's mutation lock (#1563).
+func WithoutMutationLock(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, mutationLockReleaseKey{}, (func())(nil))
+}
+
+// releaseLockToolContext wraps an agent.Context to attach the current
+// serialized call's once-guarded unlock hook without calling
+// WithAgentContext (which ADK's toolContextWrapper rejects and returns
+// nil for). Only Value is overridden; all other agent.Context methods
+// forward directly to the embedded context.
+type releaseLockToolContext struct {
+	agent.Context
+	release func()
+}
+
+func (c releaseLockToolContext) Value(key any) any {
+	if key == (mutationLockReleaseKey{}) {
+		return c.release
+	}
+	if c.Context == nil {
+		return nil
+	}
+	return c.Context.Value(key)
 }
 
 func (st *serializedTool) Name() string         { return st.inner.Name() }
@@ -210,6 +266,14 @@ func (st *serializedTool) Run(ctx agent.Context, args any) (map[string]any, erro
 		return nil, nil
 	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
-	return rn.Run(ctx, args)
+	var unlockOnce sync.Once
+	release := func() {
+		unlockOnce.Do(st.mu.Unlock)
+	}
+	defer release()
+	runCtx := ctx
+	if ctx != nil {
+		runCtx = releaseLockToolContext{Context: ctx, release: release}
+	}
+	return rn.Run(runCtx, args)
 }

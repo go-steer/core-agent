@@ -319,9 +319,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 	// by #460's mutation serializer — each launch builds its own (#653).
 	// Checked here, under the same lock as the caps, so a burst of
 	// concurrent launches cannot all observe "no writer running".
-	writesFS := spawnWritesSharedFilesystem(rs)
-	useWorktree := writesFS && m.parallelWrites == policyWorktree
-	writesSharedFS := writesFS && !useWorktree
+	useWorktree, writesSharedFS, holdsParentLock := m.classifySpawnWriteExposure(rs)
 	warnHolder := ""
 	if writesSharedFS && m.parallelWrites != policyAllow {
 		if holder := m.runningWriterLocked(); holder != "" {
@@ -354,13 +352,14 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 	goCtx = permissions.WithSubagentSource(goCtx, rs.name)
 	goCtx = agent.WithRunningAgent(goCtx, parent)
 	handle := &Handle{
-		Name:      rs.name,
-		Branch:    branch,
-		StartedAt: time.Now(),
-		status:    StatusRunning,
-		done:      make(chan struct{}),
-		cancel:    cancel,
-		writesFS:  writesSharedFS,
+		Name:            rs.name,
+		Branch:          branch,
+		StartedAt:       time.Now(),
+		status:          StatusRunning,
+		done:            make(chan struct{}),
+		cancel:          cancel,
+		writesFS:        writesSharedFS,
+		holdsParentLock: holdsParentLock,
 	}
 	m.agents[rs.name] = handle
 	m.mu.Unlock()
@@ -563,7 +562,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		if handle.takeSyncClaim() {
 			return
 		}
-		m.pushAlert(Alert{
+		m.pushTerminalAlert(handle, Alert{
 			From:      name,
 			Text:      text,
 			Kind:      kind,
@@ -1090,13 +1089,14 @@ func mergeBudgets(defaults, spec Budgets) Budgets {
 }
 
 // contextWithoutCancel returns a context that carries ctx's values
-// but is NOT cancelled when ctx is. The goroutine keeps running even
-// if the spawn tool's caller goes away (e.g., the parent's turn
-// completes while the subagent is still working).
+// (minus any parent mutation-lock release hook, #1563) and is NOT
+// cancelled when ctx is. The goroutine keeps running even if the spawn
+// tool's caller goes away (e.g., the parent's turn completes while the
+// subagent is still working).
 //
 // Go 1.21 added context.WithoutCancel for this exact purpose.
 func contextWithoutCancel(ctx context.Context) context.Context {
-	return context.WithoutCancel(ctx)
+	return coretools.WithoutMutationLock(context.WithoutCancel(ctx))
 }
 
 func buildSpawnTools(mode agent.SubagentMode, baseTools, extraTools []tool.Tool, alertTool tool.Tool) []tool.Tool {

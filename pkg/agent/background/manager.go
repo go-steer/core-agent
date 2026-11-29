@@ -187,6 +187,14 @@ type Handle struct {
 	// holding only m.mu.
 	writesFS bool
 
+	// holdsParentLock records whether a waiting spawn_agent must retain
+	// the parent's mutation lock through awaitResult (#1563). True when
+	// writesFS is true, OR when the child can spawn in-process writer
+	// grandchildren into the parent's shared tree (holds spawn_agent
+	// under a non-worktree parallel-write policy). Set at construction,
+	// never mutated.
+	holdsParentLock bool
+
 	// worktreeDir and worktreeCleanup hold the isolated git worktree
 	// provisioned for this subagent when safety.parallel_subagent_writes
 	// is "worktree" (#653). Empty/nil when the subagent shares the
@@ -195,13 +203,14 @@ type Handle struct {
 	worktreeCleanup func()
 	cleanupOnDone   bool
 
-	mu     sync.Mutex
-	status Status
-	result *autonomous.RunResult
-	err    error
-	cancel context.CancelFunc
-	done   chan struct{}
-	sync   syncClaim
+	mu            sync.Mutex
+	status        Status
+	result        *autonomous.RunResult
+	err           error
+	cancel        context.CancelFunc
+	done          chan struct{}
+	sync          syncClaim
+	terminalAlert *Alert
 
 	// wake is the schedule event the subagent is sleeping on, zero when
 	// no wake is pending. Fed by the autonomous driver's schedule hook,
@@ -1046,32 +1055,64 @@ func (m *Manager) pushAlert(a Alert) {
 	}
 }
 
-// reclaimTerminalAlert removes any already-enqueued terminal alert
-// ("completed" | "failed" | "stopped") for name from m.alerts while
-// preserving intermediate "alert" messages and alerts from other
-// subagents in FIFO order (#1551).
-func (m *Manager) reclaimTerminalAlert(name string) {
-	if m == nil || name == "" {
+// pushTerminalAlert records a as h's terminal alert before enqueuing
+// it on m.alerts so reclaimTerminalAlert can match this exact handle's
+// alert without touching earlier or later handles that reused the same
+// name (#1551, #1563).
+func (m *Manager) pushTerminalAlert(h *Handle, a Alert) {
+	if h != nil {
+		h.mu.Lock()
+		cp := a
+		h.terminalAlert = &cp
+		h.mu.Unlock()
+	}
+	m.pushAlert(a)
+}
+
+// reclaimTerminalAlert removes h's already-enqueued terminal alert from
+// m.alerts while preserving intermediate "alert" messages, alerts from
+// other subagents, and terminal alerts belonging to earlier or later
+// handles that reused the same name (#1551, #1563). A handle that never
+// pushed a terminal alert (e.g. shouldAlert was false) reclaims nothing.
+func (m *Manager) reclaimTerminalAlert(h *Handle) {
+	if m == nil || h == nil {
 		return
 	}
+	h.mu.Lock()
+	if h.terminalAlert == nil {
+		h.mu.Unlock()
+		return
+	}
+	target := *h.terminalAlert
+	h.mu.Unlock()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var kept []Alert
+	var all []Alert
+drain:
 	for {
 		select {
 		case a := <-m.alerts:
-			if a.From == name && a.Kind != "" && a.Kind != "alert" {
-				continue
-			}
-			kept = append(kept, a)
+			all = append(all, a)
 		default:
-			for _, k := range kept {
-				select {
-				case m.alerts <- k:
-				default:
-				}
-			}
-			return
+			break drain
+		}
+	}
+	dropIdx := -1
+	for i := len(all) - 1; i >= 0; i-- {
+		a := all[i]
+		if a.From == target.From && a.Kind == target.Kind && a.Text == target.Text && a.Timestamp.Equal(target.Timestamp) {
+			dropIdx = i
+			break
+		}
+	}
+	for i, a := range all {
+		if i == dropIdx {
+			continue
+		}
+		select {
+		case m.alerts <- a:
+		default:
 		}
 	}
 }

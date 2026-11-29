@@ -413,7 +413,7 @@ type usageCache struct {
 	cached        coretui.Usage
 	costUSD       float64
 	turns         int
-	lastTurn      coretui.Usage // from Overall.PerTurn[-1]; used as fallback in LastTurn()
+	lastTurn      coretui.Usage // last non-side entry in info.PerTurn; fallback in LastTurn()
 	lastTurnCost  float64
 	lastTurnModel string // keys usage.ContextWindowSizeFor from ContextWindowSize()
 }
@@ -500,25 +500,36 @@ func (a *Adapter) applyUsageInfoLocked(info attach.UsageInfo) {
 	}
 	a.usage.costUSD = info.Overall.CostUSD
 	a.usage.turns = info.Overall.Turns
-	// Stash the last per-turn entry so LastTurn() can fall back to
-	// authoritative server-side data when the streaming-loop state
-	// is empty. In observer / LiveAgent mode the Run/Events loops
-	// may not have observed a non-partial event with UsageMetadata
-	// (see docs/digest-design.md for the shared-state pathway), so
-	// `a.lastTurn` on the Adapter stays zero even after real turns
-	// complete — the /usage snapshot always has the truth.
-	if n := len(info.PerTurn); n > 0 {
-		last := info.PerTurn[n-1]
-		a.usage.lastTurn = coretui.Usage{
+	// Stash the last non-side per-turn entry so LastTurn(),
+	// ContextWindowUsed(), and ContextWindowSize() mirror
+	// usage.Tracker.Last() and stay anchored on the parent conversation
+	// even when background subagents or other side calls land after it
+	// (#1203). Reset unconditionally when no non-side entry exists so a
+	// snapshot refresh cannot retain stale values.
+	var (
+		lastTurn      coretui.Usage
+		lastTurnCost  float64
+		lastTurnModel string
+	)
+	for i := len(info.PerTurn) - 1; i >= 0; i-- {
+		if info.PerTurn[i].Side {
+			continue
+		}
+		last := info.PerTurn[i]
+		lastTurn = coretui.Usage{
 			InputTokens:  int(last.InputTokens),
 			OutputTokens: int(last.OutputTokens),
 		}
-		a.usage.lastTurnCost = last.CostUSD
-		a.usage.lastTurnModel = last.Model
+		lastTurnCost = last.CostUSD
+		lastTurnModel = last.Model
+		break
 	}
+	a.usage.lastTurn = lastTurn
+	a.usage.lastTurnCost = lastTurnCost
+	a.usage.lastTurnModel = lastTurnModel
 }
 
-// snapshotLastTurn returns the last per-turn entry from the cached
+// snapshotLastTurn returns the last non-side per-turn entry from the cached
 // /usage snapshot, refreshing the cache when stale. Used by
 // LastTurn() as the authoritative fallback when the Run/Events
 // streaming loop hasn't populated a.lastTurn.

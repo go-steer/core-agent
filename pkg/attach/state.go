@@ -214,6 +214,11 @@ type UsageTurn struct {
 	TotalTokens              int64   `json:"total_tokens"`
 	CostUSD                  float64 `json:"cost_usd"`
 	CostUSDUncachedReference float64 `json:"cost_usd_uncached_reference,omitempty"`
+	// Side is true for a model call recorded via AppendSideUsage
+	// (subagents, subtasks, approver, digest summarizers; #1191,
+	// #1203). Consumers deriving the parent conversation's context
+	// window or last turn from PerTurn skip Side rows.
+	Side bool `json:"side,omitempty"`
 }
 
 // ContextInfo is the response shape of GET /sessions/.../context.

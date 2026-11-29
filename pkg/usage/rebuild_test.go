@@ -424,3 +424,64 @@ func TestRebuildTrackerFromEvents_ParentServedModelAndChildToolSavings(t *testin
 		t.Fatalf("CostUSD = %f, want 7.0 from defaultModel pricing", totals.CostUSD)
 	}
 }
+
+// TestRebuildTrackerFromEvents_ChildBranchesPreserveLastTurn pins #1203 on
+// the event-stream rebuild fallback: sync subagent, background subagent,
+// nested subagent, and subtask branches all replay via AppendSideUsage so
+// cumulative Totals and TotalsByModel include their spend while Tracker.Last()
+// and ContextWindowSize() remain anchored on the root conversation turn.
+func TestRebuildTrackerFromEvents_ChildBranchesPreserveLastTurn(t *testing.T) {
+	t.Parallel()
+	tracker := NewTracker()
+
+	parentTurn := mkEvent(4_000, 500, false, "claude-opus-4-6")
+
+	syncSub := mkEvent(50_000, 400, false, "")
+	syncSub.Branch = "researcher"
+	syncSub.CustomMetadata = map[string]any{ModelVersionMetadataKey: "claude-haiku-4-5"}
+
+	bgSub := mkEvent(791_000, 2_000, false, "")
+	bgSub.Branch = "bg.cluster-2"
+	bgSub.CustomMetadata = map[string]any{ModelVersionMetadataKey: "gemini-3.7-flash"}
+
+	nestedSub := mkEvent(12_000, 100, false, "")
+	nestedSub.Branch = "bg.cluster-2.deep"
+	nestedSub.CustomMetadata = map[string]any{ModelVersionMetadataKey: "claude-haiku-4-5"}
+
+	subtaskTurn := mkEvent(800, 100, false, "")
+	subtaskTurn.Branch = "sub.compact"
+	subtaskTurn.CustomMetadata = map[string]any{ModelVersionMetadataKey: "gemini-2.5-flash"}
+
+	if err := RebuildTrackerFromEvents(
+		t.Context(), tracker,
+		seqFromEvents([]*session.Event{parentTurn, syncSub, bgSub, nestedSub, subtaskTurn}),
+		"claude-opus-4-6",
+		func(string) Pricing { return Pricing{InputPerMTok: 1, OutputPerMTok: 1} },
+	); err != nil {
+		t.Fatalf("RebuildTrackerFromEvents: %v", err)
+	}
+
+	tot := tracker.Totals()
+	if tot.Turns != 5 || tot.InputTokens != 857_800 || tot.OutputTokens != 3_100 {
+		t.Errorf("Totals() = %+v, want 5 turns / 857800 in / 3100 out", tot)
+	}
+	last, ok := tracker.Last()
+	if !ok || last.Model != "claude-opus-4-6" || last.InputTokens != 4_000 {
+		t.Errorf("Last() = (%+v, %v), want root parent {claude-opus-4-6, 4000 in}", last, ok)
+	}
+	if got := tracker.ContextWindowSize(); got != ContextWindowSizeFor("claude-opus-4-6") {
+		t.Errorf("ContextWindowSize() = %d, want parent's %d", got, ContextWindowSizeFor("claude-opus-4-6"))
+	}
+	turns := tracker.All()
+	if len(turns) != 5 {
+		t.Fatalf("len(All()) = %d, want 5", len(turns))
+	}
+	if turns[0].Side {
+		t.Errorf("root turn[0].Side = true, want false")
+	}
+	for i := 1; i < len(turns); i++ {
+		if !turns[i].Side {
+			t.Errorf("child turn[%d] (%s) Side = false, want true", i, turns[i].Model)
+		}
+	}
+}

@@ -40,6 +40,10 @@ type preflightOwner struct{ _ byte }
 // agent that installed the check.
 type preflightCall struct {
 	req *adkmodel.LLMRequest
+	// model is the requesting LLM's Name(), consulted when req.Model is
+	// empty so a parent's check still prices and settles a child request
+	// under the child's model rather than falling back to the parent's.
+	model string
 	// backend is the requesting agent's billing backend; a subagent on
 	// another provider bills there, not on the checking agent's backend.
 	backend string
@@ -48,6 +52,15 @@ type preflightCall struct {
 	// carries the subagent's conversation, not the parent's. nil from a
 	// wrapper built outside agent.New.
 	owner *preflightOwner
+	// settlerTracker and registerSettler, when both non-nil, let a
+	// caller that bills usage directly to settlerTracker (such as
+	// subagent.go's billSubagentTurn) retire this exact request's
+	// preflight estimate on any ancestor Agent sharing that tracker
+	// inside the same Agent mutex critical section as the tracker append,
+	// rather than matching tracker turn counts that could collide with
+	// concurrent unscreened side appends on the same model.
+	settlerTracker  *usage.Tracker
+	registerSettler func(func(commit func()))
 }
 
 // preflightRelease ends a passed check's reservation. produced reports
@@ -100,6 +113,218 @@ func costPreflightFromContext(ctx context.Context) costPreflightCheck {
 	}
 	check, _ := ctx.Value(costPreflightContextKey{}).(costPreflightCheck)
 	return check
+}
+
+// wrapCostPreflight wraps any existing costPreflightCheck in ctx with wrap.
+// Returns ctx unchanged when ctx carries no check or wrap is nil.
+func wrapCostPreflight(ctx context.Context, wrap func(next costPreflightCheck) costPreflightCheck) context.Context {
+	if wrap == nil {
+		return ctx
+	}
+	next := costPreflightFromContext(ctx)
+	if next == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, costPreflightContextKey{}, wrap(next))
+}
+
+// SideUsageSettler pairs screened model requests made by one child or
+// autonomous agent under inherited ancestor cost-preflight checks with the
+// side-usage appends that bill those requests to a parent tracker, retiring
+// each request's preflight estimate atomically with its tracker append so
+// unrelated same-model side appends cannot consume it (#1203).
+type SideUsageSettler struct {
+	q subagentPreflightQueue
+}
+
+// AttachSideUsageSettler wraps any inherited cost-preflight check in ctx so
+// screened requests made by a (and billed to tracker as side usage) register
+// explicit per-request settlers on the returned SideUsageSettler. Returns ctx
+// unchanged and a nil settler when a, tracker, or ctx's inherited preflight
+// check is nil.
+func (a *Agent) AttachSideUsageSettler(ctx context.Context, tracker *usage.Tracker) (context.Context, *SideUsageSettler) {
+	if a == nil || tracker == nil || costPreflightFromContext(ctx) == nil {
+		return ctx, nil
+	}
+	s := &SideUsageSettler{}
+	return s.q.attach(ctx, a.preflightOwner, tracker), s
+}
+
+// AppendSideUsage records a side turn on tracker and atomically retires the
+// oldest active preflight estimate registered on s, firing tracker observers
+// only after releasing any ancestor preflight mutexes. Safe on a nil receiver
+// (falls back to tracker.AppendSideUsage).
+func (s *SideUsageSettler) AppendSideUsage(tracker *usage.Tracker, model string, u usage.TurnUsage, p usage.Pricing) usage.Turn {
+	if tracker == nil {
+		return usage.Turn{}
+	}
+	if s == nil {
+		return tracker.AppendSideUsage(model, u, p)
+	}
+	var (
+		turn   usage.Turn
+		notify func()
+	)
+	s.q.billAndSettle(func() {
+		turn, notify = tracker.AppendSideUsageDeferred(model, u, p)
+	})
+	if notify != nil {
+		notify()
+	}
+	return turn
+}
+
+// AppendUsage records a normal conversation turn on tracker and atomically
+// retires the oldest active preflight estimate registered on s, firing tracker
+// observers only after releasing any ancestor preflight mutexes. Used by the
+// fallback path where SubagentOptions.ParentTracker is nil and Inner carries
+// the parent's tracker directly. Safe on a nil receiver.
+func (s *SideUsageSettler) AppendUsage(tracker *usage.Tracker, model string, u usage.TurnUsage, p usage.Pricing) usage.Turn {
+	if tracker == nil {
+		return usage.Turn{}
+	}
+	if s == nil {
+		return tracker.AppendUsage(model, u, p)
+	}
+	var (
+		turn   usage.Turn
+		notify func()
+	)
+	s.q.billAndSettle(func() {
+		turn, notify = tracker.AppendUsageDeferred(model, u, p)
+	})
+	if notify != nil {
+		notify()
+	}
+	return turn
+}
+
+// DiscardUnbilled retires any already-released preflight entries on s whose
+// responses never reached AppendSideUsage (for example, an unbilled stream
+// aborted after release). Safe on a nil receiver.
+func (s *SideUsageSettler) DiscardUnbilled() {
+	if s == nil {
+		return
+	}
+	s.q.retireStaleReleased()
+}
+
+type subagentPreflightEntry struct {
+	settlers []func(commit func())
+	released bool
+}
+
+// subagentPreflightQueue pairs each screened model request made by one child
+// run with the ancestor preflight settler callbacks that reserved an estimate
+// for it, so AppendSideUsage appends to the parent tracker and retires only
+// its own request's estimate atomically under the ancestor's preflight mutex
+// (#1203).
+type subagentPreflightQueue struct {
+	mu      sync.Mutex
+	entries []*subagentPreflightEntry
+}
+
+func (q *subagentPreflightQueue) attach(ctx context.Context, owner *preflightOwner, tracker *usage.Tracker) context.Context {
+	if tracker == nil {
+		return ctx
+	}
+	return wrapCostPreflight(ctx, func(next costPreflightCheck) costPreflightCheck {
+		return func(call preflightCall) (preflightRelease, error) {
+			if call.registerSettler != nil || call.owner != owner {
+				return next(call)
+			}
+			// Retire any already-released entries left behind by an earlier
+			// sequential request that never triggered TurnTap.Commit before
+			// screening the new request, so neither phantom estimates nor
+			// FIFO pairing drift survive into next(call).
+			q.retireStaleReleased()
+
+			entry := &subagentPreflightEntry{}
+			call.settlerTracker = tracker
+			call.registerSettler = func(settle func(commit func())) {
+				if settle != nil {
+					entry.settlers = append(entry.settlers, settle)
+				}
+			}
+			rel, err := next(call)
+			if err != nil {
+				return nil, err
+			}
+			if len(entry.settlers) == 0 {
+				return rel, nil
+			}
+			q.mu.Lock()
+			q.entries = append(q.entries, entry)
+			q.mu.Unlock()
+			return func(produced bool) {
+				if !produced {
+					q.drop(entry)
+				} else {
+					q.mu.Lock()
+					entry.released = true
+					q.mu.Unlock()
+				}
+				if rel != nil {
+					rel(produced)
+				}
+			}, nil
+		}
+	})
+}
+
+func (q *subagentPreflightQueue) drop(target *subagentPreflightEntry) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for i, e := range q.entries {
+		if e == target {
+			q.entries = append(q.entries[:i], q.entries[i+1:]...)
+			return
+		}
+	}
+}
+
+func (q *subagentPreflightQueue) retireStaleReleased() {
+	q.mu.Lock()
+	var stale []*subagentPreflightEntry
+	kept := q.entries[:0]
+	for _, e := range q.entries {
+		if e.released {
+			stale = append(stale, e)
+		} else {
+			kept = append(kept, e)
+		}
+	}
+	q.entries = kept
+	q.mu.Unlock()
+	for _, e := range stale {
+		runPreflightSettlers(e.settlers, nil)
+	}
+}
+
+// billAndSettle pops the oldest active preflight entry and runs commit inside
+// the nested critical sections of every ancestor settler registered for that
+// request (outermost ancestor first, matching withCostPreflight's evaluation
+// order). External tracker observers must run after billAndSettle returns.
+func (q *subagentPreflightQueue) billAndSettle(commit func()) {
+	q.mu.Lock()
+	var settlers []func(commit func())
+	if len(q.entries) > 0 {
+		settlers = q.entries[0].settlers
+		q.entries = q.entries[1:]
+	}
+	q.mu.Unlock()
+	runPreflightSettlers(settlers, commit)
+}
+
+func runPreflightSettlers(settlers []func(commit func()), commit func()) {
+	run := commit
+	for i := len(settlers) - 1; i >= 0; i-- {
+		s, next := settlers[i], run
+		run = func() { s(next) }
+	}
+	if run != nil {
+		run()
+	}
 }
 
 type costPreflightError struct{ reason string }

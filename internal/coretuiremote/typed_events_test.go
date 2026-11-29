@@ -272,3 +272,45 @@ func TestTranslateTypedFrame_NilPayloadDropped(t *testing.T) {
 		}
 	}
 }
+
+// TestConsumeTypedFrame_SideAppendTotalsOnlyPreservesLiveLastTurn pins the
+// Option 1 wire flow for #1203: a totals-only usage-update frame (LastTurn
+// omitted) emitted by a background subagent updates ev.UsageUpdate totals and
+// ByModel without populating per-turn fields or disturbing the adapter's
+// cached parent LastTurn / ContextWindowUsed.
+func TestConsumeTypedFrame_SideAppendTotalsOnlyPreservesLiveLastTurn(t *testing.T) {
+	t.Parallel()
+	a := &Adapter{}
+	a.lastTurn.InputTokens = 40_000
+	a.lastTurn.OutputTokens = 300
+
+	sideFrame := attach.Frame{
+		Type: attach.EventUsageUpdate,
+		TypedData: &attach.UsageUpdate{
+			TokensInTotal:  831_000,
+			TokensOutTotal: 2_300,
+			CostUSDTotal:   0.85,
+			TurnsTotal:     2,
+			ByModel: map[string]attach.UsageByModel{
+				"claude-opus-5":    {TokensIn: 40_000, TokensOut: 300, CostUSD: 0.30, Turns: 1},
+				"gemini-3.7-flash": {TokensIn: 791_000, TokensOut: 2_000, CostUSD: 0.55, Turns: 1},
+			},
+			// LastTurn deliberately nil for side appends.
+		},
+	}
+
+	ev, ok := a.consumeTypedFrame(sideFrame)
+	if !ok {
+		t.Fatal("consumeTypedFrame returned !ok for totals-only usage-update")
+	}
+	if ev.UsageUpdate == nil || ev.UsageUpdate.CostUSDTotal != 0.85 || ev.UsageUpdate.TurnsTotal != 2 {
+		t.Errorf("UsageUpdate totals = %+v, want cost=0.85 turns=2", ev.UsageUpdate)
+	}
+	if ev.Usage != nil || ev.CostUSD != 0 || ev.Model != "" {
+		t.Errorf("totals-only frame populated per-turn fields: usage=%+v cost=%v model=%q",
+			ev.Usage, ev.CostUSD, ev.Model)
+	}
+	if got := a.ContextWindowUsed(); got != 40_000 {
+		t.Errorf("ContextWindowUsed() = %d, want parent's 40000 preserved", got)
+	}
+}

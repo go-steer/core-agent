@@ -87,8 +87,13 @@ const (
 //     child branches, or defaultModel on root events), falling back to
 //     the requested model when the echoed ModelVersion is empty or
 //     unpriced (#1548).
-//   - Subtask branches ("sub.<name>"): replayed via AppendSideUsage so
-//     Tracker.Last() remains the conversation's own turn (#1191, #1359).
+//   - Child branches (ev.Branch != ""): subtasks ("sub.<name>"),
+//     delegated subagents ("<name>"), and background subagents
+//     ("bg.<name>") replay via AppendSideUsage so Tracker.Last()
+//     remains the root conversation's own turn (#1191, #1203, #1359).
+//     Note: if a parked background child session is ever resumed directly
+//     via this event-stream fallback (all rows carry Branch != ""), its
+//     Tracker.Last() remains empty until its first post-resume turn.
 //   - pricingFor returning zero: tracker records tokens but $0.00
 //     cost for that model. Downstream cost totals reflect this;
 //     operators re-appending after a pricing refresh land the
@@ -97,12 +102,12 @@ const (
 //   - Iterator errors: early return with the error (caller decides
 //     whether to fail-open or fail-loud).
 //
-// Caller MUST invoke this BEFORE wiring tracker.SetOnAppend (which
-// happens later inside agent.New's option evaluation), otherwise
-// each rebuild AppendUsage would fire the OnAppend callback and
-// broadcast N synthetic usage-update SSE events. The
-// compose.ReproduceAgent call site respects this ordering by
-// construction.
+// Caller MUST invoke this BEFORE wiring tracker.SetOnAppend /
+// tracker.SetOnSideAppend (which happens later when an operator
+// emitter is attached), otherwise each rebuild AppendUsage /
+// AppendSideUsage would fire the callbacks and broadcast N synthetic
+// usage-update SSE events. The compose.ReproduceAgent call site
+// respects this ordering by construction.
 func RebuildTrackerFromEvents(
 	ctx context.Context,
 	t *Tracker,
@@ -194,7 +199,7 @@ func RebuildTrackerFromEventsWithResolver(
 		requested := resolveRebuildRequestedModel(ev, served, defaultModel)
 		billedModel, price := resolve(backend, served, requested)
 		u.RequestedModel = requested
-		if isSubtaskBranch(ev.Branch) {
+		if ev.Branch != "" {
 			t.AppendSideUsage(billedModel, u, price)
 		} else {
 			t.AppendUsage(billedModel, u, price)
@@ -300,10 +305,6 @@ func pricingForMatchesBackend(pricingFor func(string) Pricing, backend, served, 
 		}
 	}
 	return false
-}
-
-func isSubtaskBranch(branch string) bool {
-	return strings.HasPrefix(branch, "sub.") || strings.Contains(branch, ".sub.")
 }
 
 // replayToolSavings restores the calling session's token and dollar

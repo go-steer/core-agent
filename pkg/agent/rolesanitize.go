@@ -124,14 +124,9 @@ func (l *roleSanitizingLLM) GenerateContent(ctx context.Context, req *adkmodel.L
 	// approver, an agentic subtask, an MCP digest) is not screened.
 	// These are calls the agent needs to keep working, refusing one
 	// would cut the turn for the wrong reason, and their spend still
-	// counts toward the turn after the fact. For the approver, subtasks
-	// and digests there is a second reason: they record through
-	// AppendSideUsage, which settlement does not count, so a screened
-	// one left an estimate nothing settled and its cost was counted
-	// twice for the rest of the turn. The summarizer, the session title
-	// and /btw record through AppendUsage (recordInternalLLMUsage),
-	// which settlement does count; for them the first reason is the
-	// whole of it.
+	// counts toward the turn after the fact. Subagent calls are
+	// screened (they are not marked with AsSideCall) and settle against
+	// their own side-turn bucket in preflight settlement (#1203).
 	if check := costPreflightFromContext(ctx); check != nil && models.SideCallName(ctx) == "" {
 		return l.screened(ctx, check, req, stream)
 	}
@@ -145,18 +140,27 @@ func (l *roleSanitizingLLM) GenerateContent(ctx context.Context, req *adkmodel.L
 // never come.
 func (l *roleSanitizingLLM) screened(ctx context.Context, check costPreflightCheck, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
-		release, err := check(preflightCall{req: req, backend: l.backend, owner: l.owner})
+		release, err := check(preflightCall{req: req, model: l.Name(), backend: l.backend, owner: l.owner})
 		if err != nil {
 			yield(nil, err)
 			return
 		}
 		produced := false
+		hasTokens := false
 		if release != nil {
 			defer func() { release(produced) }()
 		}
 		for response, err := range l.inner.GenerateContent(ctx, req, stream) {
-			if err == nil && response != nil && !response.Partial && response.UsageMetadata != nil {
-				produced = true
+			if err == nil && response != nil {
+				if response.UsageMetadata != nil {
+					hasTokens = response.UsageMetadata.PromptTokenCount > 0 || response.UsageMetadata.CandidatesTokenCount > 0
+				}
+				// Match usage.TurnTap.Commit: only a consolidated
+				// TurnComplete response carrying non-zero tokens will land
+				// in a tracker and settle a preflight estimate (#1203).
+				if !response.Partial && response.TurnComplete && hasTokens {
+					produced = true
+				}
 			}
 			if !yield(response, err) {
 				return

@@ -490,13 +490,16 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 			handle.noteModelEvent(ev)
 		}))
 		// Roll background subagent turns into the parent agent's usage
-		// tracker so /usage + /stats reflect the actual session cost,
-		// not just the parent conversation. Pricing is looked up per
-		// the subagent's own model ID (may differ from parent when the
-		// manager was constructed with a cheaper flash-tier model) and
-		// on its own backend (a declared template may run on another
-		// provider), so the per-model attribution in /usage stays
-		// accurate.
+		// tracker as side usage (WithSideTracker -> AppendSideUsage,
+		// #1203) so /usage, /stats, cost ceilings, and live totals-only
+		// usage-update frames reflect the actual session cost without
+		// overwriting the parent's Tracker.Last(), context window,
+		// compaction tier, or pending #975 estimate. Pricing is looked
+		// up per the subagent's own model ID (may differ from parent
+		// when the manager was constructed with a cheaper flash-tier
+		// model) and on its own backend (a declared template may run on
+		// another provider), so the per-model attribution in /usage
+		// stays accurate.
 		//
 		// Pricing goes on whether or not the parent has a tracker
 		// (#729). The driver computes the run's cost from it, and
@@ -507,7 +510,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		// than no budget: the caller believes the delegation is bounded.
 		price := usage.PriceOn(priceBackend, priceModelID)
 		if parent.Tracker() != nil {
-			opts = append(opts, autonomous.WithTracker(parent.Tracker(), price))
+			opts = append(opts, autonomous.WithSideTracker(parent.Tracker(), price))
 		} else {
 			opts = append(opts, autonomous.WithPricing(price))
 		}

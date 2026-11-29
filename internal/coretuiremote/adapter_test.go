@@ -607,6 +607,64 @@ func TestAdapter_ContextWindow_FallsBackToPricingModel(t *testing.T) {
 	}
 }
 
+// TestAdapter_UsageSnapshotSkipsSideTurnsForLastTurnAndContextWindow pins
+// #1203 on the remote attach TUI's /usage snapshot fallback: trailing Side
+// rows (background/sync subagents, subtasks, approver) count toward
+// SessionTotals / SessionCostUSD / SessionTurns, while LastTurn(),
+// ContextWindowUsed(), and ContextWindowSize() remain anchored on the last
+// non-side parent conversation turn.
+func TestAdapter_UsageSnapshotSkipsSideTurnsForLastTurnAndContextWindow(t *testing.T) {
+	t.Parallel()
+	fs := startFakeServer(t)
+	fs.usage = attach.UsageInfo{
+		Overall: attach.UsageTotals{InputTokens: 220_000, OutputTokens: 800, Turns: 2, CostUSD: 0.42},
+		PerTurn: []attach.UsageTurn{
+			{Turn: 1, Model: "claude-opus-5", InputTokens: 40_000, OutputTokens: 300, CostUSD: 0.30, Side: false},
+			{Turn: 2, Model: "claude-haiku-4-5", InputTokens: 180_000, OutputTokens: 500, CostUSD: 0.12, Side: true},
+		},
+	}
+
+	parsed, _ := attachclient.ParseURL(fs.URL + "/sessions/s1")
+	client := attachclient.New(parsed, "", 0)
+	a := New(client, "/sessions/s1")
+
+	totals := a.SessionTotals()
+	if totals.InputTokens != 220_000 || totals.OutputTokens != 800 {
+		t.Errorf("SessionTotals = %+v, want 220000/800", totals)
+	}
+	if a.SessionCostUSD() != 0.42 || a.SessionTurns() != 2 {
+		t.Errorf("SessionCostUSD/Turns = %v/%d, want 0.42/2", a.SessionCostUSD(), a.SessionTurns())
+	}
+	last, cost := a.LastTurn()
+	if last.InputTokens != 40_000 || last.OutputTokens != 300 || cost != 0.30 {
+		t.Errorf("LastTurn = (%+v, %v), want parent turn (40000/300, 0.30)", last, cost)
+	}
+	if got := a.ContextWindowUsed(); got != 40_000 {
+		t.Errorf("ContextWindowUsed = %d, want parent's 40000", got)
+	}
+	if got := a.ContextWindowSize(); got != 1_000_000 {
+		t.Errorf("ContextWindowSize = %d, want parent claude-opus-5's 1_000_000 (not haiku's 200_000)", got)
+	}
+
+	// Refreshing to a snapshot with only Side turns (e.g. after a reset)
+	// must clear stale lastTurn* fields rather than keeping the old parent turn.
+	a.usage.mu.Lock()
+	a.applyUsageInfoLocked(attach.UsageInfo{
+		Overall: attach.UsageTotals{InputTokens: 180_000, OutputTokens: 500, Turns: 1, CostUSD: 0.12},
+		PerTurn: []attach.UsageTurn{
+			{Turn: 1, Model: "claude-haiku-4-5", InputTokens: 180_000, OutputTokens: 500, CostUSD: 0.12, Side: true},
+		},
+	})
+	a.usage.mu.Unlock()
+	cleared, clearedCost := a.LastTurn()
+	if cleared.InputTokens != 0 || cleared.OutputTokens != 0 || clearedCost != 0 {
+		t.Errorf("LastTurn after all-side refresh = (%+v, %v), want zero (stale value retained)", cleared, clearedCost)
+	}
+	if got := a.ContextWindowSize(); got != 0 {
+		t.Errorf("ContextWindowSize after all-side refresh = %d, want 0 (stale model retained)", got)
+	}
+}
+
 func TestAdapter_SlashContext_ReturnsSystemMessage(t *testing.T) {
 	t.Parallel()
 	fs := startFakeServer(t)

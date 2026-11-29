@@ -69,8 +69,9 @@ type Turn struct {
 	// Side is true for a call recorded with AppendSideUsage: one that
 	// spent money on the session's behalf without sending the
 	// conversation: the auto-mode approver (#1175), agentic_* subtask
-	// turns and digest-summarizer calls (#1191). It counts in Totals
-	// and TotalsByModel, and Last skips it.
+	// turns and digest-summarizer calls (#1191), and delegated or
+	// background subagent turns (#1203). It counts in Totals and
+	// TotalsByModel, and Last skips it.
 	Side bool
 	// Backend is the backend the turn was priced on (Pricing.Backend):
 	// "" when none was known. Re-pricing the turn must ask the same
@@ -257,10 +258,11 @@ func (t Totals) UncachedInputTokens() int {
 // Thread-safe: the agent goroutine (or run loop) calls Append; readers
 // access via Last/Totals/All.
 type Tracker struct {
-	mu        sync.Mutex
-	turns     []Turn
-	startedAt time.Time
-	onAppend  func() // optional; fired after each Append, under no lock
+	mu           sync.Mutex
+	turns        []Turn
+	startedAt    time.Time
+	onAppend     func() // optional; fired after each AppendUsage, under no lock
+	onSideAppend func() // optional; fired after each AppendSideUsage, under no lock
 	// onTurn fires after every AppendUsage AND AppendSideUsage with the
 	// stored Turn, under no lock. Unlike onAppend it is a spend
 	// observer, not a conversation-progress one: it sees side calls
@@ -352,14 +354,15 @@ type DigestSavingsTotals struct {
 // NewTracker returns a tracker with its session-start time set to now.
 func NewTracker() *Tracker { return &Tracker{startedAt: time.Now()} }
 
-// SetOnAppend registers a callback that fires after every Append call.
-// The callback runs after the lock is released, so it can safely call
-// Totals(), TotalsByModel(), or any other Tracker accessor without
-// risking a re-entrant deadlock.
+// SetOnAppend registers a callback that fires after every Append /
+// AppendUsage call (conversation turns). The callback runs after the
+// lock is released, so it can safely call Totals(), TotalsByModel(),
+// or any other Tracker accessor without risking a re-entrant deadlock.
 //
 // Used by the attach layer to push usage-update events on the SSE
-// stream as turn cost lands — each Append represents a turn whose
-// cumulative impact should reach connected operators.
+// stream with LastTurn populated as conversation turn cost lands.
+// Side calls recorded with AppendSideUsage do not fire SetOnAppend;
+// use SetOnSideAppend for totals-only live updates on side spend.
 //
 // Pass nil to unregister. Safe to set multiple times (last wins);
 // callers wiring this from the broadcaster do so on first subscriber
@@ -367,6 +370,25 @@ func NewTracker() *Tracker { return &Tracker{startedAt: time.Now()} }
 func (t *Tracker) SetOnAppend(f func()) {
 	t.mu.Lock()
 	t.onAppend = f
+	t.mu.Unlock()
+}
+
+// SetOnSideAppend registers a callback that fires after every
+// AppendSideUsage call (subagents, subtasks, approver, digest
+// summarizers; #1203). The callback runs after the lock is released, so
+// it can safely call Totals(), TotalsByModel(), or any other Tracker
+// accessor without risking a re-entrant deadlock.
+//
+// Used by the attach layer to emit totals-only usage-update events
+// (LastTurn omitted) so connected operators see live background
+// subagent spend without clobbering the parent conversation's per-turn
+// footer or context gauge. Does not fire for AppendUsage or
+// RestoreTurns.
+//
+// Pass nil to unregister. Safe to set multiple times (last wins).
+func (t *Tracker) SetOnSideAppend(f func()) {
+	t.mu.Lock()
+	t.onSideAppend = f
 	t.mu.Unlock()
 }
 
@@ -392,7 +414,7 @@ func (t *Tracker) SetOnTurn(f func(Turn)) {
 // RestoreTurns appends turns that were already billed — read back
 // from the durable spend ledger on session resume (#1433) — exactly as
 // stored: CostUSD, At, Side, EventID and the rest are kept, nothing is
-// re-priced, and neither the SetOnAppend nor the SetOnTurn callback
+// re-priced, and none of SetOnAppend, SetOnSideAppend, or SetOnTurn
 // fires. Afterwards Totals, TotalsByModel and Last read as they did on
 // the tracker the turns came from.
 func (t *Tracker) RestoreTurns(turns ...Turn) {
@@ -462,6 +484,18 @@ func (t *Tracker) Append(model string, inputTokens, outputTokens int, p Pricing)
 // The cache buckets are clamped into InputTokens — see
 // TurnUsage.Clamped for why and in what order.
 func (t *Tracker) AppendUsage(model string, u TurnUsage, p Pricing) Turn {
+	turn, notify := t.AppendUsageDeferred(model, u, p)
+	notify()
+	return turn
+}
+
+// AppendUsageDeferred records a conversation turn identically to AppendUsage
+// and returns the stored Turn alongside a notify function that invokes the
+// SetOnTurn and SetOnAppend observers. Callers that must hold another mutex
+// across the tracker append call AppendUsageDeferred under their lock, release
+// the lock, and then invoke notify() so observers never run under the caller's
+// lock (#1203).
+func (t *Tracker) AppendUsageDeferred(model string, u TurnUsage, p Pricing) (Turn, func()) {
 	turn := newTurn(model, u, p, false)
 	t.mu.Lock()
 	t.turns = append(t.turns, turn)
@@ -471,13 +505,14 @@ func (t *Tracker) AppendUsage(model string, u TurnUsage, p Pricing) Turn {
 	t.pendingContextBytes = 0
 	cb, onTurn := t.onAppend, t.onTurn
 	t.mu.Unlock()
-	if onTurn != nil {
-		onTurn(turn)
+	return turn, func() {
+		if onTurn != nil {
+			onTurn(turn)
+		}
+		if cb != nil {
+			cb()
+		}
 	}
-	if cb != nil {
-		cb()
-	}
-	return turn
 }
 
 // Last returns the most recently appended turn that is not a side
@@ -504,19 +539,37 @@ func (t *Tracker) lastLocked() (Turn, bool) {
 // the conversation: its cost counts toward Totals, TotalsByModel and so
 // the cost ceilings, but Last skips it, the #975 context estimate is
 // left alone, and the SetOnAppend callback does not fire (it would
-// re-ship the previous turn as the last one). The next AppendUsage
-// brings the totals on the wire up to date. The SetOnTurn spend
-// observer does fire: a side call is spend, and the ledger must see it.
+// re-ship the previous turn as the last one). The SetOnSideAppend
+// callback does fire so attached surfaces can push totals-only
+// usage-update frames (#1203), and the SetOnTurn spend observer fires
+// so the durable spend ledger records the turn.
 func (t *Tracker) AppendSideUsage(model string, u TurnUsage, p Pricing) Turn {
+	turn, notify := t.AppendSideUsageDeferred(model, u, p)
+	notify()
+	return turn
+}
+
+// AppendSideUsageDeferred records a side turn identically to AppendSideUsage
+// and returns the stored Turn alongside a notify function that invokes the
+// SetOnTurn and SetOnSideAppend observers. Callers that must hold another
+// mutex across the tracker append (for example, retiring an in-flight
+// preflight estimate atomically with the append) call AppendSideUsageDeferred
+// under their lock, release the lock, and then invoke notify() so observers
+// never run under the caller's lock (#1203).
+func (t *Tracker) AppendSideUsageDeferred(model string, u TurnUsage, p Pricing) (Turn, func()) {
 	turn := newTurn(model, u, p, true)
 	t.mu.Lock()
 	t.turns = append(t.turns, turn)
-	onTurn := t.onTurn
+	onTurn, onSideAppend := t.onTurn, t.onSideAppend
 	t.mu.Unlock()
-	if onTurn != nil {
-		onTurn(turn)
+	return turn, func() {
+		if onTurn != nil {
+			onTurn(turn)
+		}
+		if onSideAppend != nil {
+			onSideAppend()
+		}
 	}
-	return turn
 }
 
 // Totals returns the cumulative usage across all turns.

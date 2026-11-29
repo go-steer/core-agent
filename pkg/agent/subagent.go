@@ -118,11 +118,16 @@ type SubagentOptions struct {
 	Gate *permissions.Gate
 
 	// ParentTracker is the usage.Tracker the DELEGATING agent bills
-	// to. Every model turn the subagent takes is appended to it,
-	// priced served-first (ModelVersion before the subagent's requested
-	// model, #1548) on the subagent's own billing backend — so a
-	// delegated turn lands in /usage, in /stats, and, most importantly,
-	// under the session and per-turn cost ceilings.
+	// to. Every model turn the subagent takes is appended to it as
+	// side usage (AppendSideUsage, #1203), priced served-first
+	// (ModelVersion before the subagent's requested model, #1548) on
+	// the subagent's own billing backend — so a delegated turn lands
+	// in /usage, in /stats, and, most importantly, under the session
+	// and per-turn cost ceilings without overwriting the parent's
+	// Tracker.Last(), context window size, compaction tier, or pending
+	// #975 tool-result estimate. When Inner carries its own distinct
+	// tracker, Inner's tracker still records normal turns (AppendUsage)
+	// for its own fill.
 	//
 	// It has to be the parent's rather than Inner's, and it has to be
 	// passed in rather than read off Inner, because a subagent
@@ -356,14 +361,6 @@ func NewSubagentTool(opts SubagentOptions) (tool.Tool, error) {
 	if m := opts.Inner.Model(); m != nil {
 		innerModelName = m.Name()
 	}
-	// The parent's tracker wins; Inner's is the fallback for a
-	// consumer who called NewSubagentTool directly and wired the
-	// tracker onto the subagent instead. Both nil is the honest "no
-	// ledger anywhere" case and the roll-up is skipped.
-	billTo := opts.ParentTracker
-	if billTo == nil {
-		billTo = opts.Inner.Tracker()
-	}
 	// The subagent runs in its own session row derived from the
 	// parent's so two concurrent runners don't trip ADK's
 	// stale-session optimistic-concurrency check. Events still land
@@ -399,7 +396,7 @@ func NewSubagentTool(opts SubagentOptions) (tool.Tool, error) {
 			args.Request = reqText
 			text, lastOutput, stopReason, calls, refused, err := runSubagentInvocation(
 				toolCtx, args, opts, name, maxDepth, branch, parentService,
-				dispatched, innerAppName, innerUserID, innerModelName, billTo, parentSessionID, true,
+				dispatched, innerAppName, innerUserID, innerModelName, parentSessionID, true,
 			)
 			if err != nil {
 				return subagentTaskResult{}, err
@@ -455,7 +452,7 @@ func NewSubagentTool(opts SubagentOptions) (tool.Tool, error) {
 		args.Request = reqText
 		text, _, stopReason, calls, refused, err := runSubagentInvocation(
 			toolCtx, args, opts, name, maxDepth, branch, parentService,
-			innerAgent, innerAppName, innerUserID, innerModelName, billTo, parentSessionID, false,
+			innerAgent, innerAppName, innerUserID, innerModelName, parentSessionID, false,
 		)
 		if err != nil {
 			return subagentResult{}, err
@@ -548,7 +545,6 @@ func runSubagentInvocation(
 	innerAppName string,
 	innerUserID string,
 	innerModelName string,
-	billTo *usage.Tracker,
 	parentSessionID string,
 	skipFinishTask bool,
 ) (text string, lastOutput any, stopReason string, calls toolcalls.Recorder, refused string, err error) {
@@ -682,12 +678,21 @@ func runSubagentInvocation(
 	}
 
 	var (
-		turns   int
-		budget  = subagentCostBook{price: opts.Inner.price(innerModelName)}
-		history requestUsageHistory
+		turns    int
+		budget   = subagentCostBook{price: opts.Inner.price(innerModelName)}
+		history  requestUsageHistory
+		settlers *SideUsageSettler
 	)
 	if opts.Budgets.MaxCostUSD > 0 {
 		runCtx = attachSubagentCostPreflight(runCtx, opts, innerModelName, &budget, &history, finalGate)
+	}
+	if innerModelName != "" {
+		billTracker := opts.ParentTracker
+		if billTracker == nil {
+			billTracker = opts.Inner.Tracker()
+		}
+		runCtx, settlers = opts.Inner.AttachSideUsageSettler(runCtx, billTracker)
+		defer settlers.DiscardUnbilled()
 	}
 	var childPark *childConfirmationPark
 	for ev, err := range runFn(runCtx, innerUserID, subagentSessionID, msg, adkagent.RunConfig{
@@ -730,9 +735,7 @@ func runSubagentInvocation(
 		turns++
 		billedModel, turnPrice := opts.Inner.resolvePrice(u.ModelVersion, innerModelName)
 		u.RequestedModel = innerModelName
-		if billTo != nil && billedModel != "" {
-			billTo.AppendUsage(billedModel, u, turnPrice)
-		}
+		billSubagentTurn(opts.ParentTracker, opts.Inner.Tracker(), settlers, billedModel, u, turnPrice)
 		// Priced whether or not there is a tracker: a cost cap is a
 		// safety limit, and it has to hold for a host that wired no
 		// ledger just as much as for one that did.
@@ -799,6 +802,38 @@ func runSubagentInvocation(
 	return sb.String(), lastOutput, stopReason, calls, "", nil
 }
 
+// billSubagentTurn records one delegated subagent turn's spend.
+// Billing to parentTracker goes through settlers.AppendSideUsage (which uses
+// AppendSideUsageDeferred + atomic ancestor preflight settlement and invokes
+// tracker observers only after releasing ancestor preflight mutexes) so
+// totals, cost ceilings, the spend ledger, and totals-only usage-update frames
+// include the turn while the parent's Last(), context window, compaction tier,
+// and pending #975 estimate stay anchored on the parent conversation (#1203).
+// When innerTracker is a distinct tracker belonging to the subagent itself, it
+// records a normal turn via AppendUsage for the subagent's own context-fill
+// accounting.
+func billSubagentTurn(
+	parentTracker, innerTracker *usage.Tracker,
+	settlers *SideUsageSettler,
+	model string,
+	u usage.TurnUsage,
+	p usage.Pricing,
+) {
+	if model == "" {
+		return
+	}
+	if parentTracker != nil {
+		settlers.AppendSideUsage(parentTracker, model, u, p)
+	}
+	if innerTracker != nil && innerTracker != parentTracker {
+		if parentTracker == nil {
+			settlers.AppendUsage(innerTracker, model, u, p)
+		} else {
+			innerTracker.AppendUsage(model, u, p)
+		}
+	}
+}
+
 type subagentCostBook struct {
 	mu          sync.Mutex
 	price       usage.Pricing
@@ -828,6 +863,8 @@ func attachSubagentCostPreflight(
 			reqHistory = nil
 			if call.req != nil && call.req.Model != "" {
 				reqModel = call.req.Model
+			} else if call.model != "" {
+				reqModel = call.model
 			}
 			reqPrice = opts.Inner.priceOn(call.backend, reqModel)
 		}

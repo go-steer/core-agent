@@ -124,8 +124,16 @@ type costCeilingError struct {
 }
 
 type costPreflightEstimate struct {
+	id       uint64
+	model    string
+	side     bool
+	usd      float64
+	explicit bool
+}
+
+type preflightTurnKey struct {
 	model string
-	usd   float64
+	side  bool
 }
 
 func (e *costCeilingError) Error() string { return e.reason }
@@ -596,6 +604,8 @@ func (a *Agent) preflightTurnRequest(call preflightCall, gen uint64) (preflightR
 	modelName := a.modelName
 	if req != nil && req.Model != "" {
 		modelName = req.Model
+	} else if call.model != "" {
+		modelName = call.model
 	}
 	// Priced on the requesting model's backend, not a's: this check also
 	// screens subagents' requests, and one on another provider bills there.
@@ -605,9 +615,11 @@ func (a *Agent) preflightTurnRequest(call preflightCall, gen uint64) (preflightR
 		return nil, nil
 	}
 	// This agent's measured conversation describes only its own
-	// requests; a subagent's carries its own context.
+	// requests; a subagent's carries its own context and settles into
+	// the parent tracker as a side turn (#1203).
+	isChild := a.preflightOwner != nil && call.owner != a.preflightOwner
 	var history *usage.Tracker
-	if call.owner == a.preflightOwner {
+	if !isChild {
 		history = a.tracker
 	}
 	inputCost, err := estimateInputCost(req, modelName, history, nil, price)
@@ -616,12 +628,6 @@ func (a *Agent) preflightTurnRequest(call preflightCall, gen uint64) (preflightR
 		reason := fmt.Sprintf("per-turn cost ceiling cannot be estimated safely: %s. The request was refused before it was sent. "+turnCutNoNextTurn, err)
 		return nil, a.tripCostCeilingBeforeRequest(gen, turnCost, 0, ceiling.MaxTurnUSD, reason)
 	}
-	turns := a.tracker.All()
-	turnCost := trackerTurnCost(turns) - turnStart
-	if turnCost < 0 {
-		turnCost = 0
-	}
-	modelTurns := trackerModelTurnCounts(turns)
 	if a.testPreflightBeforeReserve != nil {
 		a.testPreflightBeforeReserve()
 	}
@@ -639,6 +645,17 @@ func (a *Agent) preflightTurnRequest(call preflightCall, gen uint64) (preflightR
 		a.mu.Unlock()
 		return nil, nil
 	}
+	// Snapshot tracker turns inside a.mu so the spend total and
+	// turnPreflightEstimates are read as one consistent state with
+	// billSubagentTurn's atomic AppendSideUsageDeferred + settle.
+	// Lock order is strictly a.mu -> tracker.mu; tracker.All() never
+	// runs callbacks or acquires any Agent lock (#1203).
+	turns := a.tracker.All()
+	turnCost := trackerTurnCost(turns) - a.turnStartCost
+	if turnCost < 0 {
+		turnCost = 0
+	}
+	modelTurns := trackerModelTurnCounts(turns)
 	a.settlePreflightEstimates(modelTurns)
 	pendingEstimate := 0.0
 	for _, estimate := range a.turnPreflightEstimates {
@@ -647,28 +664,12 @@ func (a *Agent) preflightTurnRequest(call preflightCall, gen uint64) (preflightR
 	reservedUSD := a.turnPreflightReservedUSD
 	projected := turnCost + pendingEstimate + reservedUSD + inputCost
 	if projected < ceiling.MaxTurnUSD {
-		a.turnPreflightReservedUSD += inputCost
+		release, settle := a.reservePreflightEstimateLocked(call, modelName, isChild, inputCost, live)
 		a.mu.Unlock()
-		var once sync.Once
-		return func(produced bool) {
-			once.Do(func() {
-				a.mu.Lock()
-				defer a.mu.Unlock()
-				if !live() {
-					return // the books it reserved in were reset with its turn
-				}
-				a.turnPreflightReservedUSD -= inputCost
-				if a.turnPreflightReservedUSD < 0 {
-					a.turnPreflightReservedUSD = 0
-				}
-				// Kept only for a request whose usage is on its way to
-				// the tracker; settlement retires it when that usage
-				// lands. Anything else would never be settled.
-				if produced {
-					a.turnPreflightEstimates = append(a.turnPreflightEstimates, costPreflightEstimate{model: modelName, usd: inputCost})
-				}
-			})
-		}, nil
+		if settle != nil {
+			call.registerSettler(settle)
+		}
+		return release, nil
 	}
 	a.mu.Unlock()
 	reason := fmt.Sprintf(
@@ -676,6 +677,102 @@ func (a *Agent) preflightTurnRequest(call preflightCall, gen uint64) (preflightR
 		turnCost, pendingEstimate, reservedUSD, inputCost, projected, ceiling.MaxTurnUSD,
 	)
 	return nil, a.tripCostCeilingBeforeRequest(gen, turnCost, inputCost, ceiling.MaxTurnUSD, reason)
+}
+
+// reservePreflightEstimateLocked records an in-flight preflight reservation
+// under a.mu and returns the release closure plus (when the caller supplies
+// per-request settlement for a.tracker) an explicit settle closure that runs
+// the caller's tracker append (commit) and retires this request's estimate
+// atomically under a.mu.
+func (a *Agent) reservePreflightEstimateLocked(
+	call preflightCall,
+	modelName string,
+	isChild bool,
+	inputCost float64,
+	live func() bool,
+) (preflightRelease, func(commit func())) {
+	key := preflightTurnKey{model: modelName, side: isChild}
+	explicit := call.registerSettler != nil && call.settlerTracker == a.tracker
+	var estID uint64
+	if explicit {
+		a.nextPreflightEstimateID++
+		estID = a.nextPreflightEstimateID
+	} else {
+		if a.turnPreflightInFlight == nil {
+			a.turnPreflightInFlight = make(map[preflightTurnKey]int)
+		}
+		a.turnPreflightInFlight[key]++
+	}
+	a.turnPreflightReservedUSD += inputCost
+	reserved := true
+	settled := false
+
+	var settle func(commit func())
+	if explicit {
+		settle = func(commit func()) {
+			a.mu.Lock()
+			if commit != nil {
+				commit()
+			}
+			if !settled && live() {
+				settled = true
+				if reserved {
+					reserved = false
+					a.subtractPreflightReservedLocked(inputCost)
+				} else {
+					a.removePreflightEstimateLocked(estID)
+				}
+			}
+			a.mu.Unlock()
+		}
+	}
+
+	var once sync.Once
+	release := func(produced bool) {
+		once.Do(func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if !live() {
+				return // the books it reserved in were reset with its turn
+			}
+			if reserved {
+				reserved = false
+				a.subtractPreflightReservedLocked(inputCost)
+			}
+			if !explicit && a.turnPreflightInFlight[key] > 0 {
+				a.turnPreflightInFlight[key]--
+			}
+			// Kept only for a request whose usage is on its way to
+			// the tracker; settlement retires it when that usage
+			// lands. Anything else would never be settled.
+			if produced && !settled {
+				a.turnPreflightEstimates = append(a.turnPreflightEstimates, costPreflightEstimate{
+					id:       estID,
+					model:    modelName,
+					side:     isChild,
+					usd:      inputCost,
+					explicit: explicit,
+				})
+			}
+		})
+	}
+	return release, settle
+}
+
+func (a *Agent) subtractPreflightReservedLocked(inputCost float64) {
+	a.turnPreflightReservedUSD -= inputCost
+	if a.turnPreflightReservedUSD < 0 {
+		a.turnPreflightReservedUSD = 0
+	}
+}
+
+func (a *Agent) removePreflightEstimateLocked(id uint64) {
+	for i, est := range a.turnPreflightEstimates {
+		if est.id == id {
+			a.turnPreflightEstimates = append(a.turnPreflightEstimates[:i], a.turnPreflightEstimates[i+1:]...)
+			return
+		}
+	}
 }
 
 func trackerTurnCost(turns []usage.Turn) float64 {
@@ -686,36 +783,42 @@ func trackerTurnCost(turns []usage.Turn) float64 {
 	return cost
 }
 
-func trackerModelTurnCounts(turns []usage.Turn) map[string]int {
-	counts := make(map[string]int)
+func trackerModelTurnCounts(turns []usage.Turn) map[preflightTurnKey]int {
+	counts := make(map[preflightTurnKey]int)
 	for _, turn := range turns {
-		if !turn.Side {
-			// Preflight estimates are tagged with the requested model
-			// (before the response arrives), so count completed turns
-			// under RequestedModel when the server echoed a different
-			// served ModelVersion (#1548). Otherwise every call whose
-			// ModelVersion differs from the requested alias would leave
-			// its preflight estimate permanently unsettled.
-			key := turn.RequestedModel
-			if key == "" {
-				key = turn.Model
-			}
-			counts[key]++
+		// Preflight estimates are tagged with the requested model
+		// (before the response arrives), so count completed turns
+		// under RequestedModel when the server echoed a different
+		// served ModelVersion (#1548). Otherwise every call whose
+		// ModelVersion differs from the requested alias would leave
+		// its preflight estimate permanently unsettled.
+		modelKey := turn.RequestedModel
+		if modelKey == "" {
+			modelKey = turn.Model
 		}
+		counts[preflightTurnKey{model: modelKey, side: turn.Side}]++
 	}
 	return counts
 }
 
 // settlePreflightEstimates drops estimates for completed model calls once
-// their usage appears in the tracker. It matches the newest estimates first
-// because tracker appends can interleave with older, harness-settled calls.
-func (a *Agent) settlePreflightEstimates(modelTurns map[string]int) {
+// their usage appears in the tracker. Explicit estimates (registered by
+// subagent.go per request) are retired only by their own request's settler
+// callback, never by tracker turn counts, so an unrelated concurrent side
+// append on the same model cannot consume them. Non-explicit estimates match
+// newest first against their (model, side) bucket (#1203).
+func (a *Agent) settlePreflightEstimates(modelTurns map[preflightTurnKey]int) {
 	remaining := make([]costPreflightEstimate, 0, len(a.turnPreflightEstimates))
 	for i := len(a.turnPreflightEstimates) - 1; i >= 0; i-- {
 		estimate := a.turnPreflightEstimates[i]
-		settled := modelTurns[estimate.model] - a.turnPreflightBaseTurns[estimate.model]
-		if settled > a.turnPreflightSettled[estimate.model] {
-			a.turnPreflightSettled[estimate.model]++
+		if estimate.explicit {
+			remaining = append(remaining, estimate)
+			continue
+		}
+		key := preflightTurnKey{model: estimate.model, side: estimate.side}
+		settled := modelTurns[key] - a.turnPreflightBaseTurns[key]
+		if settled > a.turnPreflightSettled[key] {
+			a.turnPreflightSettled[key]++
 			continue
 		}
 		remaining = append(remaining, estimate)
@@ -724,6 +827,31 @@ func (a *Agent) settlePreflightEstimates(modelTurns map[string]int) {
 		remaining[i], remaining[j] = remaining[j], remaining[i]
 	}
 	a.turnPreflightEstimates = remaining
+	a.advanceUnscreenedPreflightWatermark(modelTurns)
+}
+
+// advanceUnscreenedPreflightWatermark consumes settled turns in buckets with
+// no pending non-explicit estimates and no in-flight screened call, preventing
+// earlier unscreened calls (approver, subtask, digest, summarizer) from
+// banking credit that could prematurely retire a later screened request's
+// estimate. Keyed per preflightTurnKey so an open parent LLM iterator during
+// ADK's handleFunctionCalls (side=false) does not block advancing child
+// side-call buckets (side=true).
+func (a *Agent) advanceUnscreenedPreflightWatermark(modelTurns map[preflightTurnKey]int) {
+	hasPending := make(map[preflightTurnKey]bool, len(a.turnPreflightEstimates))
+	for _, est := range a.turnPreflightEstimates {
+		if !est.explicit {
+			hasPending[preflightTurnKey{model: est.model, side: est.side}] = true
+		}
+	}
+	for key, count := range modelTurns {
+		if hasPending[key] || a.turnPreflightInFlight[key] > 0 {
+			continue
+		}
+		if delta := count - a.turnPreflightBaseTurns[key]; delta > a.turnPreflightSettled[key] {
+			a.turnPreflightSettled[key] = delta
+		}
+	}
 }
 
 // tripCostCeilingBeforeRequest trips the per-turn ceiling for a request
@@ -794,15 +922,16 @@ func (a *Agent) snapshotTurnStartCost() {
 	if a == nil || a.tracker == nil || !a.CostCeilingLimits().active() {
 		return
 	}
+	a.mu.Lock()
 	turns := a.tracker.All()
 	cost := trackerTurnCost(turns)
-	a.mu.Lock()
 	a.turnStartCost = cost
 	a.turnStartCostSet = true
 	a.turnPreflightReservedUSD = 0
+	a.turnPreflightInFlight = make(map[preflightTurnKey]int)
 	a.turnPreflightEstimates = nil
 	a.turnPreflightBaseTurns = trackerModelTurnCounts(turns)
-	a.turnPreflightSettled = make(map[string]int)
+	a.turnPreflightSettled = make(map[preflightTurnKey]int)
 	if !a.turnCeilingTripped {
 		a.turnCeilingStreak = 0
 	}

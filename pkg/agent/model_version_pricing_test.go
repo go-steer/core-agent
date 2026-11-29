@@ -488,13 +488,18 @@ func TestTrackerModelTurnCounts_KeysOnRequestedModelWhenServedDiffers(t *testing
 		{Model: "gemini-4-carbon", RequestedModel: "gemini-4-hydrogen", Side: true},
 	}
 	counts := trackerModelTurnCounts(turns)
-	if counts["claude-opus-4-6"] != 2 {
-		t.Errorf("counts[claude-opus-4-6] = %d, want 2 (got %v)", counts["claude-opus-4-6"], counts)
+	if got := counts[preflightTurnKey{model: "claude-opus-4-6"}]; got != 2 {
+		t.Errorf("counts[{claude-opus-4-6, false}] = %d, want 2 (got %v)", got, counts)
 	}
-	if counts["gemini-4-hydrogen"] != 2 {
-		t.Errorf("counts[gemini-4-hydrogen] = %d, want 2 (got %v)", counts["gemini-4-hydrogen"], counts)
+	if got := counts[preflightTurnKey{model: "gemini-4-hydrogen"}]; got != 2 {
+		t.Errorf("counts[{gemini-4-hydrogen, false}] = %d, want 2 (got %v)", got, counts)
 	}
-	if counts["claude-opus-4-6-20260205"] != 0 || counts["gemini-4-carbon"] != 0 {
+	if got := counts[preflightTurnKey{model: "gemini-4-hydrogen", side: true}]; got != 1 {
+		t.Errorf("counts[{gemini-4-hydrogen, true}] = %d, want 1 (got %v)", got, counts)
+	}
+	if counts[preflightTurnKey{model: "claude-opus-4-6-20260205"}] != 0 ||
+		counts[preflightTurnKey{model: "gemini-4-carbon"}] != 0 ||
+		counts[preflightTurnKey{model: "gemini-4-carbon", side: true}] != 0 {
 		t.Errorf("served model keys must not accumulate separate preflight counts: %v", counts)
 	}
 }
@@ -614,7 +619,7 @@ func TestCostCeiling_PreflightSettlesWhenServedModelDiffersFromRequested(t *test
 	}
 	a.mu.Lock()
 	remaining := len(a.turnPreflightEstimates)
-	settled := a.turnPreflightSettled[requested]
+	settled := a.turnPreflightSettled[preflightTurnKey{model: requested}]
 	a.mu.Unlock()
 	if settled != 3 || remaining > 1 {
 		t.Errorf("preflight settlement = (settled=%d, remaining=%d), want settled=3 remaining<=1", settled, remaining)

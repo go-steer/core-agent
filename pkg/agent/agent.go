@@ -1656,9 +1656,13 @@ func (a *Agent) Inner() adkagent.Agent {
 // one transport's name into the frozen core surface).
 //
 // When a tracker is wired via WithUsageTracker, this
-// also installs (or clears) a tracker.SetOnAppend callback that
-// emits a usage-update event with cumulative + per-model totals
-// after every Append. That's what carries the "running cost" the
+// also installs (or clears) tracker.SetOnAppend and
+// tracker.SetOnSideAppend callbacks that emit usage-update events with
+// cumulative + per-model totals. Conversation turns (AppendUsage)
+// include LastTurn; side calls (AppendSideUsage — subagents, subtasks,
+// approver, digest summarizers) omit LastTurn so attached surfaces
+// update live session spend without clobbering the per-turn footer or
+// context gauge (#1203). That's what carries the "running cost" the
 // spec describes for the usage-update event type — the
 // turn-complete event reports 0 for cost because the agent itself
 // has no pricing reference (pricing lives in the harness).
@@ -1684,33 +1688,45 @@ func (a *Agent) SetOperatorEventEmitter(f func(eventType string, payload any)) {
 	}
 	if f == nil {
 		a.tracker.SetOnAppend(nil)
+		a.tracker.SetOnSideAppend(nil)
 		return
 	}
 	a.tracker.SetOnAppend(func() {
-		totals := a.tracker.Totals()
-		update := wire.UsageUpdate{
-			TokensInTotal:  totals.InputTokens,
-			TokensOutTotal: totals.OutputTokens,
-			CostUSDTotal:   totals.CostUSD,
-			TurnsTotal:     totals.Turns,
-		}
-		if byModel := a.tracker.TotalsByModel(); len(byModel) > 0 {
-			update.ByModel = make(map[string]wire.UsageByModel, len(byModel))
-			for model, t := range byModel {
-				update.ByModel[model] = wire.UsageByModel{
-					TokensIn:  t.InputTokens,
-					TokensOut: t.OutputTokens,
-					CostUSD:   t.CostUSD,
-					Turns:     t.Turns,
-				}
+		a.emitUsageUpdate(true)
+	})
+	a.tracker.SetOnSideAppend(func() {
+		a.emitUsageUpdate(false)
+	})
+}
+
+func (a *Agent) emitUsageUpdate(includeLastTurn bool) {
+	totals := a.tracker.Totals()
+	update := wire.UsageUpdate{
+		TokensInTotal:  totals.InputTokens,
+		TokensOutTotal: totals.OutputTokens,
+		CostUSDTotal:   totals.CostUSD,
+		TurnsTotal:     totals.Turns,
+	}
+	if byModel := a.tracker.TotalsByModel(); len(byModel) > 0 {
+		update.ByModel = make(map[string]wire.UsageByModel, len(byModel))
+		for model, t := range byModel {
+			update.ByModel[model] = wire.UsageByModel{
+				TokensIn:  t.InputTokens,
+				TokensOut: t.OutputTokens,
+				CostUSD:   t.CostUSD,
+				Turns:     t.Turns,
 			}
 		}
-		// The onAppend callback fires after tracker.Append lands the
-		// turn, so Last() gives the just-committed record. Ship it
-		// inline as LastTurn so remote surfaces can render authoritative
-		// per-turn cost (with cache discount + operator pricing
-		// overrides applied server-side) without the client having to
-		// duplicate the pricing catalog lookup.
+	}
+	// The onAppend callback fires after tracker.AppendUsage lands a
+	// conversation turn, so Last() gives the just-committed record.
+	// Ship it inline as LastTurn so remote surfaces can render
+	// authoritative per-turn cost (with cache discount + operator
+	// pricing overrides applied server-side) without duplicating the
+	// pricing catalog lookup. Side appends (onSideAppend) omit
+	// LastTurn so totals tick live without replacing the conversation's
+	// last turn on attached surfaces (#1203).
+	if includeLastTurn {
 		if last, ok := a.tracker.Last(); ok {
 			update.LastTurn = &wire.UsageLastTurn{
 				TokensIn:           last.InputTokens,
@@ -1722,8 +1738,8 @@ func (a *Agent) SetOperatorEventEmitter(f func(eventType string, payload any)) {
 				RequestedModel:     last.RequestedModel,
 			}
 		}
-		a.emit(wire.EventUsageUpdate, update)
-	})
+	}
+	a.emit(wire.EventUsageUpdate, update)
 }
 
 // emit pushes one typed operator event to the installed emitter.

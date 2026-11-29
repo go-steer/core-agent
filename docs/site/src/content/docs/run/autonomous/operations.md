@@ -82,7 +82,7 @@ This is what `pkg/agent/background` uses for a bounded delegation; see [Subagent
 |---|---|
 | `WithMaxTurns(n)` | Number of `agent.Run` invocations. Default 50. |
 | `WithMaxTokens(in, out)` | Cumulative input / output token totals across all turns. |
-| `WithMaxCost(usd)` | Cumulative dollar cost. Requires `WithPricing` or `WithTracker`. |
+| `WithMaxCost(usd)` | Cumulative dollar cost. Requires `WithPricing`, `WithTracker`, or `WithSideTracker`. |
 | `WithMaxWallclock(d)` | Total wall-clock duration. |
 | `WithPerTurnTimeout(d)` | Per-turn `context.WithTimeout`; one rogue turn can't stall the run. |
 

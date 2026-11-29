@@ -15,10 +15,13 @@ Run them before every push. Not before every commit — before every push.
 ## The sweep
 
 **Run everything in `dev/ci/presubmits/` except the two `e2e-*` scripts.**
-That is the whole rule, and it is simpler than the conditional table you
-might expect because CI has no conditional table either: of the eighteen
-scripts, sixteen run on every pull request and only `e2e-real-provider` and
-`e2e-recipe-gke-troubleshoot-agent` are gated on credentials.
+That is the whole rule for the local sweep, and it stays simpler than
+maintaining a conditional table: every non-`e2e-*` script runs without
+credentials on CI's full Go route (ordinary non-Go PRs take `ci.yml`'s fast
+path and skip the heavy Go build/test/lint/vuln steps, while `CHANGELOG.md`-only
+PRs still enable `go-toolchain` for apidiff and changelog invariant checks),
+and only `e2e-real-provider` and `e2e-recipe-gke-troubleshoot-agent` are gated
+on live credentials or a cluster.
 
 ```bash
 for s in dev/ci/presubmits/*; do
@@ -45,15 +48,16 @@ then `dev/ci/presubmits/vet`, and so on. Run from outside any git work tree,
 each script checks the tree it lives in, so an absolute path into another
 working copy works too.
 
-Three of them are the ones most often wrongly assumed to be conditional:
+Several of them are the ones most often wrongly assumed to be conditional:
 
-- **`examples-smoke`** is unconditional in the required `test` job (#852). A
-  `pkg/` API change that an example consumes turns it red without anything
-  under `examples/` being touched — exactly the case a paths filter would
-  miss, which is why it does not have one.
-- **`verify-gke-drill`** is the *offline* check. It runs on every PR as "GKE
-  drill (offline)" and needs no cluster and no credentials. The scripts that
-  need a live cluster are the `e2e-*` pair.
+- **`examples-smoke`** runs unconditionally on the full Go route in the
+  required `test` job without live credentials (#852). A `pkg/` API change
+  that an example consumes turns it red without anything under `examples/`
+  being touched — exactly the case a paths filter would miss, which is why it
+  does not have one.
+- **`verify-gke-drill`** is the *offline* check. It runs on the full Go route
+  as "GKE drill (offline)" and needs no cluster and no credentials. The
+  scripts that need a live cluster are the `e2e-*` pair.
 - **`verify-docs-lint`** and **`verify-version-fallback`** live in their own
   workflows with **no** `paths:` filter, running fast on every PR even when
   `ci.yml` takes its non-Go fast path.

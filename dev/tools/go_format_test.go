@@ -358,3 +358,181 @@ func TestGoFormat_FailsLoudlyWhenGitLsFilesFails(t *testing.T) {
 		t.Errorf("run_on_go_files under || returned rc=%q, want \"128\" (stderr: %s)", out, stderr)
 	}
 }
+
+// TestGoFormat_IgnoresGitPathspecEnvOverrides verifies that ambient Git
+// pathspec mode overrides (GIT_LITERAL_PATHSPECS, GIT_NOGLOB_PATHSPECS,
+// GIT_GLOB_PATHSPECS, GIT_ICASE_PATHSPECS) cannot suppress '*.go' matching
+// or break git ls-files when running verify-go-format / fix-go-format.
+func TestGoFormat_IgnoresGitPathspecEnvOverrides(t *testing.T) {
+	t.Parallel()
+
+	const badSrc = "package main\nfunc   bad(  ){}\n"
+	const goodSrc = "package main\n\nfunc bad() {}\n"
+
+	cases := []struct {
+		name     string
+		extraEnv []string
+	}{
+		{
+			name:     "literal_pathspecs",
+			extraEnv: []string{"GIT_LITERAL_PATHSPECS=1"},
+		},
+		{
+			name:     "noglob_pathspecs",
+			extraEnv: []string{"GIT_NOGLOB_PATHSPECS=1"},
+		},
+		{
+			name:     "glob_pathspecs",
+			extraEnv: []string{"GIT_GLOB_PATHSPECS=1"},
+		},
+		{
+			name:     "conflicting_glob_and_noglob",
+			extraEnv: []string{"GIT_GLOB_PATHSPECS=1", "GIT_NOGLOB_PATHSPECS=1"},
+		},
+		{
+			name:     "icase_pathspecs",
+			extraEnv: []string{"GIT_ICASE_PATHSPECS=1"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			repo := setupFormatFixture(t)
+			env, logPath := makeFormatEnv(t)
+			env = append(env, tc.extraEnv...)
+
+			mainPath := filepath.Join(repo, "main.go")
+			subPath := filepath.Join(repo, "sub", "helper.go")
+			upperPath := filepath.Join(repo, "UPPER.GO")
+			writeFile(t, mainPath, badSrc, 0o644)
+			writeFile(t, subPath, "package sub\nfunc  helper( ){}\n", 0o644)
+			writeFile(t, upperPath, "not valid go at all {{{", 0o644)
+
+			_, stderr, err := runBash(t, repo, env, "dev/tools/verify-go-format")
+			if err == nil {
+				t.Fatalf("verify-go-format passed with %v despite mis-formatted main.go and sub/helper.go", tc.extraEnv)
+			}
+			for _, want := range []string{"main.go", "sub/helper.go"} {
+				if !strings.Contains(stderr, want) {
+					t.Errorf("verify-go-format stderr missing %q:\n%s", want, stderr)
+				}
+			}
+			logText := readFileString(t, logPath)
+			for _, want := range []string{"main.go", "sub/helper.go"} {
+				if !strings.Contains(logText, want) {
+					t.Errorf("goimports log missing %q:\n%s", want, logText)
+				}
+			}
+			if strings.Contains(logText, "UPPER.GO") {
+				t.Errorf("goimports log unexpectedly included UPPER.GO under %v:\n%s", tc.extraEnv, logText)
+			}
+
+			if _, stderr, err := runBash(t, repo, env, "dev/tools/fix-go-format"); err != nil {
+				t.Fatalf("fix-go-format failed with %v: %v\nstderr:\n%s", tc.extraEnv, err, stderr)
+			}
+			if got := readFileString(t, mainPath); got != goodSrc {
+				t.Errorf("main.go not formatted:\ngot:  %q\nwant: %q", got, goodSrc)
+			}
+			if got := readFileString(t, subPath); got != "package sub\n\nfunc helper() {}\n" {
+				t.Errorf("sub/helper.go not formatted:\ngot:  %q", got)
+			}
+			if _, stderr, err := runBash(t, repo, env, "dev/tools/verify-go-format"); err != nil {
+				t.Fatalf("verify-go-format failed after fix-go-format with %v: %v\nstderr:\n%s", tc.extraEnv, err, stderr)
+			}
+		})
+	}
+}
+
+// TestGoFormat_RejectsSymlinkedAncestorDirectories verifies that tracked .go
+// files reachable only through a symlinked ancestor directory (at top level
+// or nested) are rejected by both verify-go-format and fix-go-format so
+// external worktrees cannot be rewritten, while regular files under ordinary
+// nested directories remain eligible.
+func TestGoFormat_RejectsSymlinkedAncestorDirectories(t *testing.T) {
+	t.Parallel()
+
+	repo := setupFormatFixture(t)
+	env, logPath := makeFormatEnv(t)
+
+	const badSrc = "package pkg\nfunc   bad(  ){}\n"
+
+	// Commit tracked files under pkg/sub/, deep/mid/, and normal/nested/.
+	writeFile(t, filepath.Join(repo, "pkg", "sub", "tracked.go"), "package sub\n\nfunc tracked() {}\n", 0o644)
+	writeFile(t, filepath.Join(repo, "deep", "mid", "leaf.go"), "package mid\n\nfunc leaf() {}\n", 0o644)
+	writeFile(t, filepath.Join(repo, "normal", "nested", "ok.go"), "package nested\n\nfunc ok() {}\n", 0o644)
+	runGit(t, repo, "add", "pkg", "deep", "normal")
+	runGit(t, repo, "commit", "-qm", "add nested tracked files")
+
+	// Create a nested worktree containing mis-formatted counterparts.
+	wt := filepath.Join(repo, ".worktrees", "other")
+	runGit(t, repo, "worktree", "add", "-q", wt, "-b", "wt-symlink-parent")
+	wtTracked := filepath.Join(wt, "pkg", "sub", "tracked.go")
+	wtLeaf := filepath.Join(wt, "deep", "mid", "leaf.go")
+	writeFile(t, wtTracked, badSrc, 0o644)
+	writeFile(t, wtLeaf, badSrc, 0o644)
+
+	// Replace top-level tracked dir `pkg` and second-level dir `deep/mid` with
+	// symlinks into the nested worktree. `git ls-files --cached` still lists
+	// `pkg/sub/tracked.go` and `deep/mid/leaf.go`, `-f` follows the directory
+	// symlinks, and `-L` on the leaf returns false.
+	if err := os.RemoveAll(filepath.Join(repo, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(wt, "pkg"), filepath.Join(repo, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(repo, "deep", "mid")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(wt, "deep", "mid"), filepath.Join(repo, "deep", "mid")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Clean normal/nested/ok.go + dirty symlinked-ancestor targets: must pass.
+	if _, stderr, err := runBash(t, repo, env, "dev/tools/verify-go-format"); err != nil {
+		t.Fatalf("verify-go-format failed despite only symlinked-ancestor files being dirty: %v\nstderr:\n%s", err, stderr)
+	}
+	log1 := readFileString(t, logPath)
+	for _, forbidden := range []string{"pkg/sub/tracked.go", "deep/mid/leaf.go"} {
+		if strings.Contains(log1, forbidden) {
+			t.Errorf("goimports received symlinked-ancestor path %q in log:\n%s", forbidden, log1)
+		}
+	}
+	if !strings.Contains(log1, "normal/nested/ok.go") {
+		t.Errorf("goimports log missing ordinary nested file normal/nested/ok.go:\n%s", log1)
+	}
+
+	// fix-go-format must NOT modify either worktree target via symlinked parents.
+	if _, stderr, err := runBash(t, repo, env, "dev/tools/fix-go-format"); err != nil {
+		t.Fatalf("fix-go-format failed: %v\nstderr:\n%s", err, stderr)
+	}
+	for _, p := range []string{wtTracked, wtLeaf} {
+		if got := readFileString(t, p); got != badSrc {
+			t.Errorf("fix-go-format modified worktree file %s through symlinked parent:\ngot:  %q\nwant: %q", p, got, badSrc)
+		}
+	}
+
+	// Mis-formatting the ordinary nested file MUST still be detected and fixed.
+	normalPath := filepath.Join(repo, "normal", "nested", "ok.go")
+	writeFile(t, normalPath, "package nested\nfunc   ok( ){}\n", 0o644)
+	_, stderr, err := runBash(t, repo, env, "dev/tools/verify-go-format")
+	if err == nil {
+		t.Fatal("verify-go-format passed despite mis-formatted normal/nested/ok.go")
+	}
+	if !strings.Contains(stderr, "normal/nested/ok.go") {
+		t.Errorf("verify-go-format stderr missing normal/nested/ok.go:\n%s", stderr)
+	}
+	if _, stderr, err := runBash(t, repo, env, "dev/tools/fix-go-format"); err != nil {
+		t.Fatalf("fix-go-format failed on normal/nested/ok.go: %v\nstderr:\n%s", err, stderr)
+	}
+	if got := readFileString(t, normalPath); got != "package nested\n\nfunc ok() {}\n" {
+		t.Errorf("normal/nested/ok.go not formatted:\ngot: %q", got)
+	}
+	for _, p := range []string{wtTracked, wtLeaf} {
+		if got := readFileString(t, p); got != badSrc {
+			t.Errorf("fix-go-format modified worktree file %s on second run:\ngot:  %q\nwant: %q", p, got, badSrc)
+		}
+	}
+}

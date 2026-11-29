@@ -358,6 +358,18 @@ func TestSpawnAgentWait_WorktreeIsolatedWritersOverlapConcurrently(t *testing.T)
 	if ha.WorktreeDir() == "" || hb.WorktreeDir() == "" || ha.WorktreeDir() == hb.WorktreeDir() {
 		t.Fatalf("expected distinct isolated worktrees, got wt-a=%q wt-b=%q", ha.WorktreeDir(), hb.WorktreeDir())
 	}
+	resps := parentLLM.functionResponses()
+	if len(resps) != 2 {
+		t.Fatalf("got %d tool responses, want 2", len(resps))
+	}
+	for _, fr := range resps {
+		if gotErr, _ := fr.Response["error"].(string); gotErr != "" {
+			t.Errorf("tool response %s returned unexpected error: %s", fr.ID, gotErr)
+		}
+		if status, _ := fr.Response["status"].(string); status != "completed" {
+			t.Errorf("tool response %s status = %q, want completed", fr.ID, status)
+		}
+	}
 }
 
 type barrierRemoteSpawner struct {
@@ -425,6 +437,18 @@ func TestSpawnAgentWait_RemoteTemplatesOverlapConcurrently(t *testing.T) {
 	if barrier.timedOut.Load() || barrier.maxInFlight.Load() < 2 {
 		t.Fatalf("remote wait:true fan-out did not overlap concurrently: maxInFlight=%d timedOut=%v, want maxInFlight=2 timedOut=false (#1563)",
 			barrier.maxInFlight.Load(), barrier.timedOut.Load())
+	}
+	resps := parentLLM.functionResponses()
+	if len(resps) != 2 {
+		t.Fatalf("got %d tool responses, want 2", len(resps))
+	}
+	for _, fr := range resps {
+		if gotErr, _ := fr.Response["error"].(string); gotErr != "" {
+			t.Errorf("tool response %s returned unexpected error: %s", fr.ID, gotErr)
+		}
+		if status, _ := fr.Response["status"].(string); status != "completed" {
+			t.Errorf("tool response %s status = %q, want completed", fr.ID, status)
+		}
 	}
 }
 
@@ -572,7 +596,6 @@ func TestSpawnAgentWait_ParentMutationWaitsBehindSharedTreeWriter(t *testing.T) 
 					enterOnce.Do(func() { close(childEntered) })
 					select {
 					case <-allowChildFinish:
-					case <-time.After(5 * time.Second):
 					case <-ctx.Done():
 					}
 				},
@@ -617,8 +640,9 @@ func TestSpawnAgentWait_ParentMutationWaitsBehindSharedTreeWriter(t *testing.T) 
 			}
 
 			// Wait until spawnRN has provably entered awaitResultWithRelease
-			// and claimed the handle, so mu.TryLock observes the post-launch
-			// wait state even under scheduler delay.
+			// and claimed the handle, then sample mu.TryLock across a short
+			// window while the child remains gated so any post-claim release
+			// would be caught deterministically.
 			claimDeadline := time.Now().Add(5 * time.Second)
 			for {
 				h, ok := mgr.Get("writer-1")
@@ -636,9 +660,13 @@ func TestSpawnAgentWait_ParentMutationWaitsBehindSharedTreeWriter(t *testing.T) 
 				time.Sleep(1 * time.Millisecond)
 			}
 
-			if mu.TryLock() {
-				mu.Unlock()
-				t.Fatalf("policy=%s: mutation lock was released while shared-tree writer child is still running", policy)
+			probeUntil := time.Now().Add(20 * time.Millisecond)
+			for time.Now().Before(probeUntil) {
+				if mu.TryLock() {
+					mu.Unlock()
+					t.Fatalf("policy=%s: mutation lock was released while shared-tree writer child is still running", policy)
+				}
+				time.Sleep(2 * time.Millisecond)
 			}
 			finishChild()
 			if err := <-spawnDone; err != nil {
@@ -672,7 +700,6 @@ func TestSpawnAgentWait_ParentMutationProceedsWhileReadOnlyChildWaits(t *testing
 			enterOnce.Do(func() { close(childEntered) })
 			select {
 			case <-allowChildFinish:
-			case <-time.After(3 * time.Second):
 			case <-ctx.Done():
 			}
 		},
@@ -780,7 +807,6 @@ func TestSpawnAgentWait_ChildCannotReleaseParentMutationLock(t *testing.T) {
 				unlockOnce.Do(func() { close(childTriedUnlock) })
 				select {
 				case <-allowChildFinish:
-				case <-time.After(5 * time.Second):
 				case <-ctx.Done():
 				}
 			},
@@ -846,78 +872,143 @@ func TestSpawnAgent_RemainsClassifiedMutating(t *testing.T) {
 	}
 }
 
-// TestAwaitResultWithRelease_ReusedNamePreservesSecondAlert pins two
-// properties caught in adversarial review (#1563):
-//  1. When a fast child already closed h.done before claimSync,
-//     awaitResultWithRelease reclaims its terminal alert BEFORE invoking
-//     beforeWait (so releasing the mutation lock cannot let a same-response
-//     sibling respawn the same name before reclaim runs).
-//  2. reclaimTerminalAlert removes only the oldest matching terminal alert
-//     for a name, preserving any subsequent same-name respawn's alert.
-func TestAwaitResultWithRelease_ReusedNamePreservesSecondAlert(t *testing.T) {
+// TestAwaitResultWithRelease_ReusedNamePreservesOtherHandleAlerts pins
+// handle-scoped terminal-alert reclamation and lock retention on a
+// failed sync claim (#1563):
+//  1. When claimSync fails (already-closed handle OR syncPassed with
+//     Done still open), awaitResultWithRelease keeps the mutation lock
+//     held (does not call beforeWait) until Done closes and reclaim runs.
+//  2. Reclaiming a later same-name handle (h2) preserves an earlier
+//     unread fire-and-continue alert (h1) in m.alerts.
+//  3. Reclaiming an earlier handle (h1) preserves a subsequent
+//     same-name respawn's alert (h2) in m.alerts.
+func TestAwaitResultWithRelease_ReusedNamePreservesOtherHandleAlerts(t *testing.T) {
 	t.Parallel()
 
-	mgr, _ := newFakeManager(t)
-	newTestParent(t, mgr)
-	defer mgr.Close()
-
-	// Part 1: already-terminal handle reclaims before beforeWait fires.
-	done := make(chan struct{})
-	close(done)
-	h := &Handle{
-		Name:   "check",
-		Branch: "bg.check",
-		status: StatusCompleted,
-		done:   done,
-	}
-	mgr.pushAlert(Alert{From: "check", Kind: "completed", Text: "first"})
-
-	var alertCountAtRelease int
-	res := mgr.awaitResultWithRelease(context.Background(), h, func() {
-		// At the moment beforeWait fires, the first alert must already be reclaimed.
-		alertCountAtRelease = len(mgr.alerts)
-	})
-	if res.Status != "completed" {
-		t.Fatalf("status = %q, want completed", res.Status)
-	}
-	if alertCountAtRelease != 0 {
-		t.Fatalf("alerts queued when beforeWait ran = %d, want 0 (must reclaim before releasing lock)", alertCountAtRelease)
-	}
-
-	// Part 2: reclaimTerminalAlert removes only the oldest matching terminal alert.
-	mgr.pushAlert(Alert{From: "check", Kind: "alert", Text: "progress"})
-	mgr.pushAlert(Alert{From: "check", Kind: "completed", Text: "h1-done"})
-	mgr.pushAlert(Alert{From: "check", Kind: "completed", Text: "h2-done"})
-	mgr.reclaimTerminalAlert("check")
-
-	var remaining []Alert
-	for {
-		select {
-		case a := <-mgr.alerts:
-			remaining = append(remaining, a)
-		default:
-			goto doneDrain
+	drainAll := func(mgr *Manager) []Alert {
+		var out []Alert
+		for {
+			select {
+			case a := <-mgr.alerts:
+				out = append(out, a)
+			default:
+				return out
+			}
 		}
 	}
-doneDrain:
-	if len(remaining) != 2 {
-		t.Fatalf("remaining alerts = %+v, want 2 (progress + h2-done)", remaining)
-	}
-	if remaining[0].Kind != "alert" || remaining[0].Text != "progress" {
-		t.Errorf("remaining[0] = %+v, want progress alert", remaining[0])
-	}
-	if remaining[1].Kind != "completed" || remaining[1].Text != "h2-done" {
-		t.Errorf("remaining[1] = %+v, want h2-done terminal alert", remaining[1])
-	}
+
+	t.Run("failed_claim_skips_early_release_until_reclaim_completes", func(t *testing.T) {
+		t.Parallel()
+		mgr, _ := newFakeManager(t)
+		newTestParent(t, mgr)
+		defer mgr.Close()
+
+		// Handle passed takeSyncClaim (syncPassed) with Done still open,
+		// about to push its terminal alert and close Done.
+		done := make(chan struct{})
+		h := &Handle{
+			Name:   "check",
+			Branch: "bg.check",
+			status: StatusCompleted,
+			done:   done,
+			sync:   syncPassed,
+		}
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			mgr.pushTerminalAlert(h, Alert{From: "check", Kind: "completed", Text: "fast", Timestamp: time.Now()})
+			close(done)
+		}()
+
+		beforeWaitCalled := false
+		res := mgr.awaitResultWithRelease(context.Background(), h, func() {
+			beforeWaitCalled = true
+		})
+		if res.Status != "completed" {
+			t.Fatalf("status = %q, want completed", res.Status)
+		}
+		if beforeWaitCalled {
+			t.Fatal("beforeWait ran on a failed claimSync — mutation lock must stay held until reclaim completes")
+		}
+		if rem := drainAll(mgr); len(rem) != 0 {
+			t.Fatalf("expected terminal alert reclaimed, got %+v", rem)
+		}
+	})
+
+	t.Run("reclaim_second_handle_preserves_earlier_unread_alert", func(t *testing.T) {
+		t.Parallel()
+		mgr, _ := newFakeManager(t)
+		newTestParent(t, mgr)
+		defer mgr.Close()
+
+		h1Done := make(chan struct{})
+		close(h1Done)
+		h1 := &Handle{Name: "check", Branch: "bg.check", status: StatusCompleted, done: h1Done}
+		h2Done := make(chan struct{})
+		close(h2Done)
+		h2 := &Handle{Name: "check", Branch: "bg.check", status: StatusCompleted, done: h2Done}
+
+		t1 := time.Now().Add(-time.Second)
+		t2 := time.Now()
+		mgr.pushTerminalAlert(h1, Alert{From: "check", Kind: "completed", Text: "h1-fire-and-continue", Timestamp: t1})
+		mgr.pushAlert(Alert{From: "check", Kind: "alert", Text: "progress", Timestamp: t2})
+		mgr.pushTerminalAlert(h2, Alert{From: "check", Kind: "completed", Text: "h2-wait-true", Timestamp: t2})
+
+		mgr.reclaimTerminalAlert(h2)
+		rem := drainAll(mgr)
+		if len(rem) != 2 {
+			t.Fatalf("remaining alerts = %+v, want 2 (h1 terminal + progress)", rem)
+		}
+		if rem[0].Kind != "completed" || rem[0].Text != "h1-fire-and-continue" {
+			t.Errorf("rem[0] = %+v, want h1-fire-and-continue preserved", rem[0])
+		}
+		if rem[1].Kind != "alert" || rem[1].Text != "progress" {
+			t.Errorf("rem[1] = %+v, want progress preserved", rem[1])
+		}
+	})
+
+	t.Run("reclaim_first_handle_preserves_later_respawn_alert", func(t *testing.T) {
+		t.Parallel()
+		mgr, _ := newFakeManager(t)
+		newTestParent(t, mgr)
+		defer mgr.Close()
+
+		h1Done := make(chan struct{})
+		close(h1Done)
+		h1 := &Handle{Name: "check", Branch: "bg.check", status: StatusCompleted, done: h1Done}
+		h2Done := make(chan struct{})
+		close(h2Done)
+		h2 := &Handle{Name: "check", Branch: "bg.check", status: StatusCompleted, done: h2Done}
+
+		t1 := time.Now().Add(-time.Second)
+		t2 := time.Now()
+		mgr.pushAlert(Alert{From: "check", Kind: "alert", Text: "progress", Timestamp: t1})
+		mgr.pushTerminalAlert(h1, Alert{From: "check", Kind: "completed", Text: "h1-done", Timestamp: t1})
+		mgr.pushTerminalAlert(h2, Alert{From: "check", Kind: "completed", Text: "h2-done", Timestamp: t2})
+
+		mgr.reclaimTerminalAlert(h1)
+		rem := drainAll(mgr)
+		if len(rem) != 2 {
+			t.Fatalf("remaining alerts = %+v, want 2 (progress + h2-done)", rem)
+		}
+		if rem[0].Kind != "alert" || rem[0].Text != "progress" {
+			t.Errorf("rem[0] = %+v, want progress alert", rem[0])
+		}
+		if rem[1].Kind != "completed" || rem[1].Text != "h2-done" {
+			t.Errorf("rem[1] = %+v, want h2-done terminal alert", rem[1])
+		}
+	})
 }
 
 type lockProbingRemoteSpawner struct {
 	mu           *coretools.MutationSerializer
+	spawnCalled  atomic.Bool
+	statusCalled atomic.Bool
 	spawnLockErr atomic.Bool
 	statLockErr  atomic.Bool
 }
 
 func (s *lockProbingRemoteSpawner) Spawn(ctx context.Context, spec RemoteAgentSpec) (RemoteAgentHandle, error) {
+	s.spawnCalled.Store(true)
 	coretools.ReleaseMutationLock(ctx)
 	if s.mu.TryLock() {
 		s.mu.Unlock()
@@ -936,6 +1027,7 @@ type lockProbingRemoteHandle struct {
 
 func (h *lockProbingRemoteHandle) ID() string { return h.id }
 func (h *lockProbingRemoteHandle) Status(ctx context.Context) (RemoteAgentStatus, error) {
+	h.spawner.statusCalled.Store(true)
 	coretools.ReleaseMutationLock(ctx)
 	if h.spawner.mu.TryLock() {
 		h.spawner.mu.Unlock()
@@ -966,12 +1058,19 @@ func TestSpawnRemoteAgent_SpawnerCannotReleaseParentMutationLock(t *testing.T) {
 	rn := wrapped[0].(interface {
 		Run(adkagent.Context, any) (map[string]any, error)
 	})
-	if _, err := rn.Run(&refusalToolCtx{StrictContextMock: adkagent.NewStrictContextMock(context.Background())}, map[string]any{
+	res, err := rn.Run(&refusalToolCtx{StrictContextMock: adkagent.NewStrictContextMock(context.Background())}, map[string]any{
 		"name":          "remote-1",
 		"system_prompt": "do work",
 		"goal":          "run",
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("spawn_remote_agent Run: %v", err)
+	}
+	if gotErr, _ := res["error"].(string); gotErr != "" {
+		t.Fatalf("spawn_remote_agent returned refusal error: %s", gotErr)
+	}
+	if !spawner.spawnCalled.Load() || !spawner.statusCalled.Load() {
+		t.Fatalf("probes did not execute: spawnCalled=%v statusCalled=%v", spawner.spawnCalled.Load(), spawner.statusCalled.Load())
 	}
 	if spawner.spawnLockErr.Load() {
 		t.Fatal("RemoteAgentSpawner.Spawn unlocked parent's mutation lock")

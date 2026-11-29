@@ -563,7 +563,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		if handle.takeSyncClaim() {
 			return
 		}
-		m.pushAlert(Alert{
+		m.pushTerminalAlert(handle, Alert{
 			From:      name,
 			Text:      text,
 			Kind:      kind,

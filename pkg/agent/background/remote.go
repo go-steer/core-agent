@@ -373,7 +373,7 @@ func (m *Manager) fanInRemote(rh RemoteAgentHandle, bh *Handle, name string) {
 				kind, text = "stopped", "stopped by parent"
 			}
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
-				m.pushAlert(Alert{
+				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: text,
 					Kind: kind, Timestamp: nowOr(ev.Timestamp),
 				})
@@ -401,7 +401,7 @@ func (m *Manager) fanInRemote(rh RemoteAgentHandle, bh *Handle, name string) {
 				kind, text = "stopped", "stopped by parent"
 			}
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
-				m.pushAlert(Alert{
+				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: text,
 					Kind: kind, Timestamp: nowOr(ev.Timestamp),
 				})
@@ -415,7 +415,7 @@ func (m *Manager) fanInRemote(rh RemoteAgentHandle, bh *Handle, name string) {
 			bh.mu.Unlock()
 			finalize(StatusStopped)
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
-				m.pushAlert(Alert{
+				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: ev.Text,
 					Kind: "stopped", Timestamp: nowOr(ev.Timestamp),
 				})
@@ -463,7 +463,7 @@ func (m *Manager) finalizeClosedRemoteStream(rh RemoteAgentHandle, bh *Handle, n
 		bh.mu.Unlock()
 		finalize(StatusStopped)
 		if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
-			m.pushAlert(Alert{
+			m.pushTerminalAlert(bh, Alert{
 				From: name, Text: "stopped by parent",
 				Kind: "stopped", Timestamp: time.Now(),
 			})
@@ -492,7 +492,7 @@ func (m *Manager) finalizeClosedRemoteStream(rh RemoteAgentHandle, bh *Handle, n
 				if text == "" {
 					text = "(no detail provided)"
 				}
-				m.pushAlert(Alert{
+				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: text,
 					Kind: "completed", Timestamp: time.Now(),
 				})
@@ -506,7 +506,7 @@ func (m *Manager) finalizeClosedRemoteStream(rh RemoteAgentHandle, bh *Handle, n
 			bh.mu.Unlock()
 			finalize(StatusStopped)
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
-				m.pushAlert(Alert{
+				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: "remote subagent stopped",
 					Kind: "stopped", Timestamp: time.Now(),
 				})
@@ -523,7 +523,7 @@ func (m *Manager) finalizeClosedRemoteStream(rh RemoteAgentHandle, bh *Handle, n
 	finalize(StatusFailed)
 	if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
 		alertText := closedStreamMsg + "\n\nstop_reason: " + string(StopError) + "\n" + AbsorbDisclosure
-		m.pushAlert(Alert{
+		m.pushTerminalAlert(bh, Alert{
 			From: name, Text: alertText,
 			Kind: "failed", Timestamp: time.Now(),
 		})

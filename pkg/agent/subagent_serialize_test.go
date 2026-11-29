@@ -21,7 +21,10 @@ import (
 	"testing"
 	"time"
 
+	adkagent "google.golang.org/adk/v2/agent"
 	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/pkg/tools"
@@ -179,6 +182,34 @@ func (m lockReleasingGaugedLLM) GenerateContent(ctx context.Context, _ *adkmodel
 // hook so a synchronous subagent cannot unlock the parent's serializer
 // through inherited context values (#1563).
 func TestSyncSubagentCannotReleaseParentMutationLock(t *testing.T) {
+	// Direct lock-ownership check on buildSubagentChildContext: even
+	// without relying on two-child timing, calling ReleaseMutationLock
+	// on childCtx must leave the parent's MutationSerializer locked.
+	var mu tools.MutationSerializer
+	type empty struct{}
+	probe, err := functiontool.New(
+		functiontool.Config{Name: "sync_parent_probe", Description: "probe"},
+		func(ctx adkagent.Context, _ empty) (empty, error) {
+			childCtx, _ := buildSubagentChildContext(ctx, "writer_a", "do work")
+			tools.ReleaseMutationLock(childCtx)
+			if mu.TryLock() {
+				mu.Unlock()
+				t.Fatal("buildSubagentChildContext leaked parent's mutation-lock release hook")
+			}
+			return empty{}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+	wrapped := tools.SerializeMutating([]tool.Tool{probe}, &mu)
+	rn := wrapped[0].(interface {
+		Run(adkagent.Context, any) (map[string]any, error)
+	})
+	if _, err := rn.Run(&gateToolCtx{StrictContextMock: adkagent.NewStrictContextMock(context.Background())}, map[string]any{}); err != nil {
+		t.Fatalf("probe Run: %v", err)
+	}
+
 	g := &subagentGauge{}
 	h, cleanup := openTestEventLog(t)
 	t.Cleanup(cleanup)

@@ -195,13 +195,14 @@ type Handle struct {
 	worktreeCleanup func()
 	cleanupOnDone   bool
 
-	mu     sync.Mutex
-	status Status
-	result *autonomous.RunResult
-	err    error
-	cancel context.CancelFunc
-	done   chan struct{}
-	sync   syncClaim
+	mu            sync.Mutex
+	status        Status
+	result        *autonomous.RunResult
+	err           error
+	cancel        context.CancelFunc
+	done          chan struct{}
+	sync          syncClaim
+	terminalAlert *Alert
 
 	// wake is the schedule event the subagent is sleeping on, zero when
 	// no wake is pending. Fed by the autonomous driver's schedule hook,
@@ -1046,35 +1047,73 @@ func (m *Manager) pushAlert(a Alert) {
 	}
 }
 
-// reclaimTerminalAlert removes the oldest already-enqueued terminal
-// alert ("completed" | "failed" | "stopped" | "deferred") for name from
-// m.alerts while preserving intermediate "alert" messages, alerts from
-// other subagents, and any later terminal alert from a subsequent
-// same-name respawn in FIFO order (#1551, #1563).
-func (m *Manager) reclaimTerminalAlert(name string) {
-	if m == nil || name == "" {
+// pushTerminalAlert records a as h's terminal alert before enqueuing
+// it on m.alerts so reclaimTerminalAlert can match this exact handle's
+// alert without touching earlier or later handles that reused the same
+// name (#1551, #1563).
+func (m *Manager) pushTerminalAlert(h *Handle, a Alert) {
+	if h != nil {
+		h.mu.Lock()
+		cp := a
+		h.terminalAlert = &cp
+		h.mu.Unlock()
+	}
+	m.pushAlert(a)
+}
+
+// reclaimTerminalAlert removes h's already-enqueued terminal alert
+// ("completed" | "failed" | "stopped" | "deferred") from m.alerts while
+// preserving intermediate "alert" messages, alerts from other
+// subagents, and terminal alerts belonging to earlier or later handles
+// that reused the same name (#1551, #1563).
+func (m *Manager) reclaimTerminalAlert(h *Handle) {
+	if m == nil || h == nil || h.Name == "" {
 		return
 	}
+	h.mu.Lock()
+	var target Alert
+	hasTarget := h.terminalAlert != nil
+	if hasTarget {
+		target = *h.terminalAlert
+	}
+	h.mu.Unlock()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	var kept []Alert
-	reclaimed := false
+	var all []Alert
+drain:
 	for {
 		select {
 		case a := <-m.alerts:
-			if !reclaimed && a.From == name && a.Kind != "" && a.Kind != "alert" {
-				reclaimed = true
-				continue
-			}
-			kept = append(kept, a)
+			all = append(all, a)
 		default:
-			for _, k := range kept {
-				select {
-				case m.alerts <- k:
-				default:
-				}
+			break drain
+		}
+	}
+	// Search newest-to-oldest: match h's exact recorded terminal alert
+	// when available; otherwise (synthetic test handles without
+	// pushTerminalAlert) drop the newest matching terminal alert for
+	// h.Name so an older unread alert is not silently evicted.
+	dropIdx := -1
+	for i := len(all) - 1; i >= 0; i-- {
+		a := all[i]
+		if hasTarget {
+			if a.From == target.From && a.Kind == target.Kind && a.Text == target.Text && a.Timestamp.Equal(target.Timestamp) {
+				dropIdx = i
+				break
 			}
-			return
+		} else if a.From == h.Name && a.Kind != "" && a.Kind != "alert" {
+			dropIdx = i
+			break
+		}
+	}
+	for i, a := range all {
+		if i == dropIdx {
+			continue
+		}
+		select {
+		case m.alerts <- a:
+		default:
 		}
 	}
 }

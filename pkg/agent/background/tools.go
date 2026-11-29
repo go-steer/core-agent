@@ -183,32 +183,21 @@ func (m *Manager) awaitResult(ctx context.Context, h *Handle) spawnAgentResult {
 }
 
 // awaitResultWithRelease is awaitResult with an optional beforeWait hook
-// invoked after the sync claim is secured (or an already-closed handle's
-// terminal alert is reclaimed) and immediately before blocking (#1563).
-// Running claimSync / fast-path reclaim before releasing the parent's
-// mutation lock prevents a same-response sibling from re-spawning the
-// same explicit name while this waiter is still reclaiming its alert,
-// and narrows the window where a fast child misses takeSyncClaim.
+// invoked after the sync claim is secured and immediately before
+// blocking (#1563). When claimSync fails (the child already passed
+// takeSyncClaim and is finishing), beforeWait is skipped so the
+// mutation lock stays held until h.Done() closes and this handle's
+// terminal alert is reclaimed; the serializer's deferred unlock then
+// releases the lock on return.
 func (m *Manager) awaitResultWithRelease(ctx context.Context, h *Handle, beforeWait func()) spawnAgentResult {
 	// Claim before releasing the mutation lock or blocking. A false return
 	// means the subagent finished in the microseconds between Spawn
 	// returning the handle and this call; once <-h.Done() has fired (after
-	// pushAlert), reclaim the terminal alert it already pushed into
+	// pushTerminalAlert), reclaim this handle's terminal alert from
 	// m.alerts so a synchronous waiter still delivers the result once
 	// (#1551).
 	claimed := h.claimSync()
-	if !claimed {
-		select {
-		case <-h.Done():
-			m.reclaimTerminalAlert(h.Name)
-			if beforeWait != nil {
-				beforeWait()
-			}
-			return completionResult(h)
-		default:
-		}
-	}
-	if beforeWait != nil {
+	if claimed && beforeWait != nil {
 		beforeWait()
 	}
 	var timeout <-chan time.Time
@@ -220,7 +209,7 @@ func (m *Manager) awaitResultWithRelease(ctx context.Context, h *Handle, beforeW
 	select {
 	case <-h.Done():
 		if !claimed {
-			m.reclaimTerminalAlert(h.Name)
+			m.reclaimTerminalAlert(h)
 		}
 		return completionResult(h)
 	case <-timeout:
@@ -268,7 +257,7 @@ func (m *Manager) abandonWait(h *Handle, claimed bool) (spawnAgentResult, bool) 
 	select {
 	case <-h.Done():
 		if !claimed {
-			m.reclaimTerminalAlert(h.Name)
+			m.reclaimTerminalAlert(h)
 		}
 		return completionResult(h), false
 	default:

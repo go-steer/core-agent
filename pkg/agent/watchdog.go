@@ -395,10 +395,11 @@ func (a *Agent) observeToolResultsForWatchdog(ev *session.Event, seen map[string
 		}
 		observed = true
 		obs.ObserveToolResult(watchdog.ToolResult{
-			Name:   p.FunctionResponse.Name,
-			Error:  errText,
-			NoOp:   toolResponseNoOp(p.FunctionResponse.Response),
-			Digest: toolResponseDigest(p.FunctionResponse.Response),
+			Name:            p.FunctionResponse.Name,
+			Error:           errText,
+			NoOp:            toolResponseNoOp(p.FunctionResponse.Response),
+			Digest:          toolResponseDigest(p.FunctionResponse.Response),
+			UpdatedArtifact: toolResponseUpdatedArtifact(p.FunctionResponse.Response),
 		})
 	}
 	return observed
@@ -459,6 +460,31 @@ func toolResponseNoOp(resp map[string]any) bool {
 	default:
 		return false
 	}
+}
+
+// ToolResultUpdatedArtifactKey is the reserved response key a tool sets
+// to declare that an invocation overwrote an existing artifact in place
+// (#1300). Mirrors ToolResultNoOpKey: the value is the target artifact
+// identifier (for record_plan, the artifact path) so
+// watchdog.PlanChurnSignal can count consecutive rewrites of the SAME
+// artifact without parsing any tool's private outcome vocabulary.
+const ToolResultUpdatedArtifactKey = "updated_artifact"
+
+// toolResponseUpdatedArtifact extracts the target artifact a tool
+// declared it updated in place (#1300).
+//
+// Fail-open like toolResponseNoOp: only a non-empty string counts, so
+// an unexpected value type can never manufacture a Critical trip.
+func toolResponseUpdatedArtifact(resp map[string]any) string {
+	v, ok := resp[ToolResultUpdatedArtifactKey]
+	if !ok || v == nil {
+		return ""
+	}
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(s)
 }
 
 // toolResponseDigest fingerprints what a tool call actually returned,
@@ -677,10 +703,11 @@ func (a *Agent) prependWatchdogFeedback(prompt string) string {
 // durable row, and every later turn is refused at preflight until an
 // operator resets. A ScopeTurn Critical ends its turn and nothing more
 // — no flag, no halt row (a guardrail-turn-trip row records it, #1258,
-// and nothing restores that) — because the loop it names is inside the
-// turn and does not survive it, and because taking an unattended daemon
-// off the air for the rest of the night is a bigger consequence than
-// the behavior warrants.
+// which RestoreGuardrails never restores as a halt, though auto-continue
+// reads it to stand down on watchdog-cut turns, #1300) — because the loop
+// it names is inside the turn and does not survive it, and because taking
+// an unattended daemon off the air for the rest of the night is a bigger
+// consequence than the behavior warrants.
 //
 // A session-scoped Critical wins over a turn-scoped one in the same
 // drain: the scan below takes the first ScopeSession Critical if there

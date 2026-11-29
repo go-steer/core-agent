@@ -326,7 +326,7 @@ func (a *Agent) reduceWatchdogTurn(sig turnSignal) turnOutcome {
 	reason := fmt.Sprintf(
 		"watchdog cut the turn (%s): %s "+
 			"The turn was stopped with its work unfinished; the session is NOT halted, "+
-			"and a further turn would start clean. "+turnCutNoNextTurn+
+			"and a further turn would start clean. "+watchdogTurnCutNoNextTurn+
 			" %d in a row now — at %d the session halts and needs an operator reset.",
 		sig.watchdogSignal, sig.rawReason, streak, maxConsecutiveWatchdogTurnCuts,
 	)

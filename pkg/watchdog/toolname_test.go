@@ -310,17 +310,20 @@ func TestNewDefaultWatchdog_WiresTheToolNameDetector(t *testing.T) {
 
 // TestNewDefaultWatchdog_OnlyProvableLoopsHalt pins the severity split
 // across the whole default set rather than one signal at a time. Under
-// --watchdog=enforce a Critical alert refuses the agent's next turn, so
-// which detectors may halt is a product decision, not a per-file one:
-// only the three that compare arguments can prove the agent is learning
-// nothing. A new signal defaulting to Critical should land here first.
+// --watchdog=enforce a Critical alert stops the turn or session, so
+// which detectors may emit Critical is a product decision, not a
+// per-file one: only the three args-keyed detectors and the two
+// tool-reported outcome signals (no-op-streak, plan-churn) qualify.
+// A new signal defaulting to Critical should land here first.
 func TestNewDefaultWatchdog_OnlyProvableLoopsHalt(t *testing.T) {
 	t.Parallel()
 
-	mayHalt := map[string]bool{
-		"repeated-tool-call": true,
-		"alternating-cycle":  true,
-		"dominant-tool-call": true,
+	mayHalt := map[string]AlertScope{
+		"repeated-tool-call": ScopeSession,
+		"alternating-cycle":  ScopeSession,
+		"dominant-tool-call": ScopeSession,
+		"no-op-streak":       ScopeTurn,
+		"plan-churn":         ScopeTurn,
 	}
 	for _, s := range NewDefaultWatchdog().signals {
 		name := s.Name()
@@ -335,10 +338,33 @@ func TestNewDefaultWatchdog_OnlyProvableLoopsHalt(t *testing.T) {
 			identical = append(identical, call("read_file", `{"path":"a.go"}`))
 		}
 		alerts = append(alerts, feed(s, identical...)...)
+		if ro, ok := s.(SignalResultObserver); ok {
+			for _, tr := range []ToolResult{
+				{Name: "mark_task_done", NoOp: true},
+				{Name: "record_plan", UpdatedArtifact: "/tmp/plan-1.md", Digest: "same"},
+				{Name: "bash", Error: "denied"},
+				{Name: "read_file", Digest: "same-payload"},
+			} {
+				s.Reset()
+				for i := 0; i < DefaultToolNameRun*2; i++ {
+					if a := ro.ObserveToolResult(tr); a != nil {
+						alerts = append(alerts, *a)
+					}
+				}
+			}
+		}
 
 		for _, a := range alerts {
-			if a.Severity == SeverityCritical && !mayHalt[a.Signal] {
-				t.Errorf("%s emits Critical, so it halts the agent under --watchdog=enforce; add it to mayHalt deliberately or make it Warn", a.Signal)
+			if a.Severity != SeverityCritical {
+				continue
+			}
+			wantScope, allowed := mayHalt[a.Signal]
+			if !allowed {
+				t.Errorf("%s emits Critical, so it stops the agent under --watchdog=enforce; add it to mayHalt deliberately or make it Warn", a.Signal)
+				continue
+			}
+			if a.Scope != wantScope {
+				t.Errorf("%s emits Critical with scope %v, want %v", a.Signal, a.Scope, wantScope)
 			}
 		}
 	}

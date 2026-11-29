@@ -61,7 +61,8 @@ type recordPlanResult struct {
 	// only, because #857 established that prose alone does not stop a
 	// loop.
 	//
-	// This is NOT the field the watchdog keys on — that is NoOp, below.
+	// This is NOT the field the watchdog keys on — that is NoOp and
+	// UpdatedArtifact, below.
 	// It used to say it was, and nothing read it (#918): a three-value
 	// vocabulary owned by this tool is the right thing for the model and
 	// the host UI to see, and the wrong thing for a detector to parse.
@@ -84,6 +85,20 @@ type recordPlanResult struct {
 	// pkg/tools cannot import (pkg/agent imports pkg/tools).
 	// TestRecordPlanNoOpKeyMatchesReservedKey in pkg/agent pins them.
 	NoOp bool `json:"no_op,omitempty"`
+	// UpdatedArtifact names the existing plan artifact overwritten in
+	// place when Outcome == planOutcomeUpdated, for
+	// watchdog.PlanChurnSignal to count (#1300). Mirrors NoOp: one
+	// reserved key opted into per call rather than teaching the
+	// watchdog to parse record_plan's own Outcome / Path schema.
+	//
+	// Empty on planOutcomeRecorded (a fresh plan) and
+	// planOutcomeUnchanged (nothing written; handled by NoOp).
+	//
+	// The key must stay in step with agent.ToolResultUpdatedArtifactKey,
+	// which pkg/tools cannot import (pkg/agent imports pkg/tools).
+	// TestRecordPlanUpdatedArtifactKeyMatchesReservedKey in pkg/agent
+	// pins them.
+	UpdatedArtifact string `json:"updated_artifact,omitempty"`
 	// Agent and Session echo the attribution written into the
 	// artifact's frontmatter, so the model's own transcript records
 	// which plan is its own. Empty when the host ran the handler
@@ -214,14 +229,19 @@ func recordPlanFunc(gate *permissions.Gate, agentsDir string) functiontool.Func[
 			return recordPlanResult{}, err
 		}
 		opened := markPlanRecorded(ctx, gate)
+		var updatedArtifact string
+		if out.outcome == planOutcomeUpdated {
+			updatedArtifact = out.path
+		}
 		return recordPlanResult{
-			Path:     out.path,
-			Sequence: out.seq,
-			Outcome:  out.outcome,
-			NoOp:     out.outcome == planOutcomeUnchanged,
-			Message:  planResultMessage(gate, out, opened),
-			Agent:    owner.Agent,
-			Session:  owner.Session,
+			Path:            out.path,
+			Sequence:        out.seq,
+			Outcome:         out.outcome,
+			NoOp:            out.outcome == planOutcomeUnchanged,
+			UpdatedArtifact: updatedArtifact,
+			Message:         planResultMessage(gate, out, opened),
+			Agent:           owner.Agent,
+			Session:         owner.Session,
 		}, nil
 	}
 }

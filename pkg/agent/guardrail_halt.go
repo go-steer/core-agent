@@ -130,6 +130,14 @@ const turnCutNoNextTurn = "Nothing starts that turn on its own, though: " +
 	"under a driver (TUI, attach, auto-continue) the run goes on, and a " +
 	"one-shot (-p) run ends here with exit 1."
 
+// watchdogTurnCutNoNextTurn is turnCutNoNextTurn for turn-scoped watchdog
+// cuts (#1300). Unlike a per-turn cost cut, auto-continue stands down on a
+// watchdog-cut tail rather than re-driving a looping turn, so claiming the
+// run goes on under auto-continue would be false here.
+const watchdogTurnCutNoNextTurn = "Nothing starts that turn on its own, though: " +
+	"under a driver (TUI, attach) the next operator prompt runs normally " +
+	"(auto-continue stands down on watchdog-cut turns), and a one-shot (-p) run ends here with exit 1."
+
 // logGuardrailCut writes the one line an unattended operator gets when a
 // guardrail cuts the turn in flight (#1131).
 //

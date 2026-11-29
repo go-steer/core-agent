@@ -28,6 +28,8 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/internal/effects"
+	"github.com/go-steer/core-agent/v3/pkg/agent"
+	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 )
 
@@ -206,6 +208,9 @@ func (a *AutoResumer) inspectSession(ctx context.Context, userID, sessionID stri
 	}
 	events := full.Session.Events()
 	if len(eventlog.ScanPendingParks(events)) > 0 {
+		return autoResumeCandidate{}, false
+	}
+	if a.sessionGuardrailHalted(ctx, userID, sessionID, events) {
 		return autoResumeCandidate{}, false
 	}
 	lastEv, unhandled := lastEventIsUnhandledCall(events, a.cfg.SubAgentNames)
@@ -436,24 +441,58 @@ func (a *AutoResumer) recordAttempt(ctx context.Context, userID, sessionID strin
 	return a.cfg.Handle.Service.AppendEvent(ctx, sess, ev)
 }
 
+// sessionGuardrailHalted reports whether durable guardrail state leaves
+// sessionID halted. Mirrors Agent.RestoreGuardrails: reads GuardrailStore
+// first when present (falling back to FoldGuardrailEvents on legacy sessions
+// or read errors) so direct GuardrailStore mutations stay consistent with
+// eventlog-folded state (#1300).
+func (a *AutoResumer) sessionGuardrailHalted(ctx context.Context, userID, sessionID string, events session.Events) bool {
+	if a.cfg.Handle != nil && a.cfg.Handle.Guardrail != nil {
+		gs, needsLegacy, err := a.cfg.Handle.Guardrail.LoadWithLegacyCheck(ctx, a.cfg.AppName, userID, sessionID)
+		if err == nil && !needsLegacy {
+			return gs.WatchdogTripped || gs.CostTripped
+		}
+	}
+	if events == nil {
+		return false
+	}
+	return wire.FoldGuardrailEvents(events.All()).Halted()
+}
+
 // lastEventIsUnhandledCall reports whether the trailing visible event in events
 // represents an unfinished turn (a user turn/tool response awaiting a model
-// reply, or a model turn containing a FunctionCall), excluding sub-agent turns.
+// reply, or a model turn containing a FunctionCall), excluding sub-agent turns
+// and turns deliberately cut in flight by the behavioral watchdog (#1300).
 func lastEventIsUnhandledCall(events session.Events, subAgentNames map[string]bool) (*session.Event, bool) {
 	if events == nil {
 		return nil, false
 	}
 	var last *session.Event
+	watchdogCut := false
 	for ev := range events.All() {
-		if ev == nil || ev.Content == nil || ev.Content.Role == "" {
+		if ev == nil || ev.Branch != "" || ev.Partial {
+			continue
+		}
+		if gt, ok := wire.GuardrailTurnTrip(ev); ok && gt.Guardrail == wire.GuardrailWatchdog && gt.HaltedTurn {
+			watchdogCut = true
+			continue
+		}
+		if ev.Content == nil || ev.Content.Role == "" {
+			continue
+		}
+		if _, isAck := ev.Actions.StateDelta[eventlog.EffectsAckTimeKey]; isAck {
+			continue
+		}
+		if _, isSummary := ev.CustomMetadata[agent.CompactionMetadataKey]; isSummary {
 			continue
 		}
 		if isAutoResumeRepairEvent(ev) {
 			continue
 		}
 		last = ev
+		watchdogCut = false
 	}
-	if last == nil {
+	if last == nil || watchdogCut {
 		return nil, false
 	}
 	if subAgentNames[last.Author] {

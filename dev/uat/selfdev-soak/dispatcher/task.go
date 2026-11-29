@@ -69,6 +69,6 @@ func buildTask(in taskInput) string {
 	fmt.Fprintf(&b, "- Before committing, stage the change and call the `reviewer` tool to review it (the tool itself, not spawn_agent). Its commands are judged the same way as yours, so tell it the copy's path and the command forms above, and ask it to read the staged change with `git -C %s diff --cached`. Fix or answer each finding.\n", in.Dir)
 	fmt.Fprintf(&b, "- Commit your work on %s with `git -C %s commit -s -F %s/.git/SOAK_COMMIT_MSG`, writing the message to that file first, using the git identity already configured in the copy. In the commit body, add a paragraph headed `Adversarial review:` that lists the reviewer's findings and what you did about each. The pull request body carries the commit messages, and the repository's review-gate check looks for that heading.\n", in.Branch, in.Dir, in.Dir)
 	b.WriteString("- Stop once the work is committed locally. Do not push, open a pull request, or call the GitHub API: the dispatcher pushes the branch and opens the pull request after your session goes idle.\n")
-	fmt.Fprintf(&b, "- Cite the upstream issue (%s) in commit bodies and in any CHANGELOG bullet, so a cherry-pick upstream carries the right link.\n", in.Upstream)
+	fmt.Fprintf(&b, "- Cite the upstream issue (%s) in commit bodies and in any changelog fragment under changelog.d/, so a cherry-pick upstream carries the right link.\n", in.Upstream)
 	return b.String()
 }

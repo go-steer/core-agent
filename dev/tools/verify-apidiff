@@ -17,9 +17,10 @@
 # dev/api-surface.txt against the latest release tag using
 # golang.org/x/exp/cmd/apidiff.
 #
-# An incompatible change fails the check unless Either:
+# An incompatible change fails the check unless either:
 #   - its `<package> <symbol>` is listed in dev/api-breaks.txt, or
-#   - the ## [Unreleased] section of CHANGELOG.md contains a
+#   - a `changelog.d/<issue>[-<slug>].breaking.md` fragment (or a
+#     pre-release section since BASE_TAG in CHANGELOG.md) contains a
 #     `**BREAKING:**` bullet whose line names BOTH the package
 #     (`pkg/foo` or `foo` in backticks) AND the symbol (`Bar`,
 #     `Type.Method` or `foo.Bar` in backticks).
@@ -38,6 +39,7 @@ cd "$ROOT"
 SURFACE_FILE="dev/api-surface.txt"
 BREAKS_FILE="dev/api-breaks.txt"
 CHANGELOG_FILE="CHANGELOG.md"
+CHANGELOG_DIR="${CHANGELOG_DIR:-changelog.d}"
 
 if [[ ! -f "$SURFACE_FILE" ]]; then
   echo "FAIL: missing $SURFACE_FILE" >&2
@@ -75,8 +77,9 @@ trap cleanup EXIT
 git archive "$BASE_TAG" | tar -x -C "$BASE_TREE"
 
 # Extract ## [Unreleased] plus any pre-release sections since BASE_TAG
-# so promoting [Unreleased] to a dev/rc heading does not drop
-# **BREAKING:** acknowledgements before the next GA tag is cut (#1427).
+# so promoting changelog.d/ to a dev/rc heading does not drop
+# **BREAKING:** acknowledgements before the next GA tag is cut (#1427),
+# and append all changelog.d/*.breaking.md fragments (#1619).
 UNRELEASED=""
 BASE_VERSION="${BASE_TAG#v}"
 if [[ -f "$CHANGELOG_FILE" ]]; then
@@ -89,6 +92,11 @@ if [[ -f "$CHANGELOG_FILE" ]]; then
     }
     in_unrel { print }
   ' "$CHANGELOG_FILE")"
+fi
+if [[ -d "$CHANGELOG_DIR" ]]; then
+  while IFS= read -r -d '' frag; do
+    UNRELEASED+=$'\n'"$(cat "$frag")"
+  done < <(find "$CHANGELOG_DIR" -maxdepth 1 -type f -name '*.breaking.md' -print0 | sort -z)
 fi
 
 ack_in_breaks_file() {
@@ -245,7 +253,7 @@ if [[ ${#unacked[@]} -gt 0 ]]; then
   done
   echo "" >&2
   echo "Either restore compatibility, record the break in $BREAKS_FILE," >&2
-  echo "or add a **BREAKING:** bullet under ## [Unreleased] in $CHANGELOG_FILE." >&2
+  echo "or add a **BREAKING:** fragment in ${CHANGELOG_DIR}/<issue>[-<slug>].breaking.md." >&2
   echo "See docs/compatibility-policy.md." >&2
   exit 1
 fi

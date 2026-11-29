@@ -33,14 +33,14 @@ page's existing voice and formatting. Do not restructure the page.
 ## Constraints
 
 - **Docs only.** Do not change any `.go` file, any script, or any test.
-  `CHANGELOG.md` is the one path outside `docs/` you may touch. The
+  `changelog.d/` is the one path outside `docs/` you may touch. The
   page you are editing is on the published site, and `AGENTS.md`'s
-  "Which doc changes are user-visible" rule gives that a bullet.
+  "Which doc changes are user-visible" rule gives that a fragment.
 - Keep it short. A reader should get the hazard, the diagnostic and the
   fix without scrolling.
 - Run `dev/ci/presubmits/verify-docs-lint` before you push. If you changed
-  nothing outside `docs/`, that plus `verify-no-agent-attribution` and
-  `verify-release-notes` (if you touched `CHANGELOG.md`) is the relevant
+  nothing outside `docs/` and `changelog.d/`, that plus
+  `verify-no-agent-attribution` and `verify-release-notes` is the relevant
   sweep.
 - Work on a branch named `docs/selfdev-<RUN_ID>`. Every `<RUN_ID>` in
   this file has already been replaced with the actual run id before you

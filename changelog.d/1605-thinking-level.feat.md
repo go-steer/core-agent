@@ -1,0 +1,1 @@
+- **`model.thinking_level` sets how hard the model thinks (`pkg/config`, `agent.WithThinkingLevel`).** `minimal` to `max`, mapped per model by core-models; subagents inherit it unless they set their own, side calls keep theirs. ([#1605](https://github.com/go-steer/core-agent/issues/1605))

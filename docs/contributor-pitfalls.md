@@ -118,27 +118,21 @@ head branch closes the PR.
 
 ---
 
-## Stacked PRs and the CHANGELOG version-heading duplication
+## Stacked PRs and the CHANGELOG version-heading duplication (retired by #1619)
 
-The ordinary stacked-PR procedure is in the
-[`stacked-pr-order`](../.agents/skills/stacked-pr-order/SKILL.md) skill. The
-hazard that needs the long form is this one.
+**Retired.** Since [#1619](https://github.com/go-steer/core-agent/issues/1619),
+feature and fix PRs add per-PR fragment files under `changelog.d/` and never
+edit `CHANGELOG.md`; `## [Unreleased]` stays static between releases and
+`verify-release-notes` rejects direct edits to it. Because stacked branches
+and release-promotion commits no longer edit the same `## [Unreleased]` lines
+in `CHANGELOG.md`, the duplicate-heading hazard below is eliminated.
 
-**What happens.** A base-update on a branch stacked on a release-promotion PR
-silently duplicates the CHANGELOG version heading.
-- Both sides carry the identical `## [Unreleased]` → `## [X.Y.Z-pre] — DATE`
-  rename, and git resolves two identical insertions **without a conflict**.
-- The stacked PR's bullet ends up filed under a release that was already
-  tagged from a commit that demonstrably lacks it.
-- No check catches the duplicate heading automatically (`verify-release-notes`
-  checks `[Unreleased]` bullet formatting on `CHANGELOG.md`, not duplicate
-  version headings, and `verify-docs-lint` passes on the duplicated file).
-
-**What to do.** After any base-update on such a branch, read
-`git diff <base>...HEAD -- CHANGELOG.md` (the three-dot diff), not the merge's
-exit code. A one-line check is `grep -nE '^## \[' CHANGELOG.md | head`.
-
-Observed on #993.
+**Historical incident (#993).** Previously, a base-update on a branch stacked
+on a release-promotion PR could silently duplicate a `## [X.Y.Z-pre] — DATE`
+heading because both sides carried identical `## [Unreleased]` renames that
+git resolved without a conflict, filing an unreleased bullet under a release
+already tagged without it. That hazard motivated replacing PR edits to
+`CHANGELOG.md` with `changelog.d/` fragments.
 
 ---
 
@@ -268,10 +262,10 @@ on a live target, and it sat outside a sweep that believed it was inside one.
 
 ## "Which doc changes are user-visible": the history
 
-Before this rule, `AGENTS.md` said every doc change gets a CHANGELOG bullet.
+Before this rule, `AGENTS.md` said every doc change gets a changelog entry.
 Practice almost never did that: 7 of 99 docs-only commits on `main` carried
 one. So the rule narrowed the text for internal docs and changed practice for
-the published site.
+the published site (now recorded as a `changelog.d/<issue>.docs.md` fragment).
 
 The first self-development run (#1116) exposed the gap. It followed the text,
 and its grader had encoded the practice.

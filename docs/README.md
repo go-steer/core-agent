@@ -31,7 +31,6 @@ live in [`archive/`](archive/).
 
 ## Open (`proposed`) feature designs
 
-- [`changelog-fragments-design.md`](changelog-fragments-design.md) — **proposed**: replace direct PR edits to `CHANGELOG.md` with per-PR fragments under `changelog.d/`, folded at tag time by `cut-dev-tag.sh` and `cut-ga-tag.sh` ([#1619](https://github.com/go-steer/core-agent/issues/1619))
 - [`subagent-roster-design.md`](subagent-roster-design.md) — **proposed**: opt-in builtin subagents (`extends: builtin:explore|plan|general`) resolved to plain `SubagentSpec`s at config load, measured on the self-dev T1 replay rig before the recipe adopts them ([#1116](https://github.com/go-steer/core-agent/issues/1116), [#952](https://github.com/go-steer/core-agent/issues/952))
 - [`subagent-coordination-design.md`](subagent-coordination-design.md) — **proposed**: deterministic fan-out with join (`spawn_agents`), non-serializing `wait`, configurable caps, parent → child steering (`send_message`, `list_agents`), reports routed to the spawner, and limits carried across the A2A hop ([#1220](https://github.com/go-steer/core-agent/issues/1220))
 - [`external-state-design.md`](external-state-design.md) — **proposed**: failover without a shared database: pluggable transcript / control / index / memory stores (SQL, Redis, Agent Engine Sessions + Memory Bank, Kubernetes Lease) and single-writer residency leases
@@ -61,6 +60,7 @@ live in [`archive/`](archive/).
 
 ### Shipped designs & milestone plans (`Status: shipped`)
 
+- [`archive/changelog-fragments-design.md`](archive/changelog-fragments-design.md) — **shipped**: replace direct PR edits to `CHANGELOG.md` with per-PR fragments under `changelog.d/`, folded at tag time by `cut-dev-tag.sh` and `cut-ga-tag.sh` ([#1619](https://github.com/go-steer/core-agent/issues/1619))
 - [`archive/thinking-level-design.md`](archive/thinking-level-design.md) — **shipped**: `model.thinking_level`, one thinking setting across providers via core-models' `ThinkingLevel`, applied to the agent's own turns ([#1605](https://github.com/go-steer/core-agent/issues/1605))
 - [`archive/acceptance-m1.md`](archive/acceptance-m1.md) — **shipped**: M1 acceptance plan (library + CLI extraction)
 - [`archive/acceptance-m2.md`](archive/acceptance-m2.md) — **shipped**: M2 acceptance plan (Anthropic via Vertex AI)

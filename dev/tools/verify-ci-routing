@@ -118,11 +118,13 @@ is_non_go_path() {
 
   # Explicit non-Go allowlist.
   case "$p" in
-    # Markdown outside the Go-tested/embedded trees above (docs/, SKILLS/,
-    # dev/ READMEs & UAT notes, extras/ READMEs, root AGENTS.md, CHANGELOG.md,
-    # CONTRIBUTING.md, CODE_OF_CONDUCT.md). CHANGELOG.md is additionally
-    # flagged via changelog_changed so `test` still runs verify-apidiff,
-    # verify-release-notes, and the changelog Go invariant tests on it.
+    # Markdown outside the Go-tested/embedded trees above (docs/, changelog.d/,
+    # SKILLS/, dev/ READMEs & UAT notes, extras/ READMEs, root AGENTS.md,
+    # CHANGELOG.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md). CHANGELOG.md and
+    # changelog.d/ are additionally flagged via changelog_changed,
+    # release_notes_changed, and breaking_fragment_changed so `test` still
+    # runs verify-release-notes, verify-apidiff, and CHANGELOG.md Go invariant
+    # tests on non-Go PRs (#1619).
     *.md)
       return 0
       ;;
@@ -151,6 +153,8 @@ is_non_go_path() {
 
 GO_REQUIRED=true
 CHANGELOG_CHANGED=false
+RELEASE_NOTES_CHANGED=false
+BREAKING_FRAGMENT_CHANGED=false
 CLASSIFY_REASON=""
 
 # sanitize_log_path TEXT — render TEXT as a single printable ASCII line with
@@ -181,13 +185,16 @@ sys.stdout.write("".join(out).replace("::", "%3A%3A").replace("##[", "%23%23%5B"
 }
 
 # classify_paths_stdin_z — read NUL-delimited repo-relative paths on stdin and
-# set GO_REQUIRED, CHANGELOG_CHANGED, CLASSIFY_REASON. Fails closed if a
-# trailing record lacks a NUL terminator (e.g. a truncated stream or manual
-# caller forgetting the terminating NUL).
+# set GO_REQUIRED, CHANGELOG_CHANGED, RELEASE_NOTES_CHANGED,
+# BREAKING_FRAGMENT_CHANGED, and CLASSIFY_REASON. Fails closed if a trailing
+# record lacks a NUL terminator (e.g. a truncated stream or manual caller
+# forgetting the terminating NUL).
 classify_paths_stdin_z() {
   local count=0
   local go_req=false
   local changelog=false
+  local release_notes=false
+  local breaking_frag=false
   local partial=false
   local first_go=""
   local safe_first=""
@@ -197,6 +204,12 @@ classify_paths_stdin_z() {
     count=$((count + 1))
     if [[ "$p" == "CHANGELOG.md" ]]; then
       changelog=true
+      release_notes=true
+    elif [[ "$p" == changelog.d/* ]]; then
+      release_notes=true
+      if [[ "$p" == changelog.d/*.breaking.md ]]; then
+        breaking_frag=true
+      fi
     fi
     if ! is_non_go_path "$p"; then
       go_req=true
@@ -209,6 +222,8 @@ classify_paths_stdin_z() {
   if [[ "$partial" == "true" ]]; then
     GO_REQUIRED=true
     CHANGELOG_CHANGED=false
+    RELEASE_NOTES_CHANGED=false
+    BREAKING_FRAGMENT_CHANGED=false
     CLASSIFY_REASON="unterminated trailing path record (fail closed)"
     return 0
   fi
@@ -216,17 +231,25 @@ classify_paths_stdin_z() {
   if [[ "$count" -eq 0 ]]; then
     GO_REQUIRED=true
     CHANGELOG_CHANGED=false
+    RELEASE_NOTES_CHANGED=false
+    BREAKING_FRAGMENT_CHANGED=false
     CLASSIFY_REASON="empty changed-file list (fail closed)"
     return 0
   fi
 
   GO_REQUIRED="$go_req"
   CHANGELOG_CHANGED="$changelog"
+  RELEASE_NOTES_CHANGED="$release_notes"
+  BREAKING_FRAGMENT_CHANGED="$breaking_frag"
   if [[ "$go_req" == "true" ]]; then
     safe_first="$(sanitize_log_path "$first_go")"
     CLASSIFY_REASON="Go-relevant change detected (${safe_first}; ${count} file(s) changed)"
   elif [[ "$changelog" == "true" ]]; then
     CLASSIFY_REASON="non-Go change with CHANGELOG.md (${count} file(s) changed)"
+  elif [[ "$breaking_frag" == "true" ]]; then
+    CLASSIFY_REASON="non-Go change with changelog.d/*.breaking.md (${count} file(s) changed)"
+  elif [[ "$release_notes" == "true" ]]; then
+    CLASSIFY_REASON="non-Go change with changelog.d/ fragment(s) (${count} file(s) changed)"
   else
     CLASSIFY_REASON="non-Go change only (${count} file(s) changed)"
   fi
@@ -251,6 +274,8 @@ classify_git_repo() {
       else
         GO_REQUIRED=true
         CHANGELOG_CHANGED=false
+        RELEASE_NOTES_CHANGED=false
+        BREAKING_FRAGMENT_CHANGED=false
         CLASSIFY_REASON="pull_request checkout is not a 2-parent merge commit (fail closed)"
         return 0
       fi
@@ -266,6 +291,8 @@ classify_git_repo() {
       else
         GO_REQUIRED=true
         CHANGELOG_CHANGED=false
+        RELEASE_NOTES_CHANGED=false
+        BREAKING_FRAGMENT_CHANGED=false
         CLASSIFY_REASON="push before-SHA missing, all-zeros, or unreachable (fail closed)"
         return 0
       fi
@@ -273,6 +300,8 @@ classify_git_repo() {
     *)
       GO_REQUIRED=true
       CHANGELOG_CHANGED=false
+      RELEASE_NOTES_CHANGED=false
+      BREAKING_FRAGMENT_CHANGED=false
       CLASSIFY_REASON="unsupported event '$(sanitize_log_path "$event")' (fail closed)"
       return 0
       ;;
@@ -288,6 +317,8 @@ classify_git_repo() {
     rm -f "$tmp_diff"
     GO_REQUIRED=true
     CHANGELOG_CHANGED=false
+    RELEASE_NOTES_CHANGED=false
+    BREAKING_FRAGMENT_CHANGED=false
     CLASSIFY_REASON="git diff failed for $(sanitize_log_path "$base_ref")..$(sanitize_log_path "$head_ref") (fail closed)"
     return 0
   fi
@@ -300,11 +331,15 @@ emit_classification() {
   local gh_out="${1:-}"
   printf 'go_required=%s\n' "$GO_REQUIRED"
   printf 'changelog_changed=%s\n' "$CHANGELOG_CHANGED"
+  printf 'release_notes_changed=%s\n' "$RELEASE_NOTES_CHANGED"
+  printf 'breaking_fragment_changed=%s\n' "$BREAKING_FRAGMENT_CHANGED"
   printf 'reason=%s\n' "$CLASSIFY_REASON" >&2
   if [[ -n "$gh_out" ]]; then
     {
       printf 'go_required=%s\n' "$GO_REQUIRED"
       printf 'changelog_changed=%s\n' "$CHANGELOG_CHANGED"
+      printf 'release_notes_changed=%s\n' "$RELEASE_NOTES_CHANGED"
+      printf 'breaking_fragment_changed=%s\n' "$BREAKING_FRAGMENT_CHANGED"
     } >>"$gh_out"
   fi
 }
@@ -2140,17 +2175,26 @@ self_test() {
     failures=$((failures + 1))
   }
 
-  expect_paths() {
-    local label="$1" want_go="$2" want_cl="$3"
-    shift 3
+  expect_paths_full() {
+    local label="$1" want_go="$2" want_cl="$3" want_rn="$4" want_brk="$5"
+    shift 5
     if [[ $# -eq 0 ]]; then
       classify_paths_stdin_z </dev/null
     else
       classify_paths_stdin_z < <(printf '%s\0' "$@")
     fi
-    if [[ "$GO_REQUIRED" != "$want_go" || "$CHANGELOG_CHANGED" != "$want_cl" ]]; then
-      fail_case "${label}: got go_required=${GO_REQUIRED} changelog_changed=${CHANGELOG_CHANGED}, want go_required=${want_go} changelog_changed=${want_cl}"
+    if [[ "$GO_REQUIRED" != "$want_go" \
+       || "$CHANGELOG_CHANGED" != "$want_cl" \
+       || "$RELEASE_NOTES_CHANGED" != "$want_rn" \
+       || "$BREAKING_FRAGMENT_CHANGED" != "$want_brk" ]]; then
+      fail_case "${label}: got go=${GO_REQUIRED} cl=${CHANGELOG_CHANGED} rn=${RELEASE_NOTES_CHANGED} brk=${BREAKING_FRAGMENT_CHANGED}, want ${want_go} ${want_cl} ${want_rn} ${want_brk}"
     fi
+  }
+
+  expect_paths() {
+    local label="$1" want_go="$2" want_cl="$3"
+    shift 3
+    expect_paths_full "$label" "$want_go" "$want_cl" "$want_cl" false "$@"
   }
 
   # mutate_file FILE OLD NEW — portable (no GNU sed -i) replacement that
@@ -2199,8 +2243,16 @@ PY
   expect_paths "docs-only root Dockerfile + release workflow" false false \
     "Dockerfile" ".dockerignore" ".github/workflows/release.yml" ".github/workflows/docs-lint.yml"
   expect_paths "docs-only CHANGELOG.md" false true "CHANGELOG.md"
-  expect_paths "docs + CHANGELOG.md (T0 shape)" false true \
+  expect_paths "docs + CHANGELOG.md (legacy T0 shape)" false true \
     "docs/site/src/content/docs/reference/configuration.md" "CHANGELOG.md"
+  expect_paths_full "docs + changelog.d/ docs fragment (T0 shape)" false false true false \
+    "docs/site/src/content/docs/reference/configuration.md" "changelog.d/1619.docs.md"
+  expect_paths_full "changelog.d/ README.md" false false true false "changelog.d/README.md"
+  expect_paths_full "changelog.d/ breaking fragment" false false true true "changelog.d/1700.breaking.md"
+  expect_paths_full "changelog.d/ non-md file (fail closed)" true false true false "changelog.d/notes.txt"
+  expect_paths_full "changelog.d/ Go file (fail closed)" true false true false "changelog.d/helper.go"
+  expect_paths_full "mixed Go + changelog.d/ breaking fragment" true false true true \
+    "pkg/agent/agent.go" "changelog.d/1700.breaking.md"
 
   # Mixed Go + docs (the exact #1271 bug class!) -> MUST require full Go CI.
   expect_paths "mixed Go + docs (#1271)" true false "CONTRIBUTING.md" "pkg/agent/agent.go"
@@ -2355,6 +2407,43 @@ PY
   classify_git_repo "$repo" "pull_request" ""
   if [[ "$GO_REQUIRED" != "true" ]]; then
     fail_case "git PR rename laundering (git mv pkg/foo/a.go docs/a.md): got go=${GO_REQUIRED}, want true"
+  fi
+
+  # Simulate breaking-fragment rename laundering + non-ASCII filename under changelog.d/.
+  git -C "$repo" checkout -q main
+  mkdir -p "$repo/changelog.d"
+  printf -- '- **BREAKING:** Drop `pkg/foo` `Bar`. ([#42](https://github.com/go-steer/core-agent/issues/42))\n' \
+    >"$repo/changelog.d/42.breaking.md"
+  git -C "$repo" add changelog.d/42.breaking.md
+  git -C "$repo" commit -qm "feat: add breaking fragment"
+  local main_brk_sha
+  main_brk_sha="$(git -C "$repo" rev-parse HEAD)"
+
+  git -C "$repo" checkout -q -b pr-rename-brk "$main_brk_sha"
+  mkdir -p "$repo/docs"
+  git -C "$repo" mv changelog.d/42.breaking.md docs/42-moved.md
+  git -C "$repo" commit -qm "docs: move breaking fragment out of changelog.d"
+  local pr_rename_brk_sha
+  pr_rename_brk_sha="$(git -C "$repo" rev-parse HEAD)"
+  git -C "$repo" checkout -q --detach "$main_brk_sha"
+  git -C "$repo" merge --no-ff --no-edit -q "$pr_rename_brk_sha"
+  classify_git_repo "$repo" "pull_request" ""
+  if [[ "$GO_REQUIRED" != "false" || "$RELEASE_NOTES_CHANGED" != "true" || "$BREAKING_FRAGMENT_CHANGED" != "true" ]]; then
+    fail_case "git PR rename breaking fragment: got go=${GO_REQUIRED} rn=${RELEASE_NOTES_CHANGED} brk=${BREAKING_FRAGMENT_CHANGED}, want false true true"
+  fi
+
+  git -C "$repo" checkout -q -b pr-nonascii "$main_brk_sha"
+  printf -- '- **Bad.** Non-ASCII filename. ([#99](https://github.com/go-steer/core-agent/issues/99))\n' \
+    >"$repo/changelog.d/café.md"
+  git -C "$repo" add "changelog.d/café.md"
+  git -C "$repo" commit -qm "docs: add non-ASCII fragment"
+  local pr_nonascii_sha
+  pr_nonascii_sha="$(git -C "$repo" rev-parse HEAD)"
+  git -C "$repo" checkout -q --detach "$main_brk_sha"
+  git -C "$repo" merge --no-ff --no-edit -q "$pr_nonascii_sha"
+  classify_git_repo "$repo" "pull_request" ""
+  if [[ "$GO_REQUIRED" != "false" || "$RELEASE_NOTES_CHANGED" != "true" ]]; then
+    fail_case "git PR non-ASCII changelog.d/ filename: got go=${GO_REQUIRED} rn=${RELEASE_NOTES_CHANGED}, want false true"
   fi
 
   # Simulate pull_request where checkout is NOT a merge commit -> fail closed.

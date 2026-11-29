@@ -14,23 +14,7 @@ Remaining packages under `pkg/` (`agentenv`, `approval`, `attach`, `attachadapte
 
 ## [Unreleased]
 
-### Changes by Kind
-
-#### Feature
-- **`model.thinking_level` sets how hard the model thinks (`pkg/config`, `agent.WithThinkingLevel`).** `minimal` to `max`, mapped per model by core-models; subagents inherit it unless they set their own, side calls keep theirs. ([#1605](https://github.com/go-steer/core-agent/issues/1605))
-- **Bump `core-models` and `core-models/adkv2` to `v0.16.0` and `genai` to `v1.79.1`.** Claude 5.5 request rules, Gemini 4 thinking levels, and the otel/trace fix for GO-2026-6974; anthropic-sdk-go becomes indirect. ([#1605](https://github.com/go-steer/core-agent/issues/1605))
-
-#### Bug or Regression
-- **Fold non-Go fast path into `ci.yml` and remove `ci-docs.yml` (`dev/tools/verify-ci-routing`).** Stops mixed Go+docs PRs from passing required checks via no-op jobs; each job classifies diffs fail-closed. ([#1271](https://github.com/go-steer/core-agent/issues/1271))
-- **Keep tool declarations on the final-report call (`pkg/agent`).** `final_report` withdraws tools via dispatch and function calling (NONE, or VALIDATED to `finish_task`), so Claude 5.5 accepts the replayed thinking. ([#1623](https://github.com/go-steer/core-agent/issues/1623))
-- **Frame a compaction summary at index 0 (`pkg/agent`).** With `WithCompactor`, a session starting with its summary or checkpoint now gets the user-role rewrite and handover framing instead of the bare summary. ([#1598](https://github.com/go-steer/core-agent/issues/1598))
-- **A Gemini stream that fails mid-answer fails the call (`pkg/models/gemini`).** genai v1.79.1 (via core-models v0.16.0) raises an SSE error event as `genai.APIError` rather than completing with the partial text; a test pins it. ([#1600](https://github.com/go-steer/core-agent/issues/1600))
-- **Gate Gemini parallelism quirk on enabled tools (`pkg/agent`).** Omits disabled file, grep, shell, and edit examples across direct tools and toolsets, and skips the quirk on tool-less agents. ([#1608](https://github.com/go-steer/core-agent/issues/1608))
-- **Keep subagent descriptions out of child ADK identity prompts (`pkg/agent`, `cmd/core-agent`).** Adds `agent.WithSubagentDescription` so `spec.Description` stays on parent tools without ADK echoing routing prose to the child. ([#1607](https://github.com/go-steer/core-agent/issues/1607))
-- **Skip digest wrap on subagents without `retrieve_raw` (`cmd/core-agent`, `pkg/mcp`).** Disables MCP and survey digesting when a subagent omits `retrieve_raw`, preserving `tools: []` and avoiding dead `call_id`s. ([#1604](https://github.com/go-steer/core-agent/issues/1604))
-- **Omit MCP elicitation in non-TUI runs (`cmd/core-agent`, `pkg/mcp`).** `--no-repl`, `-p`, `--no-tui`, and non-TTY runs pass a `nil` elicitor so clients omit elicitation instead of hanging on an undrained TUI channel. ([#1606](https://github.com/go-steer/core-agent/issues/1606))
-- **End what a cancelled `bash` call started (`pkg/tools`, `cmd/core-agent`).** Unix: the command's process group is signalled; headless `-p` cancels on SIGINT/SIGHUP. A command reading `/dev/tty` now stops (SIGTTIN) until the timeout. ([#1597](https://github.com/go-steer/core-agent/issues/1597))
-- **Wire durable write gate and effect outbox (`cmd/core-agent`, `pkg/compose`, `pkg/agent`).** Registers `effects` then `approval` on CLI, daemon, and subagent runners with `WrapSubRunner` to park unapproved writes. ([#1593](https://github.com/go-steer/core-agent/issues/1593))
+_Unreleased entries live in [`changelog.d/`](changelog.d/) and are folded here at release time._
 
 ## [3.2.0] — 2026-11-20
 

@@ -495,12 +495,14 @@ var changelogHeading = regexp.MustCompile(`^##\s+\[v?\d+\.\d+\.\d+(?:-[0-9A-Za-z
 // changelogHeadingVersion extracts the version out of such a heading.
 var changelogHeadingVersion = regexp.MustCompile(`\[([^\]]+)\]`)
 
-// FoldTrailerPrefix is the literal dev/release/cut-ga-tag.sh writes when
-// it folds pre-release sections into a GA entry. See ReleasedVersions.
+// FoldTrailerPrefix is the literal dev/release/cut-ga-tag.sh (via
+// dev/release/fold-fragments.py) writes when it folds pre-release
+// sections into a GA entry. See ReleasedVersions.
 //
 // TestFoldTrailerMatchesReleaseScript asserts this string still appears
-// in cut-ga-tag.sh, so a reword there fails here instead of silently
-// costing this check its memory of every dev tag.
+// in fold-fragments.py (and that cut-ga-tag.sh still delegates to it),
+// so a reword there fails here instead of silently costing this check
+// its memory of every dev tag.
 const FoldTrailerPrefix = "_Pre-release history: cut incrementally as "
 
 // foldTrailerTag matches one backticked tag inside that trailer:
@@ -528,7 +530,7 @@ var foldTrailerTag = regexp.MustCompile("`([^`]+)`")
 //
 // Strictly it answers "did someone write release notes", not "was an
 // image published". Those coincide here by construction:
-// dev/release/cut-dev-tag.sh and cut-ga-tag.sh promote [Unreleased] into
+// dev/release/cut-dev-tag.sh and cut-ga-tag.sh fold changelog.d/ into
 // a versioned section as part of the release commit, and
 // release-images.yml publishes off the tag pushed with it. The gaps run
 // in both directions and both are narrow:

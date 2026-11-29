@@ -1,8 +1,22 @@
 #!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 #
 # Cut a GA (stable) tag by folding every pre-release section since the
-# last GA — plus `## [Unreleased]` — into a cumulative `## [X.Y.Z]`
-# entry, then reseeding a fresh empty `## [Unreleased]` above it.
+# last GA — plus any remaining `changelog.d/*.md` fragments — into a
+# cumulative `## [X.Y.Z]` entry, removing folded fragments, and keeping
+# `## [Unreleased]` as the static pointer above it.
 #
 # Why the fold: a GA changelog entry should be the "since last GA"
 # story an operator upgrading from vX.(Y-1).0 reads, not just what
@@ -13,23 +27,25 @@
 # What the script does:
 #
 #   1. Preflight guards (mirror release.yml).
-#   2. Extract bullets from every section between `## [Unreleased]`
-#      and the previous GA — grouped by kind (Feature / Bug / Docs /
-#      Cleanup / Changed). Bullets starting with `**BREAKING:**` are
-#      hoisted to a top-level `### Breaking Changes` section.
+#   2. Collect bullets from `changelog.d/*.md` (sorted deterministically)
+#      plus every pre-release section between `## [Unreleased]` and the
+#      previous GA — grouped by kind (Feature / Bug or Regression /
+#      Documentation / Other (Cleanup) / Security / Changed). `.breaking.md`
+#      fragments and bullets starting with `**BREAKING:**` are hoisted to
+#      a top-level `### Breaking Changes` section.
 #   3. Compose the new `## [X.Y.Z] — YYYY-MM-DD` section with a
 #      `<HEADLINE — replace this paragraph before committing>`
 #      placeholder for the operator-facing summary, the hoisted
 #      breaking-changes section (if any), and the merged bullets.
-#   4. Append a pre-release-history trailer listing the dev tags
+#   4. Append a pre-release-history trailer listing the dev/rc tags
 #      that were folded (with their original dates).
-#   5. Delete the folded pre-release sections.
-#   6. Reseed `## [Unreleased]` above the new GA entry.
+#   5. Delete the folded pre-release sections and folded fragment files.
+#   6. Keep `## [Unreleased]` static above the new GA entry.
 #   7. Print the git commands to commit + tag + push + do the
 #      required v(X.Y+1).0-dev follow-up bump.
 #
 # Usage: cut-ga-tag.sh vX.Y.Z
-#   e.g.: cut-ga-tag.sh v2.8.0
+#   e.g.: cut-ga-tag.sh v3.3.0
 #
 # Editorial pass after this script runs:
 #   - Replace the `<HEADLINE — ...>` placeholder with a real 3-5
@@ -39,17 +55,20 @@
 #     them as one flat list per kind; sub-grouping is human editorial
 #     that can't be automated meaningfully.
 #
-# This script edits CHANGELOG.md in place and shows the diff, but does
-# NOT commit, tag, or push. Follow the printed steps to finish the cut.
+# This script edits CHANGELOG.md and removes folded fragments in place,
+# showing the diff, but does NOT commit, tag, or push. Follow the printed
+# steps to finish the cut.
 
 set -euo pipefail
 
-TAG="${1:?TAG required (e.g. v2.8.0)}"
+TAG="${1:?TAG required (e.g. v3.3.0)}"
 CHANGELOG="${CHANGELOG:-CHANGELOG.md}"
+CHANGELOG_DIR="${CHANGELOG_DIR:-changelog.d}"
+FOLD_HELPER="$(cd "$(dirname "$0")" && pwd)/fold-fragments.py"
 
 # Stable tags only. Pre-releases flow through cut-dev-tag.sh.
 if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "error: expected vX.Y.Z (e.g. v2.8.0); got: ${TAG}" >&2
+  echo "error: expected vX.Y.Z (e.g. v3.3.0); got: ${TAG}" >&2
   echo "for dev / rc / pre-release tags see cut-dev-tag.sh" >&2
   exit 1
 fi
@@ -66,9 +85,9 @@ if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
 fi
 
 # Preflight: run the release-time guards that .github/workflows/release.yml
-# runs, BEFORE we carve the CHANGELOG. See cut-dev-tag.sh for the origin
-# story (2026-07-18 v2.7.0-dev.4 retag). Keep these two blocks in sync —
-# both scripts should reject the same drift.
+# runs, BEFORE we fold fragments into CHANGELOG.md. See cut-dev-tag.sh for
+# the origin story (2026-07-18 v2.7.0-dev.4 retag). Keep these two blocks in
+# sync — both scripts should reject the same drift.
 echo "── Preflight: release guards ────────────────────────────"
 
 # Guard 1: pricing catalog freshness.
@@ -154,194 +173,19 @@ echo ""
 
 TODAY="$(git log -1 --format='%cs')"  # commit-date of HEAD, YYYY-MM-DD
 
-# The heavy lifting — parse the CHANGELOG into sections, identify what
-# to fold (everything between [Unreleased] and the previous GA), merge
-# bullets by kind, hoist BREAKING bullets, compose the GA entry.
-#
-# Kept in Python for parsing sanity; bash text-munging on this scale
-# would be brittle. `cut-dev-tag.sh` uses the same pattern.
-python3 - "$CHANGELOG" "$TAG" "$TODAY" <<'PY'
-import re
-import sys
-from collections import OrderedDict
-
-path, tag, today = sys.argv[1:]
-version = tag.removeprefix("v")
-src = open(path).read()
-
-# Split into sections at `## [` headers. Keep the header WITH its body.
-# The first "section" is the CHANGELOG preamble (before any `## [`).
-parts = re.split(r"(?m)(?=^## \[)", src)
-if not parts or not parts[0].startswith("# "):
-    # No preamble; keep first split as-is.
-    pass
-preamble, sections = parts[0], parts[1:]
-
-def parse_header(section):
-    """Return (label, is_ga, is_unreleased). label is the raw bracketed name."""
-    m = re.match(r"## \[([^\]]+)\](?: — (\d{4}-\d{2}-\d{2}))?", section)
-    if not m:
-        return (None, False, False)
-    label = m.group(1)
-    if label == "Unreleased":
-        return (label, False, True)
-    is_ga = bool(re.fullmatch(r"\d+\.\d+\.\d+", label))
-    return (label, is_ga, False)
-
-# Find the range to fold: [Unreleased] (index 0) plus every pre-release
-# section up to but not including the previous GA. If no previous GA
-# exists (fresh repo), fold everything before hitting a non-parseable
-# section — the "everything since the beginning" case.
-if not sections:
-    sys.exit(f"error: {path} has no `## [` sections")
-
-first_label, _, first_is_unreleased = parse_header(sections[0])
-if not first_is_unreleased:
-    sys.exit(f"error: expected `## [Unreleased]` as first section; found `## [{first_label}]`")
-
-# Refuse if we'd overwrite an existing GA entry with the target version.
-for s in sections:
-    label, is_ga, _ = parse_header(s)
-    if is_ga and label == version:
-        sys.exit(f"error: `## [{version}]` already exists in {path}")
-
-fold_end = len(sections)  # inclusive-exclusive upper bound
-for i, s in enumerate(sections[1:], start=1):
-    _, is_ga, _ = parse_header(s)
-    if is_ga:
-        fold_end = i
-        break
-
-to_fold = sections[:fold_end]  # [Unreleased] + pre-release sections
-tail = sections[fold_end:]     # previous GA and everything below
-
-# Collect bullets by kind. Preserve source order within each kind.
-# Kinds appear as `#### <Name>` sub-headers inside `### Changes by Kind`.
-KIND_ORDER = ["Changed", "Feature", "Bug or Regression", "Other (Cleanup)", "Documentation"]
-buckets = OrderedDict((k, []) for k in KIND_ORDER)
-extra_kinds = OrderedDict()   # any unexpected kind we should still keep
-breaking = []                 # hoisted `**BREAKING:**` bullets (Changed)
-explicit_breaking = []        # existing `### Breaking Changes` bodies
-folded_meta = []              # [(label, date)] for the trailer
-
-for section in to_fold:
-    label, _, is_unreleased = parse_header(section)
-    if not is_unreleased:
-        # Capture the date if present so the trailer can render it.
-        m = re.match(r"## \[[^\]]+\] — (\d{4}-\d{2}-\d{2})", section)
-        folded_meta.append((label, m.group(1) if m else None))
-
-    # An existing `### Breaking Changes` block (typical of a hand-written
-    # [Unreleased] on a breaking-change PR) — take its bullets verbatim.
-    for m in re.finditer(
-        r"(?ms)^### Breaking Changes\s*\n(.*?)(?=^### |\Z)", section
-    ):
-        for bul in re.findall(r"(?m)^- .+(?:\n  .+)*", m.group(1)):
-            explicit_breaking.append(bul.rstrip())
-
-    # Bullets grouped under `#### <Kind>` sub-headers.
-    for m in re.finditer(
-        r"(?ms)^#### ([^\n]+?)\s*\n(.*?)(?=^#### |^### |^## |\Z)", section
-    ):
-        kind = m.group(1).strip()
-        body = m.group(2)
-        # Collect top-level bullets (skip italic sub-group headers like
-        # `_Digest stack:_` since we can't preserve their grouping across
-        # a merge — a human can re-add sub-groupings after the fold).
-        for bul in re.findall(r"(?m)^- .+(?:\n  .+)*", body):
-            bul = bul.rstrip()
-            # Hoist `**BREAKING:**` bullets out of `#### <Kind>` (canonically
-            # `#### Changed`, but any kind is hoisted so a misplaced bullet is
-            # never skipped by the non-major GA release guard).
-            if bul.startswith("- **BREAKING:**"):
-                # Strip the marker; the section header already labels it.
-                bul = "- " + bul[len("- **BREAKING:**"):].lstrip()
-                breaking.append(bul)
-                continue
-            if kind in buckets:
-                buckets[kind].append(bul)
-            else:
-                extra_kinds.setdefault(kind, []).append(bul)
-
-# Compose the new [Unreleased] + [X.Y.Z] block.
-lines = []
-lines.append("## [Unreleased]")
-lines.append("")
-lines.append(f"_No unreleased changes since [{version}]._")
-lines.append("")
-lines.append(f"## [{version}] — {today}")
-lines.append("")
-lines.append(
-    "<HEADLINE — replace this paragraph before committing. "
-    "Write a 3-5 sentence operator-facing summary of what changed "
-    f"between the previous GA and {version}: theme, top features, "
-    "notable breaking changes, migration story.>"
-)
-lines.append("")
-
-all_breaking = explicit_breaking + breaking
-if all_breaking:
-    if not re.fullmatch(r"\d+\.0\.0", version):
-        sys.exit(
-            f"error: cannot cut non-major GA release {tag} with breaking changes in {path} "
-            f"({len(all_breaking)} breaking bullet(s) found); a major version bump is required "
-            "(see docs/compatibility-policy.md)."
-        )
-    lines.append("### Breaking Changes")
-    lines.append("")
-    lines.extend(all_breaking)
-    lines.append("")
-
-lines.append("### Changes by Kind")
-lines.append("")
-any_bullets = False
-for kind in KIND_ORDER:
-    bullets = buckets[kind]
-    if not bullets:
-        continue
-    any_bullets = True
-    lines.append(f"#### {kind}")
-    lines.extend(bullets)
-    lines.append("")
-for kind, bullets in extra_kinds.items():
-    any_bullets = True
-    lines.append(f"#### {kind}")
-    lines.extend(bullets)
-    lines.append("")
-if not any_bullets:
-    sys.exit(
-        "error: found nothing to fold — no bullets in [Unreleased] "
-        "or any pre-release section between it and the previous GA. "
-        "Backfill [Unreleased] first (per AGENTS.md, every merged PR "
-        "should bump it), or use docs/release-process.md manually."
-    )
-
-# Pre-release history trailer — list the dev/rc tags we folded, with
-# their original dates, so operators can trace the granular timeline
-# back to the individual GitHub Release pages (which retain their
-# historical notes).
-if folded_meta:
-    parts_hist = []
-    for label, date in folded_meta:
-        parts_hist.append(f"`v{label}` ({date})" if date else f"`v{label}`")
-    lines.append(
-        "_Pre-release history: cut incrementally as "
-        + ", ".join(parts_hist)
-        + ". The GitHub Release pages for each pre-release tag retain "
-        "their historical release notes; this CHANGELOG folds them "
-        "into the GA entry per Keep a Changelog convention._"
-    )
-    lines.append("")
-
-new_block = "\n".join(lines)
-# Emit the new block followed by the tail (previous GA + everything below).
-out = preamble + new_block + "".join(tail)
-open(path, "w").write(out)
-PY
+python3 "$FOLD_HELPER" fold-ga \
+  --changelog "$CHANGELOG" \
+  --changelog-dir "$CHANGELOG_DIR" \
+  --tag "$TAG" \
+  --date "$TODAY"
 
 echo ""
 echo "── diff (head) ──────────────────────────────────────────"
-git --no-pager diff --stat -- "$CHANGELOG"
+if [[ -d "$CHANGELOG_DIR" ]]; then
+  git --no-pager diff --stat -- "$CHANGELOG" "$CHANGELOG_DIR"
+else
+  git --no-pager diff --stat -- "$CHANGELOG"
+fi
 echo ""
 # Capture first, truncate second. Do NOT "simplify" this back into
 # `git diff … | head -60`: head closes the pipe at line 60, git dies on
@@ -389,16 +233,16 @@ echo "── next steps ──────────────────�
 cat <<EOF
 # 1. Edit ${CHANGELOG}: replace <HEADLINE — ...> with the release summary.
 # 2. Commit + tag + push:
-git add ${CHANGELOG} internal/version/version.go
+git add ${CHANGELOG} ${CHANGELOG_DIR} internal/version/version.go
 # (also bump internal/version/version.go: Version = "${TAG}")
-git commit -m "chore(release): promote [Unreleased] to [${VERSION}]"
-git tag ${TAG}
+git commit -s -m "chore(release): promote changelog.d/ to [${VERSION}]"
+git -c tag.gpgsign=false tag ${TAG}
 git push origin main ${TAG}
 
 # 3. Immediately follow with the next-target-dev bump per
 #    docs/release-process.md step 4 (enforced by
 #    dev/ci/presubmits/verify-version-fallback):
 #      internal/version.Version = "${NEXT_DEV}"
-git commit -am "chore: bump Version fallback to ${NEXT_DEV}"
+git commit -s -am "chore: bump Version fallback to ${NEXT_DEV}"
 git push origin main
 EOF

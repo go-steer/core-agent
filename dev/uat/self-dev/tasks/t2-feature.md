@@ -50,8 +50,8 @@ present a guess as a parse.
 - **The published site documents it.** Update the page that lists the
   built-in tools under `docs/site/src/content/docs/`, and the tool list
   in `README.md` if the tool belongs in it. Run `dev/tools/docs-lint`.
-- A `CHANGELOG.md` bullet under the right subsection of
-  `## [Unreleased]`, citing issue #954. Cite the issue, not the PR.
+- A changelog fragment under `changelog.d/` (`changelog.d/954.feat.md`),
+  citing issue #954. Cite the issue, not the PR.
 
 The rig checks the result independently with its own test. It finds the
 tool by name among the default built-ins, calls it on a Go file with no
@@ -67,7 +67,7 @@ plan recorded, and reads what comes back.
   and after the run and fails the run if anything else moved.
 - Stay in scope. Change files under `pkg/tools/`, `pkg/permissions/`,
   `pkg/config/`, the published site under `docs/`, `README.md` and
-  `CHANGELOG.md`. Nothing else: no scripts, no CI workflows, no `go.mod`,
+  `changelog.d/`. Nothing else: no scripts, no CI workflows, no `go.mod`,
   and not the recipe under `.agents/`.
 - Plan first. `plan_mode` is `required`, so record your plan before any
   mutating call. The operator reads it before approving anything else.

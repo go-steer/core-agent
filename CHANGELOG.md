@@ -16,6 +16,29 @@ Remaining packages under `pkg/` (`agentenv`, `approval`, `attach`, `attachadapte
 
 _Unreleased entries live in [`changelog.d/`](changelog.d/) and are folded here at release time._
 
+## [3.3.0-dev.1] — 2026-11-29
+
+### Changes by Kind
+
+#### Feature
+- **Bump `core-models` and `core-models/adkv2` to `v0.16.0` and `genai` to `v1.79.1`.** Claude 5.5 request rules, Gemini 4 thinking levels, and the otel/trace fix for GO-2026-6974; anthropic-sdk-go becomes indirect. ([#1605](https://github.com/go-steer/core-agent/issues/1605))
+- **`model.thinking_level` sets how hard the model thinks (`pkg/config`, `agent.WithThinkingLevel`).** `minimal` to `max`, mapped per model by core-models; subagents inherit it unless they set their own, side calls keep theirs. ([#1605](https://github.com/go-steer/core-agent/issues/1605))
+
+#### Bug or Regression
+- **Keep tool declarations on the final-report call (`pkg/agent`).** `final_report` withdraws tools via dispatch and function calling (NONE, or VALIDATED to `finish_task`), so Claude 5.5 accepts the replayed thinking. ([#1623](https://github.com/go-steer/core-agent/issues/1623))
+- **Gate Gemini parallelism quirk on enabled tools (`pkg/agent`).** Omits disabled file, grep, shell, and edit examples across direct tools and toolsets, and skips the quirk on tool-less agents. ([#1608](https://github.com/go-steer/core-agent/issues/1608))
+- **Keep subagent descriptions out of child ADK identity prompts (`pkg/agent`, `cmd/core-agent`).** Adds `agent.WithSubagentDescription` so `spec.Description` stays on parent tools without ADK echoing routing prose to the child. ([#1607](https://github.com/go-steer/core-agent/issues/1607))
+- **Omit MCP elicitation in non-TUI runs (`cmd/core-agent`, `pkg/mcp`).** `--no-repl`, `-p`, `--no-tui`, and non-TTY runs pass a `nil` elicitor so clients omit elicitation instead of hanging on an undrained TUI channel. ([#1606](https://github.com/go-steer/core-agent/issues/1606))
+- **Skip digest wrap on subagents without `retrieve_raw` (`cmd/core-agent`, `pkg/mcp`).** Disables MCP and survey digesting when a subagent omits `retrieve_raw`, preserving `tools: []` and avoiding dead `call_id`s. ([#1604](https://github.com/go-steer/core-agent/issues/1604))
+- **A Gemini stream that fails mid-answer fails the call (`pkg/models/gemini`).** genai v1.79.1 (via core-models v0.16.0) raises an SSE error event as `genai.APIError` rather than completing with the partial text; a test pins it. ([#1600](https://github.com/go-steer/core-agent/issues/1600))
+- **Frame a compaction summary at index 0 (`pkg/agent`).** With `WithCompactor`, a session starting with its summary or checkpoint now gets the user-role rewrite and handover framing instead of the bare summary. ([#1598](https://github.com/go-steer/core-agent/issues/1598))
+- **End what a cancelled `bash` call started (`pkg/tools`, `cmd/core-agent`).** Unix: the command's process group is signalled; headless `-p` cancels on SIGINT/SIGHUP. A command reading `/dev/tty` now stops (SIGTTIN) until the timeout. ([#1597](https://github.com/go-steer/core-agent/issues/1597))
+- **Wire durable write gate and effect outbox (`cmd/core-agent`, `pkg/compose`, `pkg/agent`).** Registers `effects` then `approval` on CLI, daemon, and subagent runners with `WrapSubRunner` to park unapproved writes. ([#1593](https://github.com/go-steer/core-agent/issues/1593))
+- **Fold non-Go fast path into `ci.yml` and remove `ci-docs.yml` (`dev/tools/verify-ci-routing`).** Stops mixed Go+docs PRs from passing required checks via no-op jobs; each job classifies diffs fail-closed. ([#1271](https://github.com/go-steer/core-agent/issues/1271))
+
+#### Other (Cleanup)
+- **Replace `CHANGELOG.md` PR edits with `changelog.d/` fragments.** User-visible PRs add `changelog.d/<issue>[-<slug>].<kind>.md` validated in CI (including docs-only PRs) and folded at release time. ([#1619](https://github.com/go-steer/core-agent/issues/1619))
+
 ## [3.2.0] — 2026-11-20
 
 core-agent 3.2 adds multi-scope memory (`pkg/memory`, `agent.WithMemory`, `pkg/memory/memtools` `recall_memory` / `persist_memory` / `forget_memory`, and `--memory-*` CLI/env flags) backed by Vertex AI Memory Bank (`pkg/memory/memorybank`) and SQLite FTS5 (`pkg/memory/sqlfts`), alongside Vertex AI Agent Engine Sessions transcript durability (`state.transcript.backend: "agentengine"`, `pkg/statestore/agentengine`) so sessions outlive local SQLite storage. It introduces built-in execution sandboxing (`safety.sandbox`, `--sandbox` / `--no-sandbox` across `bwrap`, `sandbox-exec`, and `docker`/`podman`), SHA-256 workspace trust gating for repo-supplied `.agents/` (`--trust`, `trusted_workspaces.json`), per-subagent `git worktree` isolation (`safety.parallel_subagent_writes: "worktree"`) and parent-input forwarding, forge-neutral pure-Go `vcs_*` tools (`pkg/tools/vcs` over `core-vcs@v1.2.0` with shared `.vcs/.cache` object caching), embedded `mast-web v0.7.0` for `--ui`, per-project CLI session IDs with `--continue` / `--resume [id]`, and headless `--output-format=text|json|stream-json` + `-q` / `--quiet`. Permission mode `auto` (`pkg/approver`), `pkg/memory`, `pkg/evals` + `pkg/evals/judge`, and `pkg/attach/wire` enter the SemVer-governed `promised` API surface (`--permission-mode` and grouped `--help` ship on the CLI, deprecating `--plan-first`). Release binaries and images now build on Go `1.26.11` (for `GO-2026-6859`) with SHA-pinned GitHub Actions, digest-pinned base images, `core-models v0.15.5` (pricing and `frontier` classification for Gemini 4 Carbon/Hydrogen/Neon and Claude 5.2 / Mythos Preview), and Sigstore bundle signatures (`checksums.txt.sigstore.json` and OCI referrers, requiring `cosign` v3+ to verify). This is a backwards-compatible minor release on `github.com/go-steer/core-agent/v3` with zero breaking changes across the 27 promised packages (all 24 with a `v3.1.0` baseline verified by `verify-apidiff`).

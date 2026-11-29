@@ -23,6 +23,8 @@ import (
 
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
+
+	"github.com/go-steer/core-agent/v3/pkg/tools"
 )
 
 // subagentGauge records how many inner subagent runs are in flight at
@@ -151,5 +153,58 @@ func TestConcurrentSyncSubagentDelegationsDoNotOverlap(t *testing.T) {
 			"shared working directory at the same instant. Check that WithSubagents still appends to "+
 			"o.tools BEFORE SerializeMutating wraps them (#460), and widen the #653 background guard "+
 			"to the synchronous door if it does not", max)
+	}
+}
+
+type lockReleasingGaugedLLM struct{ g *subagentGauge }
+
+func (lockReleasingGaugedLLM) Name() string { return "lock-releasing-gauged" }
+
+func (m lockReleasingGaugedLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		tools.ReleaseMutationLock(ctx)
+		m.g.enter()
+		time.Sleep(150 * time.Millisecond)
+		m.g.leave()
+		yield(&adkmodel.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ok"}}},
+			FinishReason: genai.FinishReasonStop,
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+// TestSyncSubagentCannotReleaseParentMutationLock verifies that
+// buildSubagentChildContext strips the parent's mutation-lock release
+// hook so a synchronous subagent cannot unlock the parent's serializer
+// through inherited context values (#1563).
+func TestSyncSubagentCannotReleaseParentMutationLock(t *testing.T) {
+	g := &subagentGauge{}
+	h, cleanup := openTestEventLog(t)
+	t.Cleanup(cleanup)
+
+	mk := func(name string) *Agent {
+		a, err := New(lockReleasingGaugedLLM{g: g}, WithName(name), WithEventLog(h), WithSession("u", "s-"+name))
+		if err != nil {
+			t.Fatalf("New %s: %v", name, err)
+		}
+		return a
+	}
+	parent, err := New(&delegatingFanoutLLM{fns: []string{"writer_a", "writer_b"}},
+		WithEventLog(h), WithSession("u", "parent"),
+		WithSubagents([]*Agent{mk("writer_a"), mk("writer_b")}))
+	if err != nil {
+		t.Fatalf("New parent: %v", err)
+	}
+	for _, err := range parent.Run(context.Background(), "go") {
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	}
+	if ran := g.ran.Load(); ran != 2 {
+		t.Fatalf("expected both subagents to run, got %d", ran)
+	}
+	if max := g.max.Load(); max != 1 {
+		t.Fatalf("max concurrent sync subagent runs = %d, want 1 — child released parent's mutation lock", max)
 	}
 }

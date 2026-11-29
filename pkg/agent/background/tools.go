@@ -26,6 +26,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/agent/autonomous"
 	"github.com/go-steer/core-agent/v3/pkg/agent/internal/toolcalls"
+	coretools "github.com/go-steer/core-agent/v3/pkg/tools"
 )
 
 // budgetsFromArgs reads the per-spawn budget caps off the tool args.
@@ -178,12 +179,38 @@ func spawnResult(h *Handle, fallbackName string, err error) (spawnAgentResult, e
 // that gives up (timeout or cancellation) releases the claim so the alert is
 // pushed as it would be for a fire-and-continue spawn.
 func (m *Manager) awaitResult(ctx context.Context, h *Handle) spawnAgentResult {
-	// Claim before blocking. A false return means the subagent finished in the
-	// microseconds between Spawn returning the handle and this call; once
-	// <-h.Done() has fired (after pushAlert), reclaim any terminal alert it
-	// already pushed into m.alerts so a synchronous waiter still delivers the
-	// result once (#1551).
+	return m.awaitResultWithRelease(ctx, h, nil)
+}
+
+// awaitResultWithRelease is awaitResult with an optional beforeWait hook
+// invoked after the sync claim is secured (or an already-closed handle's
+// terminal alert is reclaimed) and immediately before blocking (#1563).
+// Running claimSync / fast-path reclaim before releasing the parent's
+// mutation lock prevents a same-response sibling from re-spawning the
+// same explicit name while this waiter is still reclaiming its alert,
+// and narrows the window where a fast child misses takeSyncClaim.
+func (m *Manager) awaitResultWithRelease(ctx context.Context, h *Handle, beforeWait func()) spawnAgentResult {
+	// Claim before releasing the mutation lock or blocking. A false return
+	// means the subagent finished in the microseconds between Spawn
+	// returning the handle and this call; once <-h.Done() has fired (after
+	// pushAlert), reclaim the terminal alert it already pushed into
+	// m.alerts so a synchronous waiter still delivers the result once
+	// (#1551).
 	claimed := h.claimSync()
+	if !claimed {
+		select {
+		case <-h.Done():
+			m.reclaimTerminalAlert(h.Name)
+			if beforeWait != nil {
+				beforeWait()
+			}
+			return completionResult(h)
+		default:
+		}
+	}
+	if beforeWait != nil {
+		beforeWait()
+	}
 	var timeout <-chan time.Time
 	if m.syncWaitTimeout > 0 {
 		timer := time.NewTimer(m.syncWaitTimeout)
@@ -706,7 +733,21 @@ func NewSpawnAgentTool(mgr *Manager) tool.Tool {
 		if err != nil || !args.Wait {
 			return spawnResult(h, name, err)
 		}
-		return mgr.awaitResult(toolCtx, h), nil
+		// Release the parent's mutation lock after launch (and sync-claim)
+		// and before blocking when the child cannot write the parent's
+		// shared working tree — read-only children
+		// (!spawnWritesSharedFilesystem), worktree-isolated writers, and
+		// remote out-of-process children (#1563,
+		// docs/subagent-coordination-design.md D2). Writer children
+		// sharing the parent's tree keep holding the lock through
+		// awaitResult so concurrent writer spawns under `refuse` still
+		// serialize and the parent's own edits cannot overlap a waiting
+		// writer child.
+		var releaseLock func()
+		if h != nil && !h.writesFS {
+			releaseLock = func() { coretools.ReleaseMutationLock(toolCtx) }
+		}
+		return mgr.awaitResultWithRelease(toolCtx, h, releaseLock), nil
 	}
 	t, err := functiontool.New(functiontool.Config{
 		Name:        SpawnAgentToolName,

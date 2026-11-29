@@ -1090,13 +1090,14 @@ func mergeBudgets(defaults, spec Budgets) Budgets {
 }
 
 // contextWithoutCancel returns a context that carries ctx's values
-// but is NOT cancelled when ctx is. The goroutine keeps running even
-// if the spawn tool's caller goes away (e.g., the parent's turn
-// completes while the subagent is still working).
+// (minus any parent mutation-lock release hook, #1563) and is NOT
+// cancelled when ctx is. The goroutine keeps running even if the spawn
+// tool's caller goes away (e.g., the parent's turn completes while the
+// subagent is still working).
 //
 // Go 1.21 added context.WithoutCancel for this exact purpose.
 func contextWithoutCancel(ctx context.Context) context.Context {
-	return context.WithoutCancel(ctx)
+	return coretools.WithoutMutationLock(context.WithoutCancel(ctx))
 }
 
 func buildSpawnTools(mode agent.SubagentMode, baseTools, extraTools []tool.Tool, alertTool tool.Tool) []tool.Tool {

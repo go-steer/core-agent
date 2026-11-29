@@ -29,6 +29,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/agent/autonomous"
 	"github.com/go-steer/core-agent/v3/pkg/memory"
+	coretools "github.com/go-steer/core-agent/v3/pkg/tools"
 )
 
 // RemoteAgentSpawner is implemented by consumers who want the parent
@@ -246,7 +247,8 @@ func NewSpawnRemoteAgentTool(spawner RemoteAgentSpawner, mgr *Manager) (tool.Too
 			},
 			Memory: memSpec,
 		}
-		h, err := spawner.Spawn(toolCtx, spec)
+		spawnCtx := coretools.WithoutMutationLock(toolCtx)
+		h, err := spawner.Spawn(spawnCtx, spec)
 		if err != nil {
 			return spawnRemoteAgentResult{
 				Name:   args.Name,
@@ -261,7 +263,7 @@ func NewSpawnRemoteAgentTool(spawner RemoteAgentSpawner, mgr *Manager) (tool.Too
 			mgr.registerRemote(h, spec)
 		}
 		status := "running"
-		if st, err := h.Status(toolCtx); err == nil {
+		if st, err := h.Status(spawnCtx); err == nil {
 			status = st.String()
 		}
 		return spawnRemoteAgentResult{

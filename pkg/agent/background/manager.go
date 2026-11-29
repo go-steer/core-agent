@@ -1046,10 +1046,11 @@ func (m *Manager) pushAlert(a Alert) {
 	}
 }
 
-// reclaimTerminalAlert removes any already-enqueued terminal alert
-// ("completed" | "failed" | "stopped") for name from m.alerts while
-// preserving intermediate "alert" messages and alerts from other
-// subagents in FIFO order (#1551).
+// reclaimTerminalAlert removes the oldest already-enqueued terminal
+// alert ("completed" | "failed" | "stopped" | "deferred") for name from
+// m.alerts while preserving intermediate "alert" messages, alerts from
+// other subagents, and any later terminal alert from a subsequent
+// same-name respawn in FIFO order (#1551, #1563).
 func (m *Manager) reclaimTerminalAlert(name string) {
 	if m == nil || name == "" {
 		return
@@ -1057,10 +1058,12 @@ func (m *Manager) reclaimTerminalAlert(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var kept []Alert
+	reclaimed := false
 	for {
 		select {
 		case a := <-m.alerts:
-			if a.From == name && a.Kind != "" && a.Kind != "alert" {
+			if !reclaimed && a.From == name && a.Kind != "" && a.Kind != "alert" {
+				reclaimed = true
 				continue
 			}
 			kept = append(kept, a)

@@ -21,6 +21,7 @@
 package usage
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -43,7 +44,14 @@ import (
 // providers that don't bill writes separately — Gemini's explicit
 // caches charge per-hour storage, not per written token.
 type Turn struct {
-	Model                    string
+	// Model is the model ID that priced this turn — the server's echoed
+	// ModelVersion when resolvable, or the requested model otherwise
+	// (#1548).
+	Model string
+	// RequestedModel is the model ID the caller asked for when the
+	// provider served (and priced) the turn on a different Model (#1548).
+	// Empty when the turn was priced on the requested model itself.
+	RequestedModel           string
 	InputTokens              int
 	CachedInputTokens        int
 	CacheCreationInputTokens int
@@ -115,6 +123,19 @@ type TurnUsage struct {
 	// spend ledger as its idempotency key (#1433). Not priced, not
 	// clamped, and ignored by every arithmetic method on this type.
 	EventID string
+	// ModelVersion is the model ID echoed by the provider on this
+	// turn's response (LLMResponse.ModelVersion or its persisted
+	// CustomMetadata["model_version"] copy), captured by TurnTap so
+	// callers can resolve served-first pricing via ResolvePricing
+	// without re-scraping events (#1548). Not priced, not clamped.
+	ModelVersion string
+	// RequestedModel is the model ID the caller requested for this
+	// turn, threaded into Tracker.AppendUsage / AppendSideUsage so
+	// Turn.RequestedModel records when the served model that priced the
+	// turn differed from the requested one (#1548). Cleared on the
+	// stored Turn whenever it matches the billed model. Not priced, not
+	// clamped.
+	RequestedModel string
 }
 
 // Clamped returns u with the two cache buckets forced inside
@@ -272,12 +293,13 @@ type Tracker struct {
 // router decided to pass through verbatim IS a data point (told the
 // operator "the wrap layer thought this was small enough to skip").
 type DigestSavingsRecord struct {
-	Path                 string
-	ParentTokensSaved    int // max(0, OriginalTokensEst - DigestTokensEst)
-	SubagentModel        string
-	SubagentInputTokens  int
-	SubagentOutputTokens int
-	SubagentCostUSD      float64
+	Path                   string
+	ParentTokensSaved      int // max(0, OriginalTokensEst - DigestTokensEst)
+	SubagentModel          string
+	SubagentRequestedModel string
+	SubagentInputTokens    int
+	SubagentOutputTokens   int
+	SubagentCostUSD        float64
 
 	// The two cache buckets inside SubagentInputTokens, so a caller
 	// charging this record to a session can rebuild the TurnUsage the
@@ -394,8 +416,13 @@ func (t *Tracker) RestoreTurns(turns ...Turn) {
 // callbacks fire.
 func newTurn(model string, u TurnUsage, p Pricing, side bool) Turn {
 	u = u.Clamped()
+	requested := strings.TrimSpace(u.RequestedModel)
+	if requested == model {
+		requested = ""
+	}
 	return Turn{
 		Model:                    model,
+		RequestedModel:           requested,
 		InputTokens:              u.InputTokens,
 		CachedInputTokens:        u.CachedInputTokens,
 		CacheCreationInputTokens: u.CacheCreationInputTokens,

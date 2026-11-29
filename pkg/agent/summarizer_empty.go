@@ -268,13 +268,17 @@ func (a *Agent) summarizeOnce(ctx context.Context, req *adkmodel.LLMRequest) (su
 	var lastIn, lastOut int
 	var lastMeta *genai.GenerateContentResponseUsageMetadata
 	var lastCustom map[string]any
+	var lastModelVersion string
 	for resp, err := range a.model.GenerateContent(models.AsSideCall(ctx, "summarizer"), req, false) {
 		if err != nil {
 			// Record what the failed attempt already burned before
 			// bailing — a partial stream that then errors still cost
 			// prompt tokens.
-			a.recordInternalLLMUsage(lastIn, lastOut, lastMeta, lastCustom)
+			a.recordInternalLLMUsage(a.model.Name(), lastModelVersion, lastIn, lastOut, lastMeta, lastCustom)
 			return summarizerAttempt{}, err
+		}
+		if resp != nil && resp.ModelVersion != "" {
+			lastModelVersion = resp.ModelVersion
 		}
 		if resp != nil && resp.UsageMetadata != nil {
 			lastIn = int(resp.UsageMetadata.PromptTokenCount)
@@ -305,7 +309,7 @@ func (a *Agent) summarizeOnce(ctx context.Context, req *adkmodel.LLMRequest) (su
 			}
 		}
 	}
-	a.recordInternalLLMUsage(lastIn, lastOut, lastMeta, lastCustom)
+	a.recordInternalLLMUsage(a.model.Name(), lastModelVersion, lastIn, lastOut, lastMeta, lastCustom)
 	out.text = strings.TrimSpace(b.String())
 	return out, nil
 }

@@ -364,6 +364,43 @@ func TestAttachUsage_PerModelWhenMultipleModels(t *testing.T) {
 	}
 }
 
+func TestAttachUsage_SurfacesServedVsRequestedModel(t *testing.T) {
+	t.Parallel()
+	tr := usage.NewTracker()
+	hydrogen := usage.PriceFor("gemini-4-hydrogen", nil)
+	carbon := usage.PriceFor("gemini-4-carbon", nil)
+	if hydrogen.Unpriced || carbon.Unpriced {
+		t.Fatal("expected builtin rates for gemini-4-hydrogen and gemini-4-carbon")
+	}
+	tr.AppendUsage("gemini-4-hydrogen", usage.TurnUsage{
+		InputTokens: 100_000, OutputTokens: 10_000, RequestedModel: "gemini-4-hydrogen",
+	}, hydrogen)
+	tr.AppendUsage("gemini-4-carbon", usage.TurnUsage{
+		InputTokens: 100_000, CachedInputTokens: 50_000, OutputTokens: 10_000, RequestedModel: "gemini-4-hydrogen",
+	}, carbon)
+
+	ad := New(newEchoAgent(t, agent.WithUsageTracker(tr)))
+	info := ad.AttachUsage()
+	if len(info.PerModel) != 2 {
+		t.Fatalf("PerModel = %+v, want 2 models (hydrogen + carbon)", info.PerModel)
+	}
+	if len(info.PerTurn) != 2 {
+		t.Fatalf("PerTurn len = %d, want 2", len(info.PerTurn))
+	}
+	if info.PerTurn[0].Model != "gemini-4-hydrogen" || info.PerTurn[0].RequestedModel != "" {
+		t.Errorf("PerTurn[0] = %+v, want Model=gemini-4-hydrogen RequestedModel=''", info.PerTurn[0])
+	}
+	if info.PerTurn[1].Model != "gemini-4-carbon" || info.PerTurn[1].RequestedModel != "gemini-4-hydrogen" {
+		t.Errorf("PerTurn[1] = %+v, want Model=gemini-4-carbon RequestedModel=gemini-4-hydrogen", info.PerTurn[1])
+	}
+	// Uncached reference for turn 2 must be priced at Carbon (not Hydrogen),
+	// so cache savings are positive.
+	if info.PerTurn[1].CostUSDUncachedReference <= info.PerTurn[1].CostUSD {
+		t.Errorf("PerTurn[1] CostUSDUncachedReference (%f) <= CostUSD (%f); want > actual cost",
+			info.PerTurn[1].CostUSDUncachedReference, info.PerTurn[1].CostUSD)
+	}
+}
+
 // TestUsageTotalsToAttach_UncachedMathIsHonest guards the projection
 // math: if a caller ever manages to smuggle in Totals with cached >
 // input (shouldn't happen post-AppendUsage but the projection helper

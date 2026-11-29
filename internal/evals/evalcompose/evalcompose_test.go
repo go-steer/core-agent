@@ -170,3 +170,31 @@ func TestFilterToolsetsAndBuildRoot(t *testing.T) {
 		t.Fatalf("BuildRoot coordinator: root=%v, err=%v", root, err)
 	}
 }
+
+type stubPricer map[string]float64
+
+func (p stubPricer) PriceCall(_, model string, _ Call) (float64, bool) {
+	c, ok := p[model]
+	return c, ok
+}
+
+func TestPriceEvent_ServedFirstWithFallbackToConfiguredModel(t *testing.T) {
+	t.Parallel()
+	lim := Limits{
+		Backend: "vertex",
+		Model:   "gemini-4-hydrogen",
+		Pricer: stubPricer{
+			"gemini-4-hydrogen": 1.50,
+			"gemini-4-carbon":   2.00,
+		},
+	}
+	if cost, ok := priceEvent(lim, "gemini-4-carbon", 1000, Call{}); !ok || cost != 2.00 {
+		t.Errorf("served priced = (%v, %v), want (2.00, true)", cost, ok)
+	}
+	if cost, ok := priceEvent(lim, "projects/p/locations/l/endpoints/123", 1000, Call{}); !ok || cost != 1.50 {
+		t.Errorf("unresolvable served = (%v, %v), want fallback (1.50, true)", cost, ok)
+	}
+	if cost, ok := priceEvent(lim, "", 1000, Call{}); !ok || cost != 1.50 {
+		t.Errorf("empty served = (%v, %v), want (1.50, true)", cost, ok)
+	}
+}

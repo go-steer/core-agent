@@ -506,7 +506,22 @@ func consumeA2ATurnEvents(
 	for ev, err := range seq {
 		tap.Observe(ev)
 		if u, ok := tap.Commit(ev); ok && ag != nil && ag.Tracker() != nil {
-			ag.Tracker().AppendUsage(ag.ModelName(), u, usage.PriceForRefreshed(ag.ModelName(), pricingRate))
+			requestedModel := ag.ModelName()
+			fallback := pricingRate
+			if fallback.Backend == "" {
+				fallback.Backend = ag.BillingBackend()
+			}
+			var (
+				billedModel string
+				rate        usage.Pricing
+			)
+			if cat := ag.PricingCatalog(); cat != nil {
+				billedModel, rate = usage.ResolvePricingOnCatalog(cat, fallback.Backend, u.ModelVersion, requestedModel)
+			} else {
+				billedModel, rate = usage.ResolvePricingRefreshed(u.ModelVersion, requestedModel, fallback)
+			}
+			u.RequestedModel = requestedModel
+			ag.Tracker().AppendUsage(billedModel, u, rate)
 		}
 		if err != nil {
 			return firstNonEmptyString(lastNonPartialText, partialBuilder.String()), err

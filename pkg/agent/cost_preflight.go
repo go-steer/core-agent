@@ -173,7 +173,7 @@ func estimateRequestInput(req *adkmodel.LLMRequest, model string, tracker *usage
 			}
 			cached = historyCached
 		} else if tracker != nil {
-			if last, hasLast := tracker.Last(); hasLast && last.Model == model {
+			if last, hasLast := tracker.Last(); hasLast && (last.Model == model || last.RequestedModel == model) {
 				historyTokens, _ := tracker.ContextWindowUsedEstimated()
 				if historyTokens > tokens {
 					tokens = historyTokens
@@ -182,7 +182,7 @@ func estimateRequestInput(req *adkmodel.LLMRequest, model string, tracker *usage
 			}
 		}
 	} else if tracker != nil {
-		if last, hasLast := tracker.Last(); hasLast && last.Model == model {
+		if last, hasLast := tracker.Last(); hasLast && (last.Model == model || last.RequestedModel == model) {
 			historyTokens, _ := tracker.ContextWindowUsedEstimated()
 			if historyTokens > tokens {
 				tokens = historyTokens

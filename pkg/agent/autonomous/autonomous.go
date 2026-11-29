@@ -422,19 +422,25 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 			// longest-lived billing path there is — it runs for as
 			// long as events keep arriving — so cfg.pricing, fixed
 			// when the loop was configured, is the most stale copy a
-			// /pricing refresh leaves behind (#930).
-			rate := usage.PriceForRefreshed(modelName, cfg.pricing)
+			// /pricing refresh leaves behind (#930). When the agent
+			// carries a per-agent pricing catalog (WithPricingCatalog),
+			// consult it so served-model overrides agree with
+			// Agent.resolvePrice even with no process catalog installed.
+			billedModel, rate := resolveAutonomousPricing(a, cfg.pricing, turnUsage.ModelVersion, modelName)
+			turnUsage.RequestedModel = modelName
 			if cfg.tracker != nil {
-				rec := cfg.tracker.AppendUsage(modelName, turnUsage, rate)
+				rec := cfg.tracker.AppendUsage(billedModel, turnUsage, rate)
 				out.costUSD += rec.CostUSD
-			} else if !cfg.pricing.IsZero() {
+			} else if !cfg.pricing.IsZero() || cfg.pricing.Unpriced {
 				// Same pricing function the tracker applies, so a
 				// cache-warming turn costs the same whether or not a
-				// tracker happens to be wired. IsZero is still asked
-				// of cfg.pricing rather than of the refreshed rate:
-				// it is the caller's "I wired no pricing" signal, and
-				// a catalog hit must not start billing a loop whose
-				// host deliberately left cost accounting off.
+				// tracker happens to be wired. Checking cfg.pricing
+				// (not rate) preserves the "caller wired no pricing"
+				// signal when WithPricing was omitted (zero Pricing
+				// with Unpriced==false), while still billing when
+				// WithPricing was supplied for an unpriced requested
+				// alias (Unpriced==true) whose served ModelVersion
+				// resolved to a priced model (#1548).
 				out.costUSD += rate.CostUSDForTurn(turnUsage)
 			}
 		}
@@ -555,6 +561,24 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 		}
 	}
 	return out, nil
+}
+
+// resolveAutonomousPricing resolves served-first pricing for a committed
+// autonomous turn. When the agent carries a per-agent pricing catalog
+// (agent.WithPricingCatalog), that catalog is consulted directly so
+// served-model overrides agree with Agent.resolvePrice even when no
+// process-wide catalog is installed; otherwise falls back to
+// usage.ResolvePricingRefreshed.
+func resolveAutonomousPricing(a *agent.Agent, fallback usage.Pricing, served, requested string) (string, usage.Pricing) {
+	if fallback.Backend == "" && a != nil {
+		fallback.Backend = a.BillingBackend()
+	}
+	if a != nil {
+		if cat := a.PricingCatalog(); cat != nil {
+			return usage.ResolvePricingOnCatalog(cat, fallback.Backend, served, requested)
+		}
+	}
+	return usage.ResolvePricingRefreshed(served, requested, fallback)
 }
 
 func formatEventOutput(out any, hasSchema bool) string {

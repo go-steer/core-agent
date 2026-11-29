@@ -160,11 +160,18 @@ func BuildMCPDigestLLMFallback(
 			attribute.Int("gen_ai.usage.input_tokens", res.InputTokens),
 			attribute.Int("gen_ai.usage.output_tokens", res.OutputTokens),
 		)
+		billedModel := effectiveModel
+		var requestedModel string
+		if res.RequestedModel != "" && res.Model != "" && res.Model != effectiveModel {
+			billedModel = res.Model
+			requestedModel = effectiveModel
+		}
 		return mcp.LLMFallbackResult{
-			Text:                 res.Digest,
-			SubagentModel:        effectiveModel,
-			SubagentInputTokens:  res.InputTokens,
-			SubagentOutputTokens: res.OutputTokens,
+			Text:                   res.Digest,
+			SubagentModel:          billedModel,
+			SubagentRequestedModel: requestedModel,
+			SubagentInputTokens:    res.InputTokens,
+			SubagentOutputTokens:   res.OutputTokens,
 			// The buckets travel with the counts. RunSubtask already
 			// priced this correctly with CostUSDForTurn, but that figure
 			// does not cross the sidecar — the far side re-prices, on

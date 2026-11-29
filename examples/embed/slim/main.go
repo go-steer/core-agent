@@ -199,7 +199,9 @@ func run(ctx context.Context) error {
 		}
 		tap.Observe(ev)
 		if turnUsage, ok := tap.Commit(ev); ok {
-			tracker.AppendUsage(scriptedModelName, turnUsage, rate)
+			billedModel, turnRate := usage.ResolvePricingRefreshed(turnUsage.ModelVersion, scriptedModelName, rate)
+			turnUsage.RequestedModel = scriptedModelName
+			tracker.AppendUsage(billedModel, turnUsage, turnRate)
 		}
 		if ev == nil || ev.Content == nil || ev.Content.Role != genai.RoleModel {
 			continue

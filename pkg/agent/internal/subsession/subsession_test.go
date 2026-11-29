@@ -279,10 +279,30 @@ func TestBranchInjectingService_StampsUsageMetadata(t *testing.T) {
 	if got := ev.CustomMetadata[usage.ModelVersionMetadataKey]; got != "gemini-2.5-flash" {
 		t.Errorf("CustomMetadata[%q] = %v, want gemini-2.5-flash", usage.ModelVersionMetadataKey, got)
 	}
+	if got := ev.CustomMetadata[usage.RequestedModelMetadataKey]; got != "gemini-2.5-flash" {
+		t.Errorf("CustomMetadata[%q] = %v, want gemini-2.5-flash", usage.RequestedModelMetadataKey, got)
+	}
 	if got := ev.CustomMetadata[usage.BillingBackendMetadataKey]; got != "vertex" {
 		t.Errorf("CustomMetadata[%q] = %v, want vertex", usage.BillingBackendMetadataKey, got)
 	}
 	if got := ev.CustomMetadata[usage.SkipParentUsageMetadataKey]; got != true {
 		t.Errorf("CustomMetadata[%q] = %v, want true", usage.SkipParentUsageMetadataKey, got)
+	}
+
+	// When the provider already echoed a distinct ModelVersion, preserve it
+	// AND stamp RequestedModelMetadataKey from s.Model (#1548).
+	evSwitched := makeTestEvent("ev-switched", "")
+	evSwitched.ModelVersion = "gemini-4-carbon"
+	evSwitched.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{
+		PromptTokenCount: 100, CandidatesTokenCount: 25, TotalTokenCount: 125,
+	}
+	if err := wrapped.AppendEvent(ctx, resp.Session, evSwitched); err != nil {
+		t.Fatalf("AppendEvent switched: %v", err)
+	}
+	if got := evSwitched.CustomMetadata[usage.ModelVersionMetadataKey]; got != "gemini-4-carbon" {
+		t.Errorf("switched CustomMetadata[%q] = %v, want gemini-4-carbon", usage.ModelVersionMetadataKey, got)
+	}
+	if got := evSwitched.CustomMetadata[usage.RequestedModelMetadataKey]; got != "gemini-2.5-flash" {
+		t.Errorf("switched CustomMetadata[%q] = %v, want gemini-2.5-flash", usage.RequestedModelMetadataKey, got)
 	}
 }

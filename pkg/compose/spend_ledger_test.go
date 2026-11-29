@@ -23,6 +23,7 @@ import (
 
 	"github.com/glebarez/sqlite"
 	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/pkg/auth"
@@ -379,69 +380,457 @@ func TestTurnFromSpendRecord_Legacy1430RowFallback(t *testing.T) {
 	}
 }
 
-// TestRestoreResumedTracker_ParentServedModelVersionUsesPinnedRate covers
-// #1434: providers populate LLMResponse.ModelVersion with the served version
-// ID (e.g. "claude-opus-4-6-20260601"), which differs from Model.Name()
-// ("claude-opus-4-6"). On event-stream fallback, parent turns must still use
-// the caller's pinned pricingRate rather than falling through to catalog
-// lookup on the served version string.
+// TestRestoreResumedTracker_ServedModelPricingAndFallback covers #1434 +
+// #1548 on the event-stream rebuild fallback:
+//   - an unresolvable served ModelVersion (e.g. a Vertex endpoint path)
+//     falls back cleanly to the caller's pinned pricingRate;
+//   - a priced served ModelVersion (e.g. gemini-4-carbon served for
+//     gemini-4-hydrogen) bills at the served model's catalog rate and
+//     records RequestedModel, matching the live path verbatim;
+//   - an operator override in cfg.Model.Pricing applies to a dated
+//     served snapshot (claude-opus-4-6-20260601) via prefix lookup.
 func TestRestoreResumedTracker_ParentServedModelVersionUsesPinnedRate(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	h, err := eventlog.Open(ctx, sqlite.Open(filepath.Join(t.TempDir(), "s.db")))
+	// Subcase 1: unresolvable served ModelVersion falls back to pinnedRate.
+	t.Run("unresolvable echo falls back to pinned rate", func(t *testing.T) {
+		t.Parallel()
+		h, err := eventlog.Open(ctx, sqlite.Open(filepath.Join(t.TempDir(), "s.db")))
+		if err != nil {
+			t.Fatalf("eventlog.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+
+		pinnedRate := usage.Pricing{InputPerMTok: 40, OutputPerMTok: 80}
+		llm := &scriptedTurnLLM{
+			name: "claude-opus-4-6",
+			turns: []*adkmodel.LLMResponse{{
+				ModelVersion: "projects/p/locations/us-central1/endpoints/12345",
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "done"}}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount: 10_000, CandidatesTokenCount: 5_000, TotalTokenCount: 15_000,
+				},
+				TurnComplete: true,
+			}},
+		}
+		noTitle := false
+		deps := SessionFactoryDeps{
+			DaemonCtx:      ctx,
+			Model:          llm,
+			Template:       permissions.New(permissions.Options{Mode: permissions.ModeYolo}),
+			EventlogHandle: h,
+			PricingRate:    pinnedRate,
+			Cfg:            &config.Config{Agent: config.AgentConfig{SessionTitle: &noTitle}},
+			NoCompact:      true,
+			CheckpointMode: config.CheckpointModeOff,
+		}
+		sid := "sid-unresolvable-version"
+		ad, cancelAd, err := ReproduceAgent(deps, auth.Anonymous, sid, "created")
+		if err != nil {
+			t.Fatalf("ReproduceAgent(created): %v", err)
+		}
+		for _, runErr := range ad.Agent().Run(ctx, "start") {
+			if runErr != nil {
+				t.Fatalf("Run: %v", runErr)
+			}
+		}
+		cancelAd()
+
+		if err := h.DB.WithContext(ctx).Exec("DELETE FROM agent_budget_spend").Error; err != nil {
+			t.Fatalf("wipe ledger: %v", err)
+		}
+
+		tr := usage.NewTracker()
+		path, n := restoreResumedTracker(deps, auth.Anonymous.Identity, sid, tr, "claude-opus-4-6", pinnedRate)
+		if path != spendRestoredFromEvents || n != 1 {
+			t.Fatalf("restore = (%s, %d), want (events, 1)", path, n)
+		}
+		wantCost := pinnedRate.CostUSD(10_000, 5_000)
+		if got := tr.Totals().CostUSD; math.Abs(got-wantCost) > 1e-9 {
+			t.Fatalf("restored CostUSD = %f, want pinned rate %f", got, wantCost)
+		}
+		if turns := tr.All(); len(turns) != 1 || turns[0].Model != "claude-opus-4-6" || turns[0].RequestedModel != "" {
+			t.Errorf("restored turn = %+v, want fallback Model=claude-opus-4-6 RequestedModel=''", turns)
+		}
+	})
+
+	// Subcase 2: cfg.Model.Pricing override applies to real builtin dated snapshot.
+	t.Run("cfg override applies to dated served snapshot", func(t *testing.T) {
+		t.Parallel()
+		h, err := eventlog.Open(ctx, sqlite.Open(filepath.Join(t.TempDir(), "s.db")))
+		if err != nil {
+			t.Fatalf("eventlog.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+
+		noTitle := false
+		cfg := &config.Config{
+			Agent: config.AgentConfig{SessionTitle: &noTitle},
+			Model: config.ModelConfig{
+				Name: "claude-opus-4-6",
+				Pricing: config.PricingMap{
+					"claude-opus-4-6": {InputPerMTok: 40, OutputPerMTok: 80},
+				},
+			},
+		}
+		pinnedRate := usage.PriceFor("claude-opus-4-6", cfg)
+		llm := &scriptedTurnLLM{
+			name: "claude-opus-4-6",
+			turns: []*adkmodel.LLMResponse{{
+				ModelVersion: "claude-opus-4-6-20260205",
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "done"}}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount: 10_000, CandidatesTokenCount: 5_000, TotalTokenCount: 15_000,
+				},
+				TurnComplete: true,
+			}},
+		}
+		deps := SessionFactoryDeps{
+			DaemonCtx:      ctx,
+			Model:          llm,
+			Template:       permissions.New(permissions.Options{Mode: permissions.ModeYolo}),
+			EventlogHandle: h,
+			PricingRate:    pinnedRate,
+			Cfg:            cfg,
+			NoCompact:      true,
+			CheckpointMode: config.CheckpointModeOff,
+		}
+		sid := "sid-snapshot-override"
+		ad, cancelAd, err := ReproduceAgent(deps, auth.Anonymous, sid, "created")
+		if err != nil {
+			t.Fatalf("ReproduceAgent(created): %v", err)
+		}
+		for _, runErr := range ad.Agent().Run(ctx, "start") {
+			if runErr != nil {
+				t.Fatalf("Run: %v", runErr)
+			}
+		}
+		cancelAd()
+
+		if err := h.DB.WithContext(ctx).Exec("DELETE FROM agent_budget_spend").Error; err != nil {
+			t.Fatalf("wipe ledger: %v", err)
+		}
+
+		tr := usage.NewTracker()
+		path, n := restoreResumedTracker(deps, auth.Anonymous.Identity, sid, tr, "claude-opus-4-6", pinnedRate)
+		if path != spendRestoredFromEvents || n != 1 {
+			t.Fatalf("restore = (%s, %d), want (events, 1)", path, n)
+		}
+		wantCost := pinnedRate.CostUSD(10_000, 5_000)
+		if got := tr.Totals().CostUSD; math.Abs(got-wantCost) > 1e-9 {
+			t.Fatalf("restored CostUSD = %f, want cfg override rate %f", got, wantCost)
+		}
+		if turns := tr.All(); len(turns) != 1 || turns[0].Model != "claude-opus-4-6-20260205" || turns[0].RequestedModel != "claude-opus-4-6" {
+			t.Errorf("restored turn = %+v, want Model=claude-opus-4-6-20260205 RequestedModel=claude-opus-4-6", turns)
+		}
+	})
+
+	// Subcase 3 (#1434 invariant): direct pinned PricingRate without
+	// cfg.Model.Pricing is preserved on dated snapshots (including real
+	// builtin snapshots like claude-opus-4-6-20260205).
+	t.Run("pinned rate without cfg override preserved on dated snapshot", func(t *testing.T) {
+		t.Parallel()
+		h, err := eventlog.Open(ctx, sqlite.Open(filepath.Join(t.TempDir(), "s.db")))
+		if err != nil {
+			t.Fatalf("eventlog.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = h.Close() })
+
+		pinnedRate := usage.Pricing{InputPerMTok: 40, OutputPerMTok: 80}
+		llm := &scriptedTurnLLM{
+			name: "claude-opus-4-6",
+			turns: []*adkmodel.LLMResponse{{
+				ModelVersion: "claude-opus-4-6-20260205",
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "done"}}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount: 10_000, CandidatesTokenCount: 5_000, TotalTokenCount: 15_000,
+				},
+				TurnComplete: true,
+			}},
+		}
+		noTitle := false
+		deps := SessionFactoryDeps{
+			DaemonCtx:      ctx,
+			Model:          llm,
+			Template:       permissions.New(permissions.Options{Mode: permissions.ModeYolo}),
+			EventlogHandle: h,
+			PricingRate:    pinnedRate,
+			Cfg:            &config.Config{Agent: config.AgentConfig{SessionTitle: &noTitle}},
+			NoCompact:      true,
+			CheckpointMode: config.CheckpointModeOff,
+		}
+		sid := "sid-pinned-dated-snapshot"
+		ad, cancelAd, err := ReproduceAgent(deps, auth.Anonymous, sid, "created")
+		if err != nil {
+			t.Fatalf("ReproduceAgent(created): %v", err)
+		}
+		for _, runErr := range ad.Agent().Run(ctx, "start") {
+			if runErr != nil {
+				t.Fatalf("Run: %v", runErr)
+			}
+		}
+		cancelAd()
+
+		if err := h.DB.WithContext(ctx).Exec("DELETE FROM agent_budget_spend").Error; err != nil {
+			t.Fatalf("wipe ledger: %v", err)
+		}
+
+		tr := usage.NewTracker()
+		path, n := restoreResumedTracker(deps, auth.Anonymous.Identity, sid, tr, "claude-opus-4-6", pinnedRate)
+		if path != spendRestoredFromEvents || n != 1 {
+			t.Fatalf("restore = (%s, %d), want (events, 1)", path, n)
+		}
+		wantCost := pinnedRate.CostUSD(10_000, 5_000)
+		if got := tr.Totals().CostUSD; math.Abs(got-wantCost) > 1e-9 {
+			t.Fatalf("restored CostUSD = %f, want pinned rate %f", got, wantCost)
+		}
+		if turns := tr.All(); len(turns) != 1 || turns[0].Model != "claude-opus-4-6-20260205" || turns[0].RequestedModel != "claude-opus-4-6" {
+			t.Errorf("restored turn = %+v, want Model=claude-opus-4-6-20260205 RequestedModel=claude-opus-4-6", turns)
+		}
+	})
+}
+
+// TestSpendLedger_LiveLedgerAndEventRebuildParity_ServedModelSwitch proves
+// #1548 end-to-end across SQLite eventlog + SpendStore + RebuildTrackerFromEvents:
+// requested gemini-4-hydrogen served as gemini-4-carbon bills at Carbon's
+// rate, persists Model + RequestedModel in the durable spend ledger, restores
+// verbatim from the ledger, and matches event-stream rebuild dollar-for-dollar
+// when the ledger is wiped.
+func TestSpendLedger_LiveLedgerAndEventRebuildParity_ServedModelSwitch(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	h, err := eventlog.Open(ctx, sqlite.Open(filepath.Join(t.TempDir(), "parity.db")))
 	if err != nil {
 		t.Fatalf("eventlog.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
 
-	pinnedRate := usage.Pricing{InputPerMTok: 40, OutputPerMTok: 80}
-	llm := &scriptedTurnLLM{
-		name: "claude-opus-4-6",
-		turns: []*adkmodel.LLMResponse{{
-			ModelVersion: "claude-opus-4-6-20260601",
-			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "done"}}},
-			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
-				PromptTokenCount: 10_000, CandidatesTokenCount: 5_000, TotalTokenCount: 15_000,
-			},
-			TurnComplete: true,
-		}},
-	}
+	const requested = "gemini-4-hydrogen"
 	noTitle := false
+	cfg := &config.Config{
+		Agent: config.AgentConfig{SessionTitle: &noTitle},
+		Model: config.ModelConfig{Provider: "vertex", Name: requested},
+	}
+	hydrogenRate := usage.PriceFor(requested, cfg)
+	carbonRate := usage.PriceFor("gemini-4-carbon", cfg)
+	if hydrogenRate.Unpriced || carbonRate.Unpriced {
+		t.Fatalf("expected builtin rates for hydrogen (%+v) and carbon (%+v)", hydrogenRate, carbonRate)
+	}
+
+	llm := &scriptedTurnLLM{
+		name: requested,
+		turns: []*adkmodel.LLMResponse{
+			{
+				ModelVersion: "gemini-4-carbon",
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "turn 1"}}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount: 1_000_000, CandidatesTokenCount: 100_000, TotalTokenCount: 1_100_000,
+				},
+				TurnComplete: true,
+			},
+			{
+				ModelVersion: "projects/p/locations/us-central1/endpoints/999",
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "turn 2"}}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount: 1_000_000, CandidatesTokenCount: 100_000, TotalTokenCount: 1_100_000,
+				},
+				TurnComplete: true,
+			},
+			{
+				ModelVersion: "",
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "turn 3"}}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount: 1_000_000, CandidatesTokenCount: 100_000, TotalTokenCount: 1_100_000,
+				},
+				TurnComplete: true,
+			},
+		},
+	}
+
 	deps := SessionFactoryDeps{
 		DaemonCtx:      ctx,
 		Model:          llm,
 		Template:       permissions.New(permissions.Options{Mode: permissions.ModeYolo}),
 		EventlogHandle: h,
-		PricingRate:    pinnedRate,
-		Cfg:            &config.Config{Agent: config.AgentConfig{SessionTitle: &noTitle}},
+		PricingRate:    hydrogenRate,
+		Cfg:            cfg,
 		NoCompact:      true,
 		CheckpointMode: config.CheckpointModeOff,
 	}
-	sid := "sid-served-version"
+	sid := "sid-parity-1548"
 	ad, cancelAd, err := ReproduceAgent(deps, auth.Anonymous, sid, "created")
 	if err != nil {
 		t.Fatalf("ReproduceAgent(created): %v", err)
 	}
-	for _, runErr := range ad.Agent().Run(ctx, "start") {
-		if runErr != nil {
-			t.Fatalf("Run: %v", runErr)
+	for i := 0; i < 3; i++ {
+		var tap usage.TurnTap
+		for ev, runErr := range ad.Agent().Run(ctx, "step") {
+			if runErr != nil {
+				t.Fatalf("Run %d: %v", i, runErr)
+			}
+			tap.Observe(ev)
+			if u, ok := tap.Commit(ev); ok {
+				billedModel, rate := usage.ResolvePricingRefreshed(u.ModelVersion, requested, hydrogenRate)
+				u.RequestedModel = requested
+				ad.Agent().Tracker().AppendUsage(billedModel, u, rate)
+			}
 		}
 	}
+	liveTurns := ad.Agent().Tracker().All()
+	liveTotals := ad.Agent().Tracker().Totals()
 	cancelAd()
 
+	wantTotal := carbonRate.CostUSD(1_000_000, 100_000) + 2*hydrogenRate.CostUSD(1_000_000, 100_000)
+	if len(liveTurns) != 3 || math.Abs(liveTotals.CostUSD-wantTotal) > 1e-9 {
+		t.Fatalf("live = (%d turns, $%.6f), want (3 turns, $%.6f)", len(liveTurns), liveTotals.CostUSD, wantTotal)
+	}
+
+	// 1. Restore from durable spend ledger: must match live verbatim including RequestedModel.
+	trLedger := usage.NewTracker()
+	path, n := restoreResumedTracker(deps, auth.Anonymous.Identity, sid, trLedger, requested, hydrogenRate)
+	if path != spendRestoredFromLedger || n != 3 {
+		t.Fatalf("ledger restore = (%s, %d), want (ledger, 3)", path, n)
+	}
+	assertTurnParity(t, "ledger vs live", liveTurns, trLedger.All())
+
+	// 2. Wipe ledger and restore from persisted event stream: must match live dollar-for-dollar and model-for-model.
 	if err := h.DB.WithContext(ctx).Exec("DELETE FROM agent_budget_spend").Error; err != nil {
 		t.Fatalf("wipe ledger: %v", err)
 	}
-
-	tr := usage.NewTracker()
-	path, n := restoreResumedTracker(deps, auth.Anonymous.Identity, sid, tr, "claude-opus-4-6", pinnedRate)
-	if path != spendRestoredFromEvents || n != 1 {
-		t.Fatalf("restore = (%s, %d), want (events, 1)", path, n)
+	trEvents := usage.NewTracker()
+	path, n = restoreResumedTracker(deps, auth.Anonymous.Identity, sid, trEvents, requested, hydrogenRate)
+	if path != spendRestoredFromEvents || n != 3 {
+		t.Fatalf("events restore = (%s, %d), want (events, 3)", path, n)
 	}
-	wantCost := pinnedRate.CostUSD(10_000, 5_000)
-	if got := tr.Totals().CostUSD; math.Abs(got-wantCost) > 1e-9 {
-		t.Fatalf("restored CostUSD = %f, want pinned rate %f", got, wantCost)
+	assertTurnParity(t, "events rebuild vs live", liveTurns, trEvents.All())
+}
+
+func assertTurnParity(t *testing.T, label string, want, got []usage.Turn) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s: got %d turns, want %d", label, len(got), len(want))
+	}
+	for i := range want {
+		if got[i].Model != want[i].Model ||
+			got[i].RequestedModel != want[i].RequestedModel ||
+			math.Abs(got[i].CostUSD-want[i].CostUSD) > 1e-9 ||
+			got[i].InputTokens != want[i].InputTokens ||
+			got[i].OutputTokens != want[i].OutputTokens ||
+			got[i].Unpriced != want[i].Unpriced {
+			t.Errorf("%s turn %d mismatch:\n  got:  %+v\n  want: %+v", label, i+1, got[i], want[i])
+		}
+	}
+}
+
+// TestRestoreResumedTracker_SameBackendNonParentOperatorOverride proves that
+// event-stream rebuild applies cfg.Model.Pricing overrides on non-parent
+// requested models (same-backend subagent, approver side_usage, and digest
+// savings) even when the provider echoed a real builtin dated snapshot such as
+// "claude-opus-4-6-20260205" — matching live ResolvePricingOnCatalog verbatim.
+func TestRestoreResumedTracker_SameBackendNonParentOperatorOverride(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	h, err := eventlog.Open(ctx, sqlite.Open(filepath.Join(t.TempDir(), "sub-override.db")))
+	if err != nil {
+		t.Fatalf("eventlog.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	cfg := &config.Config{
+		Model: config.ModelConfig{
+			Provider: "anthropic",
+			Name:     "claude-sonnet-4-6",
+			Pricing: config.PricingMap{
+				"claude-opus-4-6": {InputPerMTok: 40, OutputPerMTok: 80},
+			},
+		},
+	}
+	parentRate := usage.PriceFor("claude-sonnet-4-6", cfg)
+	wantOpusOverride := usage.Pricing{InputPerMTok: 40, OutputPerMTok: 80}.CostUSD(100_000, 10_000)
+
+	const sid = "sid-same-backend-override"
+	sessResp, err := h.Service.Create(ctx, &session.CreateRequest{
+		AppName: spendLedgerApp, UserID: auth.Anonymous.Identity, SessionID: sid,
+	})
+	if err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+
+	// 1. Same-backend subagent requesting claude-opus-4-6, served claude-opus-4-6-20260205.
+	subEv := session.NewEvent(ctx, "inv-sub")
+	subEv.Branch = "architect"
+	subEv.Author = "architect"
+	subEv.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{
+		PromptTokenCount: 100_000, CandidatesTokenCount: 10_000, TotalTokenCount: 110_000,
+	}
+	subEv.CustomMetadata = map[string]any{
+		usage.RequestedModelMetadataKey: "claude-opus-4-6",
+		usage.ModelVersionMetadataKey:   "claude-opus-4-6-20260205",
+		usage.BillingBackendMetadataKey: "anthropic",
+	}
+	if err := h.Service.AppendEvent(ctx, sessResp.Session, subEv); err != nil {
+		t.Fatalf("AppendEvent(sub): %v", err)
+	}
+
+	// 2. Approver side_usage requesting claude-opus-4-6, served claude-opus-4-6-20260205.
+	sideEv := session.NewEvent(ctx, "inv-side")
+	sideEv.Author = "gate-approver"
+	sideEv.CustomMetadata = usage.SideUsageMetadata("claude-opus-4-6-20260205", usage.TurnUsage{
+		InputTokens:    100_000,
+		OutputTokens:   10_000,
+		RequestedModel: "claude-opus-4-6",
+	})
+	if err := h.Service.AppendEvent(ctx, sessResp.Session, sideEv); err != nil {
+		t.Fatalf("AppendEvent(side): %v", err)
+	}
+
+	// 3. Tool-response savings sidecar requesting claude-opus-4-6, served claude-opus-4-6-20260205.
+	savEv := session.NewEvent(ctx, "inv-sav")
+	savEv.Author = "user"
+	savEv.Content = &genai.Content{
+		Role: "user",
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{
+				Name: "mcp_list",
+				Response: map[string]any{
+					"savings": map[string]any{
+						"path":                     "llm_fallback",
+						"original_tokens_est":      float64(100_000),
+						"digest_tokens_est":        float64(10_000),
+						"subagent_model":           "claude-opus-4-6-20260205",
+						"subagent_requested_model": "claude-opus-4-6",
+						"subagent_input_tokens":    float64(100_000),
+						"subagent_output_tokens":   float64(10_000),
+					},
+				},
+			},
+		}},
+	}
+	if err := h.Service.AppendEvent(ctx, sessResp.Session, savEv); err != nil {
+		t.Fatalf("AppendEvent(sav): %v", err)
+	}
+
+	deps := SessionFactoryDeps{
+		DaemonCtx:      ctx,
+		EventlogHandle: h,
+		Cfg:            cfg,
+		PricingRate:    parentRate,
+	}
+	tr := usage.NewTracker()
+	path, n := restoreResumedTracker(deps, auth.Anonymous.Identity, sid, tr, "claude-sonnet-4-6", parentRate)
+	if path != spendRestoredFromEvents || n != 3 {
+		t.Fatalf("restore = (%s, %d), want (events, 3)", path, n)
+	}
+	for i, turn := range tr.All() {
+		if turn.Model != "claude-opus-4-6-20260205" || turn.RequestedModel != "claude-opus-4-6" || math.Abs(turn.CostUSD-wantOpusOverride) > 1e-9 {
+			t.Errorf("turn %d = %+v, want Model=claude-opus-4-6-20260205 RequestedModel=claude-opus-4-6 CostUSD=%.6f (operator override)",
+				i, turn, wantOpusOverride)
+		}
 	}
 }

@@ -247,11 +247,15 @@ func (a *Agent) GenerateSessionTitle(ctx context.Context, prompt string) (string
 	var lastIn, lastOut int
 	var lastMeta *genai.GenerateContentResponseUsageMetadata
 	var lastCustom map[string]any
+	var lastModelVersion string
 	var b strings.Builder
 	for resp, err := range m.GenerateContent(models.AsSideCall(ctx, "session title"), req, false) {
 		if err != nil {
-			a.recordInternalLLMUsage(lastIn, lastOut, lastMeta, lastCustom)
+			a.recordInternalLLMUsage(m.Name(), lastModelVersion, lastIn, lastOut, lastMeta, lastCustom)
 			return "", err
+		}
+		if resp != nil && resp.ModelVersion != "" {
+			lastModelVersion = resp.ModelVersion
 		}
 		if resp != nil && resp.UsageMetadata != nil {
 			lastIn = int(resp.UsageMetadata.PromptTokenCount)
@@ -268,7 +272,7 @@ func (a *Agent) GenerateSessionTitle(ctx context.Context, prompt string) (string
 			}
 		}
 	}
-	a.recordInternalLLMUsage(lastIn, lastOut, lastMeta, lastCustom)
+	a.recordInternalLLMUsage(m.Name(), lastModelVersion, lastIn, lastOut, lastMeta, lastCustom)
 	return normalizeTitle(b.String()), nil
 }
 

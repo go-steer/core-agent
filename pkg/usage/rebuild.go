@@ -37,6 +37,14 @@ const (
 	// across ADK database serialization (#1359).
 	ModelVersionMetadataKey = "model_version"
 
+	// RequestedModelMetadataKey is the CustomMetadata key under which
+	// BranchInjectingService persists a subagent's or subtask's
+	// requested model ID across ADK database serialization (#1548), so
+	// RebuildTrackerFromEvents falls back to the right requested model
+	// when an echoed ModelVersion is unpriced and records when the
+	// served model differed from the requested one.
+	RequestedModelMetadataKey = "requested_model"
+
 	// BillingBackendMetadataKey is the CustomMetadata key under which
 	// BranchInjectingService persists a subagent's billing backend
 	// across ADK database serialization (#1359).
@@ -73,10 +81,12 @@ const (
 //     fallback) are not billed to the host session on a session-tree
 //     rebuild; the calling session's tool-response "savings" sidecar is
 //     replayed instead (#1359).
-//   - Events missing ModelVersion: fall back to
-//     CustomMetadata["model_version"] (persisted by eventlog /
-//     BranchInjectingService across ADK database round-trips) and then
-//     to defaultModel (#1359).
+//   - Model attribution and pricing: resolves served ModelVersion
+//     (from ev.ModelVersion or CustomMetadata["model_version"], #1359)
+//     before the requested model (CustomMetadata["requested_model"] on
+//     child branches, or defaultModel on root events), falling back to
+//     the requested model when the echoed ModelVersion is empty or
+//     unpriced (#1548).
 //   - Subtask branches ("sub.<name>"): replayed via AppendSideUsage so
 //     Tracker.Last() remains the conversation's own turn (#1191, #1359).
 //   - pricingFor returning zero: tracker records tokens but $0.00
@@ -100,11 +110,33 @@ func RebuildTrackerFromEvents(
 	defaultModel string,
 	pricingFor func(model string) Pricing,
 ) error {
+	if pricingFor == nil {
+		pricingFor = func(string) Pricing { return Pricing{} }
+	}
+	return RebuildTrackerFromEventsWithResolver(ctx, t, events, defaultModel,
+		func(backend, served, requested string) (string, Pricing) {
+			return resolveRebuildModelPricing(backend, served, requested, pricingFor)
+		})
+}
+
+// RebuildTrackerFromEventsWithResolver is RebuildTrackerFromEvents with
+// a pair-and-backend-aware pricing resolver. Callers that have access to
+// the full pricing catalog (such as compose's event-stream resume path)
+// use this so operator overrides on any requested model — root, child
+// subagent, approver side_usage, or digest savings — beat builtin exact
+// snapshots on replay just as they do on live turns (#1548).
+func RebuildTrackerFromEventsWithResolver(
+	ctx context.Context,
+	t *Tracker,
+	events iter.Seq2[*session.Event, error],
+	defaultModel string,
+	resolve func(backend, served, requested string) (billedModel string, price Pricing),
+) error {
 	if t == nil {
 		return nil
 	}
-	if pricingFor == nil {
-		pricingFor = func(string) Pricing { return Pricing{} }
+	if resolve == nil {
+		resolve = ResolvePricingOn
 	}
 	// Persisted events differ from live-stream events: the ADK
 	// eventlog serialization strips TurnComplete / Partial /
@@ -133,13 +165,15 @@ func RebuildTrackerFromEvents(
 		if skipParentUsageFrom(ev.CustomMetadata) {
 			continue
 		}
+		backend := eventBillingBackend(ev)
 		if model, u, ok := sideUsageFrom(ev.CustomMetadata); ok {
 			u.EventID = ev.ID
-			t.AppendSideUsage(model, u, resolveRebuildPricing(ev, model, "", pricingFor))
+			billedModel, price := resolve(backend, model, u.RequestedModel)
+			t.AppendSideUsage(billedModel, u, price)
 			continue
 		}
 		if ev.Branch == "" {
-			replayToolSavings(t, ev, pricingFor)
+			replayToolSavings(t, ev, backend, resolve)
 		}
 		if ev.UsageMetadata == nil {
 			continue
@@ -155,15 +189,26 @@ func RebuildTrackerFromEvents(
 		// ledger seeded from this replay keys each row on the same
 		// event ID the live TurnTap would have (#1433).
 		u.EventID = ev.ID
-		modelName := resolveRebuildModel(ev, defaultModel)
-		price := resolveRebuildPricing(ev, modelName, defaultModel, pricingFor)
+		served := eventModelVersion(ev)
+		u.ModelVersion = served
+		requested := resolveRebuildRequestedModel(ev, served, defaultModel)
+		billedModel, price := resolve(backend, served, requested)
+		u.RequestedModel = requested
 		if isSubtaskBranch(ev.Branch) {
-			t.AppendSideUsage(modelName, u, price)
+			t.AppendSideUsage(billedModel, u, price)
 		} else {
-			t.AppendUsage(modelName, u, price)
+			t.AppendUsage(billedModel, u, price)
 		}
 	}
 	return nil
+}
+
+func eventBillingBackend(ev *session.Event) string {
+	if ev == nil || len(ev.CustomMetadata) == 0 {
+		return ""
+	}
+	backend, _ := ev.CustomMetadata[BillingBackendMetadataKey].(string)
+	return backend
 }
 
 func skipParentUsageFrom(meta map[string]any) bool {
@@ -174,35 +219,87 @@ func skipParentUsageFrom(meta map[string]any) bool {
 	return skip
 }
 
-func resolveRebuildModel(ev *session.Event, defaultModel string) string {
-	if ev != nil {
-		if ev.ModelVersion != "" {
-			return ev.ModelVersion
-		}
-		if mv, ok := ev.CustomMetadata[ModelVersionMetadataKey].(string); ok && mv != "" {
-			return mv
-		}
+func eventModelVersion(ev *session.Event) string {
+	if ev == nil {
+		return ""
 	}
-	return defaultModel
+	if mv := strings.TrimSpace(ev.ModelVersion); mv != "" {
+		return mv
+	}
+	if mv, ok := ev.CustomMetadata[ModelVersionMetadataKey].(string); ok {
+		return strings.TrimSpace(mv)
+	}
+	return ""
 }
 
-func resolveRebuildPricing(ev *session.Event, modelName, defaultModel string, pricingFor func(string) Pricing) Pricing {
-	if ev != nil && ev.Branch == "" && defaultModel != "" && modelName != defaultModel {
-		if pDefault := pricingFor(defaultModel); !pDefault.Unpriced && !pDefault.IsZero() {
-			return pDefault
+func resolveRebuildRequestedModel(ev *session.Event, served, defaultModel string) string {
+	if ev != nil {
+		if rm, ok := ev.CustomMetadata[RequestedModelMetadataKey].(string); ok {
+			if rm = strings.TrimSpace(rm); rm != "" {
+				return rm
+			}
 		}
 	}
-	price := pricingFor(modelName)
-	if ev == nil || len(ev.CustomMetadata) == 0 {
-		return price
+	// On root events defaultModel is the session's requested model. On
+	// child/subagent branches defaultModel is the parent's model, so
+	// only fall back to it when the event recorded neither
+	// requested_model nor model_version (legacy pre-#1359 rows) — never
+	// for an unpriced child model (#1434, #1548).
+	if ev == nil || ev.Branch == "" || served == "" {
+		return defaultModel
 	}
-	backend, _ := ev.CustomMetadata[BillingBackendMetadataKey].(string)
-	if backend != "" && (price.Unpriced || (price.Backend != "" && price.Backend != backend)) {
-		if pOn := PriceOn(backend, modelName); !pOn.Unpriced {
-			return pOn
+	return ""
+}
+
+func resolveRebuildModelPricing(backend, served, requested string, pricingFor func(string) Pricing) (string, Pricing) {
+	if backend != "" && !pricingForMatchesBackend(pricingFor, backend, served, requested) {
+		// When the event explicitly carries a billing backend (e.g. a
+		// subagent on a provider other than its parent's), price against
+		// that backend authoritatively so an isolated backend's Unpriced
+		// answer never leaks back to the parent's rate and a parent with
+		// an empty Backend still resolves qualified rows on backend.
+		return ResolvePricingOn(backend, served, requested)
+	}
+	billedModel, price := ResolvePricing(served, requested, pricingFor)
+	if served != "" && requested != "" && IsVersionedVariant(served, requested) && billedModel == served && !price.Unpriced {
+		// Preserve #1434 + operator overrides for callers of the public
+		// RebuildTrackerFromEvents: when pricingFor(served) simply fell
+		// through to the default catalog rate while pricingFor(requested)
+		// carries a caller-pinned rate or operator override, keep that
+		// rate on the served snapshot ID rather than silently dropping to
+		// builtin (#1434, #1548).
+		pReq := pricingFor(requested)
+		if !pReq.Unpriced && !pReq.IsZero() && samePricingRates(price, PriceOn(price.Backend, served)) {
+			if !samePricingRates(pReq, PriceOn(pReq.Backend, requested)) {
+				return served, pReq
+			}
+			if globalCatalog.Load() != nil {
+				return ResolvePricingOn(pReq.Backend, served, requested)
+			}
 		}
 	}
-	return price
+	return billedModel, price
+}
+
+func samePricingRates(a, b Pricing) bool {
+	return a.Unpriced == b.Unpriced &&
+		a.InputPerMTok == b.InputPerMTok &&
+		a.CachedInputPerMTok == b.CachedInputPerMTok &&
+		a.CacheCreationInputPerMTok == b.CacheCreationInputPerMTok &&
+		a.CacheCreation1hInputPerMTok == b.CacheCreation1hInputPerMTok &&
+		a.OutputPerMTok == b.OutputPerMTok
+}
+
+func pricingForMatchesBackend(pricingFor func(string) Pricing, backend, served, requested string) bool {
+	for _, candidate := range []string{served, requested} {
+		if candidate == "" {
+			continue
+		}
+		if strings.EqualFold(pricingFor(candidate).Backend, backend) {
+			return true
+		}
+	}
+	return false
 }
 
 func isSubtaskBranch(branch string) bool {
@@ -219,28 +316,30 @@ func isSubtaskBranch(branch string) bool {
 // evicted sessions' digest-cost baseline across lazy resume
 // (pkg/usage/metrics.go), so replaying into DigestSavings here would
 // double-count core_agent.digest.subagent.cost_usd.
-func replayToolSavings(t *Tracker, ev *session.Event, pricingFor func(string) Pricing) {
+func replayToolSavings(t *Tracker, ev *session.Event, backend string, resolve func(backend, served, requested string) (string, Pricing)) {
 	if t == nil || ev == nil || ev.Content == nil || ev.Partial {
 		return
 	}
 	for i, p := range ev.Content.Parts {
-		rec, ok := extractSavingsRecordFromPart(p, pricingFor)
+		rec, ok := extractSavingsRecordFromPart(p, backend, resolve)
 		if !ok {
 			continue
 		}
-		if rec.SubagentModel != "" && (rec.SubagentInputTokens > 0 || rec.SubagentOutputTokens > 0) {
+		if (rec.SubagentModel != "" || rec.SubagentRequestedModel != "") && (rec.SubagentInputTokens > 0 || rec.SubagentOutputTokens > 0) {
 			u := rec.SubagentTurn()
 			// One event can carry several sidecars, so the part index
 			// keeps each one's ledger key distinct (#1433).
 			if ev.ID != "" {
 				u.EventID = fmt.Sprintf("%s:savings:%d", ev.ID, i)
 			}
-			t.AppendSideUsage(rec.SubagentModel, u, resolveRebuildPricing(ev, rec.SubagentModel, "", pricingFor))
+			billedModel, price := resolve(backend, rec.SubagentModel, rec.SubagentRequestedModel)
+			u.RequestedModel = rec.SubagentRequestedModel
+			t.AppendSideUsage(billedModel, u, price)
 		}
 	}
 }
 
-func extractSavingsRecordFromPart(p *genai.Part, pricingFor func(string) Pricing) (DigestSavingsRecord, bool) {
+func extractSavingsRecordFromPart(p *genai.Part, backend string, resolve func(backend, served, requested string) (string, Pricing)) (DigestSavingsRecord, bool) {
 	if p == nil || p.FunctionResponse == nil {
 		return DigestSavingsRecord{}, false
 	}
@@ -255,10 +354,12 @@ func extractSavingsRecordFromPart(p *genai.Part, pricingFor func(string) Pricing
 	origTokens := intField(raw["original_tokens_est"])
 	digestTokens := intField(raw["digest_tokens_est"])
 	subModel, _ := raw["subagent_model"].(string)
+	subRequested, _ := raw["subagent_requested_model"].(string)
 	rec := DigestSavingsRecord{
 		Path:                               path,
 		ParentTokensSaved:                  origTokens - digestTokens,
 		SubagentModel:                      subModel,
+		SubagentRequestedModel:             subRequested,
 		SubagentInputTokens:                intField(raw["subagent_input_tokens"]),
 		SubagentOutputTokens:               intField(raw["subagent_output_tokens"]),
 		SubagentCachedInputTokens:          intField(raw["subagent_cached_input_tokens"]),
@@ -266,8 +367,9 @@ func extractSavingsRecordFromPart(p *genai.Part, pricingFor func(string) Pricing
 		SubagentCacheCreation1hInputTokens: intField(raw["subagent_cache_creation_1h_input_tokens"]),
 		SubagentThoughtsTokens:             intField(raw["subagent_thoughts_tokens"]),
 	}
-	if subModel != "" {
-		rec.SubagentCostUSD = pricingFor(subModel).CostUSDForTurn(rec.SubagentTurn())
+	if subModel != "" || subRequested != "" {
+		_, price := resolve(backend, subModel, subRequested)
+		rec.SubagentCostUSD = price.CostUSDForTurn(rec.SubagentTurn())
 	}
 	return rec, true
 }

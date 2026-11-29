@@ -15,6 +15,7 @@
 package usage
 
 import (
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -161,17 +162,24 @@ func KnownModelsCount() int {
 // reports source SourceCfgOverride when the model resolves through it.
 func PriceForWithSource(modelID string, cfg *config.Config) (Pricing, string) {
 	backend := BackendFor(cfg)
+	c := catalogFor(cfg)
+	r, src, found := c.LookupForWithSource(backend, modelID)
+	return ratesToPricing(r, found, backend), src
+}
+
+// catalogFor returns the installed process-wide catalog, or builds a
+// one-shot catalog from cfg + builtin when no catalog is installed
+// (tests and library use outside cmd/core-agent).
+func catalogFor(cfg *config.Config) *pricing.Catalog {
 	if c := globalCatalog.Load(); c != nil {
-		r, src, found := c.LookupForWithSource(backend, modelID)
-		return ratesToPricing(r, found, backend), src
+		return c
 	}
 	c, _ := pricing.NewCatalog(pricing.Options{
 		CfgOverride: cfgToOverride(cfg),
 		Declared:    DeclaredRates(cfg),
 		Profiles:    cfgProviders(cfg),
 	})
-	r, src, found := c.LookupForWithSource(backend, modelID)
-	return ratesToPricing(r, found, backend), src
+	return c
 }
 
 // PriceFor returns the Pricing for modelID as billed by cfg's backend
@@ -193,19 +201,7 @@ func PriceForWithSource(modelID string, cfg *config.Config) (Pricing, string) {
 // through cmd/core-agent's startup.
 func PriceFor(modelID string, cfg *config.Config) Pricing {
 	backend := BackendFor(cfg)
-	if c := globalCatalog.Load(); c != nil {
-		r, found := c.LookupFor(backend, modelID)
-		return ratesToPricing(r, found, backend)
-	}
-	// Catalog not installed (test / library). Build a one-shot
-	// catalog from cfg + builtin so the answer is consistent with
-	// what SetCatalog'd consumers would get.
-	c, _ := pricing.NewCatalog(pricing.Options{
-		CfgOverride: cfgToOverride(cfg),
-		Declared:    DeclaredRates(cfg),
-		Profiles:    cfgProviders(cfg),
-	})
-	r, found := c.LookupFor(backend, modelID)
+	r, found := catalogFor(cfg).LookupFor(backend, modelID)
 	return ratesToPricing(r, found, backend)
 }
 
@@ -296,6 +292,301 @@ func PriceForRefreshed(modelID string, fallback Pricing) Pricing {
 		return fallback
 	}
 	return PriceFor(modelID, nil)
+}
+
+// ResolvePricing picks the model ID and rate to bill a call at, trying
+// served (the provider response's echoed ModelVersion) before requested
+// on the same billing backend (#1548, matching mast's priceFirst).
+//
+// Resolution order:
+//  1. When served is non-empty and differs from requested, call
+//     lookup(served). If the returned Pricing is priced (!Unpriced),
+//     bill at (served, pServed).
+//  2. Otherwise — served is empty, equals requested, or lookup(served)
+//     returned Unpriced (for example a Vertex endpoint resource path or
+//     an uncatalogued snapshot) — fall back to requested when non-empty
+//     and bill at (requested, lookup(requested)) so a call never drops
+//     to $0 when the requested model is priced.
+//  3. When requested is empty and served is non-empty, return
+//     (served, pServed) so an unpriced served ID is preserved rather
+//     than dropped.
+//
+// Both live billing sites and RebuildTrackerFromEvents route through
+// ResolvePricing so live spend and event-stream replay agree on both
+// cost and model attribution.
+func ResolvePricing(served, requested string, lookup func(model string) Pricing) (billedModel string, price Pricing) {
+	served = strings.TrimSpace(served)
+	requested = strings.TrimSpace(requested)
+	if lookup == nil {
+		if served != "" {
+			return served, Pricing{Unpriced: true}
+		}
+		return requested, Pricing{Unpriced: true}
+	}
+	if served != "" && served != requested {
+		pServed := lookup(served)
+		if !pServed.Unpriced {
+			return served, pServed
+		}
+		if requested == "" {
+			return served, pServed
+		}
+		return requested, lookup(requested)
+	}
+	model := requested
+	if model == "" {
+		model = served
+	}
+	if model == "" {
+		return "", Pricing{Unpriced: true}
+	}
+	return model, lookup(model)
+}
+
+// IsVersionedVariant reports whether served is a dated or versioned
+// snapshot of requested (e.g. "claude-opus-4-6-20260205",
+// "claude-opus-4-5@20251101", "gemini-2.5-pro-001",
+// "gpt-5-2025-08-07", "claude-opus-4-6-latest",
+// "claude-3-5-sonnet-v2:0"), rather than a distinct model, minor
+// release, or tier (e.g. "claude-opus-5-5" for "claude-opus-5",
+// "claude-fable-5-2" for "claude-fable-5", "claude-opus-4-6-1m",
+// "llama-3-8b", "gemini-2.5-flash-lite", "gpt-4o-mini",
+// "gemini-4-carbon").
+func IsVersionedVariant(served, requested string) bool {
+	s := strings.ToLower(strings.TrimSpace(served))
+	r := strings.ToLower(strings.TrimSpace(requested))
+	if s == "" || r == "" || len(s) <= len(r) || !strings.HasPrefix(s, r) {
+		return false
+	}
+	suffix := s[len(r):]
+	if suffix[0] == '@' {
+		return len(suffix) > 1
+	}
+	if suffix[0] != '-' || len(suffix) < 2 {
+		return false
+	}
+	rest := suffix[1:]
+	if rest == "latest" {
+		return true
+	}
+	if len(rest) >= 2 && rest[0] == 'v' && isRevisionSuffix(rest[1:]) {
+		return true
+	}
+	if isAllASCIIDigits(rest) {
+		// 3+ digits: numbered revisions ("001", "002") and compact dates
+		// ("20260205"). Rejects single/two-digit minor releases like
+		// "claude-opus-5-5" or "claude-fable-5-2".
+		return len(rest) >= 3
+	}
+	return isHyphenatedDate(rest)
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isRevisionSuffix matches Bedrock/Vertex "-v<digits>[:<digits>]" tags
+// (e.g. "1", "2:0"), rejecting "-v2-mini" or "-v1alpha".
+func isRevisionSuffix(s string) bool {
+	if major, minor, ok := strings.Cut(s, ":"); ok {
+		return isAllASCIIDigits(major) && isAllASCIIDigits(minor)
+	}
+	return isAllASCIIDigits(s)
+}
+
+// isHyphenatedDate matches calendar-date suffixes in standard
+// hyphenated forms:
+//   - "YYYY-MM-DD" (4-2-2 digits, e.g. "2025-08-07")
+//   - "MM-DD"      (2-2 digits, e.g. "05-06")
+//   - "YYYY-MM"    (4-2 digits, e.g. "2025-08")
+//   - "MM-YYYY"    (2-4 digits, e.g. "08-2025")
+//
+// Strict segment lengths reject minor-release-plus-date suffixes such
+// as "5-20251101" ("claude-opus-4" vs "claude-opus-4-5-20251101") or
+// "10-20260205".
+func isHyphenatedDate(s string) bool {
+	parts := strings.Split(s, "-")
+	for _, p := range parts {
+		if !isAllASCIIDigits(p) {
+			return false
+		}
+	}
+	switch len(parts) {
+	case 3:
+		return len(parts[0]) == 4 && isMonth(parts[1]) && isDay(parts[2])
+	case 2:
+		a, b := parts[0], parts[1]
+		return (isMonth(a) && isDay(b)) ||
+			(len(a) == 4 && isMonth(b)) ||
+			(isMonth(a) && len(b) == 4)
+	default:
+		return false
+	}
+}
+
+func isMonth(s string) bool { return len(s) == 2 && s >= "01" && s <= "12" }
+func isDay(s string) bool   { return len(s) == 2 && s >= "01" && s <= "31" }
+
+// operatorSourceRank returns a positive rank (lower = higher
+// precedence) for operator-authored pricing layers, and 0 for
+// catalog/default layers (external, builtin, declared).
+func operatorSourceRank(src string) int {
+	switch src {
+	case pricing.SourceCfgOverride:
+		return 1
+	case pricing.SourceProjectFile:
+		return 2
+	case pricing.SourceUserManual:
+		return 3
+	default:
+		return 0
+	}
+}
+
+// resolveCatalogPricing resolves (served, requested) against c on
+// backend with layer-aware precedence:
+//   - tries served first;
+//   - when served is a dated/versioned snapshot of requested
+//     (IsVersionedVariant) and requested matches an operator-authored
+//     override layer (cfg-override, project-file, user-manual) that
+//     strictly outranks the layer matching served (for example,
+//     builtin's exact row "claude-opus-4-6-20260205" vs the operator's
+//     cfg.Model.Pricing["claude-opus-4-6"]), keeps the operator's rate
+//     while preserving served as the billed model ID;
+//   - when served is unpriced, falls back to requested so a call never
+//     drops to $0 when requested is priced.
+func resolveCatalogPricing(c *pricing.Catalog, backend, served, requested string) (string, Pricing) {
+	served = strings.TrimSpace(served)
+	requested = strings.TrimSpace(requested)
+	if served != "" && served != requested {
+		rS, srcS, foundS := c.LookupForWithSource(backend, served)
+		if foundS {
+			if requested != "" && IsVersionedVariant(served, requested) {
+				if rR, srcR, foundR := c.LookupForWithSource(backend, requested); foundR {
+					rankR := operatorSourceRank(srcR)
+					rankS := operatorSourceRank(srcS)
+					if rankR > 0 && (rankS == 0 || rankR < rankS) {
+						return served, ratesToPricing(rR, true, backend)
+					}
+				}
+			}
+			return served, ratesToPricing(rS, true, backend)
+		}
+		if requested == "" {
+			return served, ratesToPricing(rS, false, backend)
+		}
+		rR, _, foundR := c.LookupForWithSource(backend, requested)
+		return requested, ratesToPricing(rR, foundR, backend)
+	}
+	model := requested
+	if model == "" {
+		model = served
+	}
+	if model == "" {
+		return "", Pricing{Unpriced: true, Backend: backend}
+	}
+	r, _, found := c.LookupForWithSource(backend, model)
+	return model, ratesToPricing(r, found, backend)
+}
+
+// ResolvePricingFor resolves (served, requested) against cfg's billing
+// backend with layer-aware operator override precedence.
+func ResolvePricingFor(served, requested string, cfg *config.Config) (billedModel string, price Pricing) {
+	return resolveCatalogPricing(catalogFor(cfg), BackendFor(cfg), served, requested)
+}
+
+// ResolvePricingOn resolves (served, requested) against backend with
+// layer-aware operator override precedence.
+func ResolvePricingOn(backend, served, requested string) (billedModel string, price Pricing) {
+	if backend == "" {
+		return ResolvePricingFor(served, requested, nil)
+	}
+	c := globalCatalog.Load()
+	if c == nil {
+		c, _ = pricing.NewCatalog(pricing.Options{})
+	}
+	return resolveCatalogPricing(c, backend, served, requested)
+}
+
+// ResolvePricingOnCatalog resolves (served, requested) against catalog c
+// on backend with layer-aware operator override precedence. When c is
+// nil, it falls back to ResolvePricingOn(backend, served, requested);
+// when backend is empty and c is non-nil, it resolves the fallback
+// backend installed via SetBackend before querying c (matching
+// PriceOnCatalog).
+func ResolvePricingOnCatalog(c *pricing.Catalog, backend, served, requested string) (billedModel string, price Pricing) {
+	if c == nil {
+		return ResolvePricingOn(backend, served, requested)
+	}
+	if backend == "" {
+		if b := globalBackend.Load(); b != nil {
+			backend = *b
+		}
+	}
+	return resolveCatalogPricing(c, backend, served, requested)
+}
+
+// ResolvePricingRefreshed resolves (served, requested) against the
+// process-wide catalog on fallback.Backend when a catalog is installed,
+// and falls back to fallback for requested when no catalog is installed
+// (#930, #1548).
+//
+// When no process catalog is installed:
+//   - deliberately unconfigured zero pricing (IsZero && !Unpriced) stays
+//     zero rather than opting into builtin billing;
+//   - when served is a dated/versioned snapshot of requested
+//     (IsVersionedVariant) and fallback is priced (!Unpriced), the
+//     caller's pinned fallback rate is preserved (attributed to served)
+//     so an embedder's explicit rate is not overruled by builtin;
+//   - when served names a distinct model (or fallback is Unpriced), the
+//     builtin catalog on fallback.Backend is consulted, falling back
+//     cleanly to (requested, fallback) if served is unpriced.
+func ResolvePricingRefreshed(served, requested string, fallback Pricing) (billedModel string, price Pricing) {
+	served = strings.TrimSpace(served)
+	requested = strings.TrimSpace(requested)
+	if c := globalCatalog.Load(); c != nil {
+		backend := fallback.Backend
+		if backend == "" {
+			if b := globalBackend.Load(); b != nil {
+				backend = *b
+			}
+		}
+		return resolveCatalogPricing(c, backend, served, requested)
+	}
+	if served != "" && served != requested {
+		if fallback.IsZero() && !fallback.Unpriced {
+			if requested == "" {
+				return served, Pricing{Unpriced: true, Backend: fallback.Backend}
+			}
+			return requested, fallback
+		}
+		if !fallback.Unpriced && IsVersionedVariant(served, requested) {
+			return served, fallback
+		}
+		if pServed := PriceOn(fallback.Backend, served); !pServed.Unpriced {
+			return served, pServed
+		}
+		if requested == "" {
+			return served, Pricing{Unpriced: true, Backend: fallback.Backend}
+		}
+		return requested, fallback
+	}
+	model := requested
+	if model == "" {
+		model = served
+	}
+	if model == "" {
+		return "", Pricing{Unpriced: true, Backend: fallback.Backend}
+	}
+	return model, fallback
 }
 
 // ratesToPricing projects pkg/pricing.Rates into the public

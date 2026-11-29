@@ -102,8 +102,12 @@ func RenderUsage(info UsageInfo) string {
 		}
 		sb.WriteString("\n")
 		for _, t := range info.PerTurn[start:] {
+			modelLabel := abbrevModel(t.Model)
+			if t.RequestedModel != "" && t.RequestedModel != t.Model {
+				modelLabel += " (requested " + abbrevModel(t.RequestedModel) + ")"
+			}
 			fmt.Fprintf(&sb, "  #%d %s %s · in %s",
-				t.Turn, t.At.Format(time.TimeOnly), abbrevModel(t.Model), commas(t.InputTokens))
+				t.Turn, t.At.Format(time.TimeOnly), modelLabel, commas(t.InputTokens))
 			if t.InputTokensCached > 0 || t.InputTokensCacheWrite > 0 {
 				fmt.Fprintf(&sb, " (%s cached%s)",
 					commas(t.InputTokensCached), cacheWriteClause(t.InputTokensCacheWrite))

@@ -198,19 +198,22 @@ type UsageTotals struct {
 // submission order; TotalTokens follows the genai convention
 // (prompt + candidates + tool-use + thoughts).
 type UsageTurn struct {
-	Turn                     int       `json:"turn"`
-	At                       time.Time `json:"ts"`
-	Model                    string    `json:"model,omitempty"`
-	InputTokens              int64     `json:"input_tokens"`
-	InputTokensCached        int64     `json:"input_tokens_cached,omitempty"`
-	InputTokensCacheWrite    int64     `json:"input_tokens_cache_write,omitempty"`
-	InputTokensUncached      int64     `json:"input_tokens_uncached,omitempty"`
-	OutputTokens             int64     `json:"output_tokens"`
-	ThoughtsTokens           int64     `json:"thoughts_tokens,omitempty"`
-	ToolUseTokens            int64     `json:"tool_use_tokens,omitempty"`
-	TotalTokens              int64     `json:"total_tokens"`
-	CostUSD                  float64   `json:"cost_usd"`
-	CostUSDUncachedReference float64   `json:"cost_usd_uncached_reference,omitempty"`
+	Turn  int       `json:"turn"`
+	At    time.Time `json:"ts"`
+	Model string    `json:"model,omitempty"`
+	// RequestedModel is populated only when the provider served (and
+	// billed) a model different from the one requested (#1548).
+	RequestedModel           string  `json:"requested_model,omitempty"`
+	InputTokens              int64   `json:"input_tokens"`
+	InputTokensCached        int64   `json:"input_tokens_cached,omitempty"`
+	InputTokensCacheWrite    int64   `json:"input_tokens_cache_write,omitempty"`
+	InputTokensUncached      int64   `json:"input_tokens_uncached,omitempty"`
+	OutputTokens             int64   `json:"output_tokens"`
+	ThoughtsTokens           int64   `json:"thoughts_tokens,omitempty"`
+	ToolUseTokens            int64   `json:"tool_use_tokens,omitempty"`
+	TotalTokens              int64   `json:"total_tokens"`
+	CostUSD                  float64 `json:"cost_usd"`
+	CostUSDUncachedReference float64 `json:"cost_usd_uncached_reference,omitempty"`
 }
 
 // ContextInfo is the response shape of GET /sessions/.../context.

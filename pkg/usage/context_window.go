@@ -38,7 +38,35 @@ func (t *Tracker) ContextWindowSize() int {
 	if !ok {
 		return 0
 	}
-	return contextWindowSizeFor(last.Model)
+	return contextWindowSizeForPair(last.Model, last.RequestedModel)
+}
+
+// contextWindowSizeForPair resolves the context window for a turn whose
+// served Model may differ from its RequestedModel (#1548). An explicit
+// provider-declared window for the requested model outranks builtin
+// tables when model is a versioned snapshot of requested (so a gateway
+// cap like --max-model-len 65536 on "claude-opus-4-6" is preserved when
+// the server echoes "claude-opus-4-6-20260205"); otherwise model's own
+// window wins, falling back to requested only when model's window is
+// unknown (0).
+func contextWindowSizeForPair(model, requested string) int {
+	if m := declaredWindows.Load(); m != nil {
+		if n, ok := (*m)[strings.ToLower(model)]; ok {
+			return n
+		}
+		if requested != "" && IsVersionedVariant(model, requested) {
+			if n, ok := (*m)[strings.ToLower(requested)]; ok {
+				return n
+			}
+		}
+	}
+	if n := contextWindowSizeFor(model); n > 0 {
+		return n
+	}
+	if requested != "" {
+		return contextWindowSizeFor(requested)
+	}
+	return 0
 }
 
 // ContextWindowUsed approximates the current context fill as the most

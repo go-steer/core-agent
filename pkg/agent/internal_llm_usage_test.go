@@ -209,16 +209,16 @@ func TestRecordInternalLLMUsage_NilSafe(t *testing.T) {
 	// per-turn-deferred cleanup paths where a panic would tear down
 	// the agent.
 	var nilAgent *Agent
-	nilAgent.recordInternalLLMUsage(100, 50, nil, nil)
+	nilAgent.recordInternalLLMUsage("", "", 100, 50, nil, nil)
 
-	(&Agent{}).recordInternalLLMUsage(100, 50, nil, nil)                         // nil tracker
-	(&Agent{tracker: usage.NewTracker()}).recordInternalLLMUsage(0, 0, nil, nil) // zero tokens
-	(&Agent{tracker: usage.NewTracker()}).recordInternalLLMUsage(1, 1, nil, nil) // nil model
+	(&Agent{}).recordInternalLLMUsage("", "", 100, 50, nil, nil)                         // nil tracker
+	(&Agent{tracker: usage.NewTracker()}).recordInternalLLMUsage("", "", 0, 0, nil, nil) // zero tokens
+	(&Agent{tracker: usage.NewTracker()}).recordInternalLLMUsage("", "", 1, 1, nil, nil) // nil model
 
 	// Sanity: with both wired AND non-zero tokens, the call appends.
 	tr := usage.NewTracker()
 	a := &Agent{tracker: tr, model: &captureLLM{}}
-	a.recordInternalLLMUsage(10, 2, nil, nil)
+	a.recordInternalLLMUsage("", "", 10, 2, nil, nil)
 	if got := tr.Totals().Turns; got != 1 {
 		t.Errorf("Turns = %d, want 1 after wired + non-zero call", got)
 	}

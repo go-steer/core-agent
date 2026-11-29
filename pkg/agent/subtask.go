@@ -181,10 +181,15 @@ type SubtaskResult struct {
 	// InputTokens / OutputTokens accumulate across every turn of
 	// the subtask. Subtask cost rolls up to the parent's
 	// usage.Tracker if WithUsageTracker is wired, so /stats
-	// totals reflect everything.
-	InputTokens  int
-	OutputTokens int
-	CostUSD      float64
+	// totals reflect everything. Model is the model ID that priced
+	// the subtask's last turn (served ModelVersion when priced, else
+	// the requested model), and RequestedModel is set when Model
+	// differed from the requested one (#1548).
+	Model          string
+	RequestedModel string
+	InputTokens    int
+	OutputTokens   int
+	CostUSD        float64
 
 	// CachedInputTokens / CacheCreationInputTokens are the two cache
 	// buckets inside InputTokens, summed across the subtask's turns
@@ -488,6 +493,8 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 		totalOut          int
 		totalThoughts     int
 		totalCostUSD      float64
+		billedModel       string
+		requestedModel    string
 		turnsUsed         int
 		turnComplete      bool
 		runErr            error
@@ -544,35 +551,11 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 			totalCacheWrite1h += c.CacheCreation1hInputTokens
 			totalOut += c.OutputTokens
 			totalThoughts += c.ThoughtsTokens
-			// Cost is computed either way so SubtaskResult (and the
-			// OTel span attributes built from it) stay populated;
-			// SkipParentUsage only suppresses the roll-up into THIS
-			// agent's tracker, not the accounting itself.
-			modelName := subModel.Name()
-			pricing := a.price(modelName)
-			if a.tracker != nil && !spec.SkipParentUsage {
-				// Side usage, not a conversation turn (#1191): it
-				// counts toward Totals and so the cost ceilings, but
-				// Last() — the context gauge, the window and the
-				// compaction tier — keeps reading the parent's own
-				// call, and the #975 estimate of tool results appended
-				// since then survives. No usage frame fires for a side
-				// call: an attached client's totals catch up on the
-				// parent's next model call, normally right after this
-				// tool returns — but not if the turn ends first
-				// (interrupt, a #975 cut, a provider error, a ceiling
-				// trip), in which case on the next turn or re-attach.
-				turn := a.tracker.AppendSideUsage(modelName, u, pricing)
-				totalCostUSD += turn.CostUSD
-			} else {
-				// CostUSDForTurn, not CostUSD: the latter bills the
-				// whole prompt at the base input rate, so a subtask
-				// whose parent has no tracker (or that set
-				// SkipParentUsage) used to be priced as if nothing had
-				// been cached — overcharging reads and undercharging
-				// writes relative to the tracker path.
-				totalCostUSD += pricing.CostUSDForTurn(u)
+			turnBilled, turnReq, turnCost := a.billSubtaskTurn(subModel.Name(), u, spec.SkipParentUsage)
+			if turnBilled != "" {
+				billedModel, requestedModel = turnBilled, turnReq
 			}
+			totalCostUSD += turnCost
 		}
 		if ev.TurnComplete {
 			turnsUsed++
@@ -593,6 +576,8 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 	if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(subCtx.Err(), context.DeadlineExceeded) {
 		res := SubtaskResult{
 			Name:                       spec.Name,
+			Model:                      billedModel,
+			RequestedModel:             requestedModel,
 			Digest:                     strings.TrimSpace(digest.String()),
 			Truncated:                  true,
 			InputTokens:                totalIn,
@@ -625,6 +610,8 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 
 	res := SubtaskResult{
 		Name:                       spec.Name,
+		Model:                      billedModel,
+		RequestedModel:             requestedModel,
 		Digest:                     strings.TrimSpace(digest.String()),
 		Truncated:                  truncated && strings.TrimSpace(digest.String()) == "",
 		InputTokens:                totalIn,
@@ -639,6 +626,25 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 		SessionID:                  subSessionID,
 	}
 	return a.finishSubtaskResult(subCtx, res, spec.Name, subSessionID, streamParkIDs)
+}
+
+// billSubtaskTurn resolves served-first pricing for one committed
+// subtask turn, appends it as side usage unless skipParentUsage is set,
+// and returns (billedModel, requestedModelIfDifferent, costUSD).
+func (a *Agent) billSubtaskTurn(requestedModel string, u usage.TurnUsage, skipParentUsage bool) (string, string, float64) {
+	billedModel, pricing := a.resolvePrice(u.ModelVersion, requestedModel)
+	u.RequestedModel = requestedModel
+	var diffRequested string
+	if billedModel != "" && billedModel != requestedModel {
+		diffRequested = requestedModel
+	}
+	if a.tracker != nil && !skipParentUsage {
+		// Side usage, not a conversation turn (#1191): it counts toward
+		// Totals and cost ceilings without replacing Last().
+		turn := a.tracker.AppendSideUsage(billedModel, u, pricing)
+		return billedModel, diffRequested, turn.CostUSD
+	}
+	return billedModel, diffRequested, pricing.CostUSDForTurn(u)
 }
 
 const subtaskPostExpiryParkReadTimeout = 2 * time.Second

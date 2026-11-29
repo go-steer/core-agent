@@ -17,6 +17,7 @@ package usage
 import (
 	"encoding/json"
 	"math"
+	"strings"
 )
 
 // SideUsageKey marks an event's CustomMetadata as one side call's usage
@@ -30,20 +31,24 @@ import (
 // conversation turn.
 const SideUsageKey = "side_usage"
 
-// SideUsageMetadata is the CustomMetadata recording one side call.
+// SideUsageMetadata is the CustomMetadata recording one side call's
+// billed model, token breakdown, and optional requested_model (when
+// different from model, #1548) for event-stream replay.
 func SideUsageMetadata(model string, u TurnUsage) map[string]any {
 	u = u.Clamped()
-	return map[string]any{
-		SideUsageKey: map[string]any{
-			"model":                       model,
-			"input_tokens":                u.InputTokens,
-			"cached_input_tokens":         u.CachedInputTokens,
-			"cache_creation_input_tokens": u.CacheCreationInputTokens,
-			"output_tokens":               u.OutputTokens,
-			"thoughts_tokens":             u.ThoughtsTokens,
-			"tool_use_tokens":             u.ToolUseTokens,
-		},
+	rec := map[string]any{
+		"model":                       model,
+		"input_tokens":                u.InputTokens,
+		"cached_input_tokens":         u.CachedInputTokens,
+		"cache_creation_input_tokens": u.CacheCreationInputTokens,
+		"output_tokens":               u.OutputTokens,
+		"thoughts_tokens":             u.ThoughtsTokens,
+		"tool_use_tokens":             u.ToolUseTokens,
 	}
+	if req := strings.TrimSpace(u.RequestedModel); req != "" && req != model {
+		rec["requested_model"] = req
+	}
+	return map[string]any{SideUsageKey: rec}
 }
 
 // sideUsageFrom reads SideUsageMetadata back. The numbers may come back
@@ -55,6 +60,7 @@ func sideUsageFrom(meta map[string]any) (model string, u TurnUsage, ok bool) {
 		return "", TurnUsage{}, false
 	}
 	model, _ = rec["model"].(string)
+	requested, _ := rec["requested_model"].(string)
 	u = TurnUsage{
 		InputTokens:              intField(rec["input_tokens"]),
 		CachedInputTokens:        intField(rec["cached_input_tokens"]),
@@ -62,6 +68,7 @@ func sideUsageFrom(meta map[string]any) (model string, u TurnUsage, ok bool) {
 		OutputTokens:             intField(rec["output_tokens"]),
 		ThoughtsTokens:           intField(rec["thoughts_tokens"]),
 		ToolUseTokens:            intField(rec["tool_use_tokens"]),
+		RequestedModel:           strings.TrimSpace(requested),
 	}
 	return model, u, model != ""
 }

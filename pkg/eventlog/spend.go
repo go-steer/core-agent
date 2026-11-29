@@ -59,9 +59,12 @@ type SpendRecord struct {
 	// with a NULL key and never deduplicated.
 	EventID string
 	// Model and Backend are what the call was priced on
-	// (usage.Turn.Model / usage.Turn.Backend).
-	Model   string
-	Backend string
+	// (usage.Turn.Model / usage.Turn.Backend). RequestedModel is
+	// populated only when the provider served (and priced) a model
+	// different from the requested one (#1548).
+	Model          string
+	RequestedModel string
+	Backend        string
 	// Side marks a call recorded with usage.Tracker.AppendSideUsage.
 	Side bool
 	// Token buckets, as on usage.Turn. Tokens above is their sum for
@@ -121,6 +124,7 @@ type budgetSpendRow struct {
 	// falling back to an unindexable LONGTEXT column.
 	EventID                  *string `gorm:"size:191;uniqueIndex:idx_budget_spend_event,priority:4"`
 	Model                    string
+	RequestedModel           string
 	Backend                  string
 	Side                     bool
 	InputTokens              int64
@@ -175,6 +179,7 @@ func newBudgetSpendRow(app, user, sid string, rec SpendRecord) budgetSpendRow {
 		Unpriced:                 rec.Unpriced,
 		At:                       at,
 		Model:                    rec.Model,
+		RequestedModel:           rec.RequestedModel,
 		Backend:                  rec.Backend,
 		Side:                     rec.Side,
 		InputTokens:              rec.InputTokens,
@@ -349,6 +354,7 @@ func historyQuery(tx *gorm.DB) ([]SpendRecord, error) {
 			Unpriced:                 r.Unpriced,
 			At:                       r.At,
 			Model:                    r.Model,
+			RequestedModel:           r.RequestedModel,
 			Backend:                  r.Backend,
 			Side:                     r.Side,
 			InputTokens:              r.InputTokens,

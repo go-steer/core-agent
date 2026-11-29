@@ -200,6 +200,9 @@ type UsageLastTurn struct {
 	TokensOut          int     `json:"tokens_out"`
 	CostUSD            float64 `json:"cost_usd"`
 	Model              string  `json:"model,omitempty"`
+	// RequestedModel is set only when the provider served (and billed)
+	// a model different from the one requested (#1548).
+	RequestedModel string `json:"requested_model,omitempty"`
 }
 
 // UsageByModel is one model's bucket inside UsageUpdate.ByModel.

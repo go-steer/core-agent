@@ -174,12 +174,15 @@ func buildDaemonEffectControls(cfg *config.Config, toolsets ...adktool.Toolset) 
 		}
 	}
 	basePred := effects.NewPredicateWithHints(overrides, hint)
-	if len(overrides) == 0 {
+	if len(overrides) == 0 && len(subNames) == 0 {
 		return basePred, subNames
 	}
 	return func(name string) effects.Class {
 		if _, ok := overrides[name]; ok || effects.IsBuiltinOrControl(name) {
 			return basePred(name)
+		}
+		if subNames[name] {
+			return effects.ClassSpawning
 		}
 		bestLen := 0
 		var bestMutating bool

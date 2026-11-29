@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/term"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -398,18 +399,14 @@ func serverSideBuiltinLines(event *session.Event) []string {
 // file or piped to another process.
 //
 // Returns false for any writer that isn't a *os.File (buffers,
-// pipes, network connections). On Unix and modern Windows, character
-// devices report ModeCharDevice; that's the signal we trust.
+// pipes, network connections) and for non-terminal character devices
+// such as /dev/null.
 func IsTerminal(w io.Writer) bool {
 	f, ok := w.(*os.File)
 	if !ok {
 		return false
 	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
+	return term.IsTerminal(int(f.Fd()))
 }
 
 // ANSI escape codes. Kept minimal on purpose — four colors cover

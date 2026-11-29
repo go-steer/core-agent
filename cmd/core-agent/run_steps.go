@@ -38,6 +38,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/agent/background"
 	"github.com/go-steer/core-agent/v3/pkg/agentenv"
+	"github.com/go-steer/core-agent/v3/pkg/approval"
 	"github.com/go-steer/core-agent/v3/pkg/attach"
 	"github.com/go-steer/core-agent/v3/pkg/attachadapter"
 	"github.com/go-steer/core-agent/v3/pkg/compose"
@@ -232,6 +233,7 @@ type runState struct {
 	autoContinueWG            sync.WaitGroup
 
 	attachRegistry          *attach.SessionRegistry
+	approvalNotifier        atomic.Pointer[approvalnotify.Notifier]
 	multiSessionFactoryDeps *compose.SessionFactoryDeps
 }
 
@@ -710,7 +712,14 @@ func stepBuildPermissionGate(s *runState) int {
 			return runner.ExitConfigError
 		}
 	}
-	prompter := resolveGatePrompter(s.cfg.Permissions.Mode == string(permissions.ModeYolo), os.Stdin, os.Stderr)
+	var prompter permissions.Prompter
+	if s.stdinIsTTY != nil {
+		if s.cfg.Permissions.Mode != string(permissions.ModeYolo) && s.stdinIsTTY() {
+			prompter = permissions.StdinPrompter(os.Stdin, os.Stderr)
+		}
+	} else {
+		prompter = resolveGatePrompter(s.cfg.Permissions.Mode == string(permissions.ModeYolo), os.Stdin, os.Stderr)
+	}
 	hasPromptSurface := prompter != nil || s.opts.attach.Listen != "" || s.opts.attach.UnixSocket != ""
 	guard, err := resolveGuardrails(guardrailInputs{
 		WatchdogFlag:          s.opts.guardrails.watchdogMode,
@@ -740,6 +749,7 @@ func stepBuildPermissionGate(s *runState) int {
 		return runner.ExitConfigError
 	}
 	template.SetGrantStore(&permissions.ConfigGrantStore{AgentsDir: s.agentsDir})
+	template.SetMutatingMode(approval.MutatingModeForConfig(s.cfg))
 	if err := wireApprover(s.ctx, s.provider, s.cfg, s.agentsDir, template, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "core-agent: %v\n", err)
 		return runner.ExitConfigError
@@ -1413,6 +1423,9 @@ func (s *runState) openSessionEventlogAndAutoContinue(opts []agent.Option) int {
 		s.addCleanup(func() { _ = handle.Close() })
 		s.eventlogHandle = handle
 	}
+	if code := s.appendDurableGateOpts(); code != runner.ExitOK {
+		return code
+	}
 
 	acRes, acErr := resolveAutoContinue(s.cfg.Agent.AutoContinue, s.cfg.Attach.MultiSession.Enabled, s.opts.driver.noREPL, s.eventlogHandle != nil, os.Stderr)
 	if acErr != nil {
@@ -1432,6 +1445,36 @@ func (s *runState) openSessionEventlogAndAutoContinue(opts []agent.Option) int {
 		s.autoContinueWG.Wait()
 	})
 	s.sessionEventlogResolved = true
+	return runner.ExitOK
+}
+
+func (s *runState) appendDurableGateOpts() int {
+	if s.approvalNotifier.Load() == nil {
+		approvalNotifier, err := approvalnotify.New(s.cfg, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "core-agent: %v\n", err)
+			return runner.ExitConfigError
+		}
+		s.approvalNotifier.Store(approvalNotifier)
+	}
+	durableOpts, err := compose.BuildDurableGateOptions(compose.DurableGateDeps{
+		Cfg:       s.cfg,
+		Gate:      s.gate,
+		EventLog:  s.eventlogHandle,
+		Toolsets:  daemonToolsets(s.allToolsets, s.subagentServers),
+		Subagents: s.declaredSubagents,
+		AppName:   agent.DefaultAppName,
+		NotifyPark: func(ctx context.Context, notice approval.ParkNotice) {
+			if n := s.approvalNotifier.Load(); n != nil {
+				n.NotifyPark(ctx, notice)
+			}
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "core-agent: durable write gate: %v\n", err)
+		return runner.ExitConfigError
+	}
+	s.agentOpts = append(s.agentOpts, durableOpts...)
 	return runner.ExitOK
 }
 
@@ -1626,10 +1669,15 @@ func (s *runState) startAttachServer() int {
 	s.adapterOpts = append(s.adapterOpts, attachadapter.WithPromptBroker(promptBroker))
 	s.gate.SetPrompter(promptBroker)
 
-	approvalNotifier, err := approvalnotify.New(s.cfg, nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "core-agent: %v\n", err)
-		return runner.ExitConfigError
+	approvalNotifier := s.approvalNotifier.Load()
+	if approvalNotifier == nil {
+		var err error
+		approvalNotifier, err = approvalnotify.New(s.cfg, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "core-agent: %v\n", err)
+			return runner.ExitConfigError
+		}
+		s.approvalNotifier.Store(approvalNotifier)
 	}
 	approvalNotifier.Attach(promptBroker, primarySessionID(&s.agentRef))
 	if t := approvalNotifier.Target(); t != "" {
@@ -1650,11 +1698,12 @@ func (s *runState) startAttachServer() int {
 	}
 	if s.opts.attach.PeerHub {
 		if s.opts.attach.PeerStateFile != "" {
-			s.peerReg, err = attach.NewPeerRegistryWithState(s.opts.attach.PeerStateFile)
+			peerReg, err := attach.NewPeerRegistryWithState(s.opts.attach.PeerStateFile)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "core-agent: peer state: %v\n", err)
 				return runner.ExitConfigError
 			}
+			s.peerReg = peerReg
 		} else {
 			s.peerReg = attach.NewPeerRegistry()
 		}
@@ -1806,6 +1855,7 @@ func (s *runState) wireMultiSessionFactory(attachReg *attach.SessionRegistry, ac
 		SubAgentNames:          subAgentNames,
 		SessionBackground:      s.bgRecipe.factory(),
 		AttachApprovalNotifier: approvalNotifier.AttachSession,
+		NotifyPark:             approvalNotifier.NotifyPark,
 	}
 	a2aOptions := buildDaemonA2AOptions(wakeCtx, s.cfg, attachReg, &factoryDeps)
 	s.multiSessionFactoryDeps = &factoryDeps

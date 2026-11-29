@@ -78,7 +78,7 @@ func Run(ctx context.Context, build BuildFunc, goal string, opts ...Option) (Run
 	// starts. When the consumer doesn't pass a gate we can't
 	// introspect their wiring; the docs steer them to ModeYolo or
 	// ModeAllow for unattended runs.
-	if err := checkGateWiring(cfg.permissionsGate); err != nil {
+	if err := checkGateWiring(cfg.permissionsGate, cfg.durableWriteGate); err != nil {
 		return RunResult{}, err
 	}
 
@@ -231,6 +231,11 @@ type turnResult struct {
 	// the world, and its text is worth keeping over a later turn that
 	// only narrated having nothing left to do.
 	usedTools bool
+	// awaitingApproval records that the turn ended on an open durable
+	// confirmation or input park (LongRunningToolIDs / RequestedInput), so
+	// the autonomous loop must stop cleanly rather than sending a
+	// continuation prompt into the parked session (#1593).
+	awaitingApproval bool
 	// costCapped is set when WithMaxCost was reached partway through
 	// this turn and the driver stopped draining events rather than
 	// letting the turn spend past the bound. See the enforcement site
@@ -453,6 +458,10 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 				}
 				buf.WriteString(p.Text)
 			}
+		}
+
+		if !ev.Partial && (len(ev.LongRunningToolIDs) > 0 || ev.RequestedInput != nil || hasConfirmationCall(ev)) {
+			out.awaitingApproval = true
 		}
 
 		// Track whether the model is still asking for tools. Only
@@ -767,6 +776,7 @@ type autoConfig struct {
 	progress                func(turn int, ev *session.Event)
 	retryPolicy             RetryPolicy
 	permissionsGate         *permissions.Gate
+	durableWriteGate        bool
 	beforeTurn              func(ctx context.Context, turnNo int) error
 	scheduler               coretools.Scheduler
 	scheduleHook            func(coretools.ScheduleEvent)
@@ -987,6 +997,14 @@ func WithPermissionsGate(g *permissions.Gate) Option {
 	return func(c *autoConfig) { c.permissionsGate = g }
 }
 
+// WithDurableWriteGate informs the startup deadlock guard that the agent
+// built by build carries the durable write-gate plugin (pkg/approval), so
+// headless ModeAsk calls without an interactive Prompter park durably via
+// adk_request_confirmation rather than deadlocking (#1593).
+func WithDurableWriteGate() Option {
+	return func(c *autoConfig) { c.durableWriteGate = true }
+}
+
 // WithScheduler installs a tools.Scheduler that's consulted between
 // turns when the prior turn emitted a schedule intent via the
 // schedule_next_turn tool. Loops without a scheduler don't get the
@@ -1196,11 +1214,11 @@ const (
 )
 
 // checkGateWiring is Run's permissions deadlock guard; nil g passes.
-func checkGateWiring(g *permissions.Gate) error {
+func checkGateWiring(g *permissions.Gate, durableWriteGate bool) error {
 	if g == nil {
 		return nil
 	}
-	if g.Mode() == permissions.ModeAsk && !g.HasPrompter() {
+	if g.Mode() == permissions.ModeAsk && !g.HasPrompter() && !durableWriteGate {
 		return fmt.Errorf("agent: Run: permissions gate is in ask-mode with no Prompter; would deadlock on first tool call (use ModeYolo / ModeAllow for unattended runs, or wire a Prompter)")
 	}
 	// Auto with no Prompter can run headless — the approver allows
@@ -1210,4 +1228,16 @@ func checkGateWiring(g *permissions.Gate) error {
 		return fmt.Errorf("agent: Run: permissions gate is in auto-mode with neither an Approver nor a Prompter; every gated call would be denied (wire an Approver or a Prompter, or use ModeYolo / ModeAllow for unattended runs)")
 	}
 	return nil
+}
+
+func hasConfirmationCall(ev *session.Event) bool {
+	if ev == nil || ev.Content == nil {
+		return false
+	}
+	for _, p := range ev.Content.Parts {
+		if p != nil && p.FunctionCall != nil && p.FunctionCall.Name == "adk_request_confirmation" {
+			return true
+		}
+	}
+	return false
 }

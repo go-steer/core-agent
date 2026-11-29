@@ -41,6 +41,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/go-steer/core-agent/v3/pkg/approval"
 	"github.com/go-steer/core-agent/v3/pkg/attach"
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
@@ -134,6 +135,43 @@ func (n *Notifier) Attach(broker *attach.PromptBroker, session func() string) {
 // per-session factory, where the session exists before its broker does.
 func (n *Notifier) AttachSession(broker *attach.PromptBroker, session string) {
 	n.Attach(broker, func() string { return session })
+}
+
+// NotifyPark delivers an out-of-band alert when the durable write gate parks
+// a mutating tool call awaiting operator approval (#1593). A nil Notifier is a
+// no-op so callers can wire this unconditionally.
+func (n *Notifier) NotifyPark(ctx context.Context, notice approval.ParkNotice) {
+	if n == nil {
+		return
+	}
+	route := notice.Session
+	if route == "" {
+		route = "{session_id}"
+	}
+	details := map[string]any{
+		"tool":      notice.Tool,
+		"detail":    notice.Key,
+		"hint":      oneLine(notice.Hint, 256),
+		"parked_at": notice.ParkedAt.UTC().Format(time.RFC3339),
+		"inspect":   fmt.Sprintf("GET /sessions/%s/parks", route),
+	}
+	if notice.Session != "" {
+		details["session"] = notice.Session
+	}
+	if notice.Agent != "" {
+		details["source"] = notice.Agent
+	}
+	if notice.Workload != "" {
+		details["workload"] = notice.Workload
+	}
+	summary := fmt.Sprintf("core-agent: %s is parked awaiting operator approval", notice.Tool)
+	if err := n.snd.Send(ctx, "warning", summary, details, notice.Session); err != nil {
+		n.log.Error("durable park notification failed; the operator was not told this call is parked",
+			"err", err, "target", n.snd.Target(), "session", notice.Session, "tool", notice.Tool)
+		return
+	}
+	n.log.Info("durable park notification sent",
+		"target", n.snd.Target(), "session", notice.Session, "tool", notice.Tool)
 }
 
 func (n *Notifier) notify(ctx context.Context, session string, p attach.UnwatchedPrompt) {

@@ -396,10 +396,15 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 		AppName:           a.appName,
 		Agent:             subInner,
 		SessionService:    subSvc,
+		PluginConfig:      runner.PluginConfig{Plugins: a.plugins},
 		AutoCreateSession: true,
 	})
 	if err != nil {
 		return SubtaskResult{}, fmt.Errorf("agent: RunSubtask: build runner: %w", err)
+	}
+	subRunFn := subRunner.Run
+	if a.subRunWrapper != nil {
+		subRunFn = a.subRunWrapper(a.sessionID, spec.Name, subRunner.Run)
 	}
 
 	// A tight-budget subtask loses money on prompt caching (#714).
@@ -455,7 +460,7 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 	// needs — that's all one Run call to us. The turn count we
 	// cap on is model turns (counted via TurnComplete events),
 	// not Run calls.
-	for ev, err := range subRunner.Run(subCtx, a.userID, subSessionID, msg, adkagent.RunConfig{
+	for ev, err := range subRunFn(subCtx, a.userID, subSessionID, msg, adkagent.RunConfig{
 		StreamingMode: a.streaming,
 	}) {
 		if err != nil {

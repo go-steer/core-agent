@@ -53,6 +53,7 @@ func SubSessionScannerFor(svc session.Service, appName, userID string, pred Pred
 		return nil
 	}
 	return func(ctx context.Context, parentSessionID string, spawn DanglingIntent) ([]DanglingIntent, bool) {
+		effApp, effUser := resolveSubScanIdentity(ctx, appName, userID)
 		candidates := []string{
 			DeriveSubSessionID(parentSessionID, spawn.ToolName, spawn.CallID),
 		}
@@ -61,8 +62,8 @@ func SubSessionScannerFor(svc session.Service, appName, userID string, pred Pred
 		}
 		for _, childID := range candidates {
 			resp, err := svc.Get(ctx, &session.GetRequest{
-				AppName:   appName,
-				UserID:    userID,
+				AppName:   effApp,
+				UserID:    effUser,
 				SessionID: childID,
 			})
 			if err == nil && resp != nil && resp.Session != nil {
@@ -73,29 +74,31 @@ func SubSessionScannerFor(svc session.Service, appName, userID string, pred Pred
 		if spawn.ToolName == "spawn_agent" || spawn.ToolName == "spawn_subagent" {
 			bgPrefix := DeriveSubSessionID(parentSessionID, "bg.", "")
 			listResp, err := svc.List(ctx, &session.ListRequest{
-				AppName: appName,
-				UserID:  userID,
+				AppName: effApp,
+				UserID:  effUser,
 			})
 			if err == nil && listResp != nil {
 				var matched bool
+				var partial bool
 				var out []DanglingIntent
 				for _, s := range listResp.Sessions {
 					if s == nil || !strings.HasPrefix(s.ID(), bgPrefix) {
 						continue
 					}
 					getResp, getErr := svc.Get(ctx, &session.GetRequest{
-						AppName:   appName,
-						UserID:    userID,
+						AppName:   effApp,
+						UserID:    effUser,
 						SessionID: s.ID(),
 					})
 					if getErr != nil || getResp == nil || getResp.Session == nil {
+						partial = true
 						continue
 					}
 					matched = true
 					scan := ScanDangling(getResp.Session.Events(), pred, subAgents)
 					out = append(out, scan.Mutating...)
 				}
-				if matched {
+				if matched && !partial {
 					sortByTimestamp(out)
 					return out, true
 				}
@@ -103,6 +106,21 @@ func SubSessionScannerFor(svc session.Service, appName, userID string, pred Pred
 		}
 		return nil, false
 	}
+}
+
+func resolveSubScanIdentity(ctx context.Context, appName, userID string) (string, string) {
+	if appName != "" && userID != "" {
+		return appName, userID
+	}
+	if ictx, ok := ctx.(agent.InvocationContext); ok && ictx.Session() != nil {
+		if appName == "" {
+			appName = ictx.Session().AppName()
+		}
+		if userID == "" {
+			userID = ictx.Session().UserID()
+		}
+	}
+	return appName, userID
 }
 
 // SubRunnerFunc is the execution signature of runner.Runner.Run.
@@ -116,6 +134,10 @@ func WrapSubRunner(run SubRunnerFunc, rec *SubRunRecorder) SubRunnerFunc {
 	}
 	return func(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig, opts ...runner.RunOption) iter.Seq2[*session.Event, error] {
 		return func(yield func(*session.Event, error) bool) {
+			if err := rec.ObserveResumeMessage(ctx, userID, sessionID, msg); err != nil {
+				yield(nil, err)
+				return
+			}
 			for ev, err := range run(ctx, userID, sessionID, msg, cfg, opts...) {
 				if err != nil {
 					yield(ev, err)
@@ -147,12 +169,14 @@ type IntentStore interface {
 
 // SubRunRecorderConfig configures a recorder.
 type SubRunRecorderConfig struct {
-	Store         IntentStore
-	SessionID     string
-	Specialist    string
-	Predicate     Predicate
-	SubAgentNames map[string]bool
-	Logger        *slog.Logger
+	Store          IntentStore
+	SessionID      string
+	Specialist     string
+	Predicate      Predicate
+	SubAgentNames  map[string]bool
+	SessionService session.Service
+	AppName        string
+	Logger         *slog.Logger
 }
 
 // NewSubRunRecorder builds the recording half of the dispatch seam.
@@ -178,10 +202,131 @@ type SubRunRecorder struct {
 	cfg SubRunRecorderConfig
 }
 
+// ObserveResumeMessage re-records the underlying mutating intent when a
+// sub-run is resumed with an approved adk_request_confirmation response so an
+// interruption mid-execution after approval still registers as an ambiguous
+// prior effect on the parent session (closing the mast #561 window on resumed
+// sub-runs).
+func (r *SubRunRecorder) ObserveResumeMessage(ctx context.Context, userID, subSessionID string, msg *genai.Content) error {
+	if r == nil || msg == nil || r.cfg.SessionService == nil || subSessionID == "" {
+		return nil
+	}
+	approvedIDs := approvedConfirmationResponseIDs(msg)
+	if len(approvedIDs) == 0 {
+		return nil
+	}
+	appName, effUser := resolveSubScanIdentity(ctx, r.cfg.AppName, userID)
+	resp, err := r.cfg.SessionService.Get(ctx, &session.GetRequest{
+		AppName:   appName,
+		UserID:    effUser,
+		SessionID: subSessionID,
+	})
+	if err != nil || resp == nil || resp.Session == nil {
+		return nil
+	}
+	intents := findApprovedSubRunIntents(resp.Session.Events(), approvedIDs, r.cfg.Predicate, r.cfg.SubAgentNames)
+	if len(intents) == 0 {
+		return nil
+	}
+	recCtx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), subRunRecordTimeout)
+	defer cancel()
+	if err := r.cfg.Store.RecordSubRunIntents(recCtx, r.cfg.SessionID, r.cfg.Specialist, intents); err != nil {
+		return fmt.Errorf("effects: recording resumed %s intent %s: %w", r.cfg.Specialist, describe(intents), err)
+	}
+	return nil
+}
+
+func approvedConfirmationResponseIDs(msg *genai.Content) map[string]bool {
+	var ids map[string]bool
+	for _, p := range msg.Parts {
+		if p == nil || p.FunctionResponse == nil || p.FunctionResponse.Name != toolconfirmation.FunctionCallName || p.FunctionResponse.ID == "" {
+			continue
+		}
+		if !confirmationResponseApproved(p.FunctionResponse.Response) {
+			continue
+		}
+		if ids == nil {
+			ids = make(map[string]bool)
+		}
+		ids[p.FunctionResponse.ID] = true
+	}
+	return ids
+}
+
+func confirmationResponseApproved(resp map[string]any) bool {
+	confirmed, _ := resp["confirmed"].(bool)
+	if !confirmed {
+		return false
+	}
+	if payload, ok := resp["payload"].(map[string]any); ok {
+		if v, _ := payload["verdict"].(string); v == "reject" {
+			return false
+		}
+	}
+	return true
+}
+
+func findApprovedSubRunIntents(events session.Events, approvedIDs map[string]bool, pred Predicate, subAgents map[string]bool) []DanglingIntent {
+	if events == nil || pred == nil {
+		return nil
+	}
+	var out []DanglingIntent
+	seen := make(map[string]bool)
+	for ev := range events.All() {
+		if ev == nil || ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p == nil || p.FunctionCall == nil || p.FunctionCall.Name != toolconfirmation.FunctionCallName || !approvedIDs[p.FunctionCall.ID] {
+				continue
+			}
+			callID, toolName := extractOriginalCallFromConfirmation(p.FunctionCall.Args)
+			if callID == "" || toolName == "" || seen[callID] || controlCalls[toolName] || subAgents[toolName] {
+				continue
+			}
+			if c := pred(toolName); c != ClassMutating && c != ClassSpawning {
+				continue
+			}
+			seen[callID] = true
+			out = append(out, DanglingIntent{
+				ToolName:     toolName,
+				CallID:       callID,
+				InvocationID: ev.InvocationID,
+				// Stamp execution-resume time rather than the earlier park
+				// timestamp so an AckEffects recorded before operator approval
+				// cannot clear an intent that only begins executing now.
+				Timestamp:  time.Now().UTC(),
+				EventIndex: -1,
+			})
+		}
+	}
+	return out
+}
+
+func extractOriginalCallFromConfirmation(args map[string]any) (callID, toolName string) {
+	switch fc := args["originalFunctionCall"].(type) {
+	case *genai.FunctionCall:
+		if fc != nil {
+			return fc.ID, fc.Name
+		}
+	case genai.FunctionCall:
+		return fc.ID, fc.Name
+	case map[string]any:
+		id, _ := fc["id"].(string)
+		name, _ := fc["name"].(string)
+		return id, name
+	}
+	return "", ""
+}
+
 // Observe records the mutating intents an event raises and pairs the
-// ones it completes.
+// ones it completes (or parks awaiting operator confirmation without
+// executing).
 func (r *SubRunRecorder) Observe(ev *session.Event) error {
 	raised, completed := MutatingCalls(ev, r.cfg.Predicate, r.cfg.SubAgentNames)
+	if parked := parkedConfirmationCallIDs(ev); len(parked) > 0 {
+		completed = append(completed, parked...)
+	}
 	if len(completed) > 0 {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), subRunRecordTimeout)
 		err := r.cfg.Store.CompleteSubRunIntents(ctx, r.cfg.SessionID, completed)
@@ -205,6 +350,19 @@ func (r *SubRunRecorder) Observe(ev *session.Event) error {
 			r.cfg.Specialist, describe(raised), err)
 	}
 	return nil
+}
+
+func parkedConfirmationCallIDs(ev *session.Event) []string {
+	if ev == nil || len(ev.Actions.RequestedToolConfirmations) == 0 {
+		return nil
+	}
+	parked := make([]string, 0, len(ev.Actions.RequestedToolConfirmations))
+	for callID := range ev.Actions.RequestedToolConfirmations {
+		if callID != "" {
+			parked = append(parked, callID)
+		}
+	}
+	return parked
 }
 
 // MutatingCalls splits one event into the mutating- or spawning-class

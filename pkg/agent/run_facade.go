@@ -204,10 +204,19 @@ func RunOneShot(ctx context.Context, cfg OneShotConfig, prompt string) (*OneShot
 		}
 	}
 
+	allToolsets := append([]adktool.Toolset(nil), rootToolsets...)
+	for _, tsList := range cfg.SubagentToolsets {
+		allToolsets = append(allToolsets, tsList...)
+	}
+	durableOpts, err := buildFacadeDurableGateOptions(cfg, loadedCfg, gate, allToolsets, subagents, projectRoot)
+	if err != nil {
+		return nil, err
+	}
+
 	opts := buildFacadeAgentOptions(
 		cfg, loadedCfg, backend, gate, tracker, pricingCatalog,
 		rootTools, rootToolsets, subagents, userInst, replacePrompt, appendPrompt,
-		memRouter, memSettings,
+		memRouter, memSettings, durableOpts,
 	)
 	a, err := New(llm, opts...)
 	if err != nil {
@@ -1440,6 +1449,7 @@ func buildFacadeAgentOptions(
 	userInst, replacePrompt, appendPrompt string,
 	memRouter *memory.Router,
 	memSettings MemorySettings,
+	durableOpts []Option,
 ) []Option {
 	opts := []Option{
 		WithMode(ModeAutonomous),
@@ -1506,6 +1516,7 @@ func buildFacadeAgentOptions(
 	if cfg.SessionID != "" {
 		opts = append(opts, WithSession(defaultUserID, cfg.SessionID))
 	}
+	opts = append(opts, durableOpts...)
 	opts = append(opts, cfg.AgentOptions...)
 	return opts
 }

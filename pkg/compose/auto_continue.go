@@ -341,6 +341,7 @@ func hasUnackedAmbiguousEffects(ctx context.Context, cfg AutoContinueConfig, app
 		}
 	}
 	scan := effects.ScanDangling(events, cfg.IsReadOnly, cfg.SubAgentNames)
+	scan = ResolveDanglingScan(ctx, cfg.EventLog.Service, app, user, sid, cfg.IsReadOnly, cfg.SubAgentNames, scan, nil)
 	if len(scan.Mutating) == 0 {
 		return false
 	}

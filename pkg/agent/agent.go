@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"iter"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,7 @@ import (
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 
+	"github.com/go-steer/core-agent/v3/pkg/approval"
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/auth"
 	"github.com/go-steer/core-agent/v3/pkg/eventlog"
@@ -480,7 +482,22 @@ type Agent struct {
 	// user-role synthesis nudge, before stopping the turn.
 	maxSteps    int
 	finalReport bool
+
+	// plugins and subRunWrapper are stored so synchronous subagents
+	// (subagent.go), subtasks (subtask.go), and background spawns inherit the
+	// parent's ADK runner plugins (internal/effects, pkg/approval) and
+	// effects.WrapSubRunner wrapping (#1593).
+	plugins       []*plugin.Plugin
+	subRunWrapper SubRunWrapper
 }
+
+// RunnerRunFunc matches the execution signature of *runner.Runner.Run.
+type RunnerRunFunc = func(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg adkagent.RunConfig, opts ...runner.RunOption) iter.Seq2[*session.Event, error]
+
+// SubRunWrapper wraps a synchronous subagent or subtask runner's Run call
+// (for example via internal/effects.WrapSubRunner) so mutating intents raised
+// during the sub-run are recorded against the parent session (#1593).
+type SubRunWrapper func(parentSessionID, specialist string, run RunnerRunFunc) RunnerRunFunc
 
 // Option mutates Agent construction. Use the With* helpers below.
 type Option func(*options)
@@ -508,6 +525,7 @@ type options struct {
 	tools               []tool.Tool
 	toolsets            []tool.Toolset
 	plugins             []*plugin.Plugin
+	subRunWrapper       SubRunWrapper
 	sessionService      session.Service
 	eventLog            *eventlog.Handle
 	subagents           []*Agent
@@ -756,6 +774,13 @@ func WithPlugins(plugins ...*plugin.Plugin) Option {
 			}
 		}
 	}
+}
+
+// WithSubRunWrapper installs a wrapper applied to every synchronous subagent
+// (subagent.go) and subtask (subtask.go) runner.Run invocation, and inherited
+// by background subagents (#1593).
+func WithSubRunWrapper(w SubRunWrapper) Option {
+	return func(o *options) { o.subRunWrapper = w }
 }
 
 // WithSessionService overrides the session.Service handed to the ADK
@@ -1084,6 +1109,7 @@ func New(model adkmodel.LLM, opts ...Option) (*Agent, error) {
 		parentSvc = session.InMemoryService()
 		o.sessionService = parentSvc
 	}
+	o.plugins = dedupePlugins(o.plugins)
 	if err := wireSubagentTools(&o, parentSvc); err != nil {
 		return nil, err
 	}
@@ -1257,6 +1283,8 @@ func New(model adkmodel.LLM, opts ...Option) (*Agent, error) {
 		titleModel:           o.titleModel,
 		titleDisabled:        o.titleDisabled,
 		memory:               mem,
+		plugins:              slices.Clone(o.plugins),
+		subRunWrapper:        o.subRunWrapper,
 	}
 	// Before anything can publish `a` (AttachParent, agentRef,
 	// postConstruct) and therefore before any push can race the read.
@@ -1279,6 +1307,13 @@ func wireSubagentTools(o *options, parentSvc session.Service) error {
 		if sa == nil {
 			continue
 		}
+		var pluginCfg *SubagentPluginConfig
+		if len(o.plugins) > 0 || o.subRunWrapper != nil {
+			pluginCfg = &SubagentPluginConfig{
+				Plugins:       o.plugins,
+				SubRunWrapper: o.subRunWrapper,
+			}
+		}
 		st, err := NewSubagentTool(SubagentOptions{
 			Inner:           sa,
 			Description:     sa.subagentDescription,
@@ -1292,6 +1327,7 @@ func wireSubagentTools(o *options, parentSvc session.Service) error {
 			ParentAppName:   o.appName,
 			ParentUserID:    o.userID,
 			ParentSessionID: o.sessionID,
+			PluginConfig:    pluginCfg,
 		})
 		if err != nil {
 			return fmt.Errorf("agent: WithSubagents: %w", err)
@@ -1318,6 +1354,63 @@ func (a *Agent) Tools() []tool.Tool {
 	}
 	out := make([]tool.Tool, len(a.tools))
 	copy(out, a.tools)
+	return out
+}
+
+// Plugins returns a shallow copy of the ADK runner plugins attached to a via
+// WithPlugins (in registration order). Used by background subagent spawners
+// and tests to verify or inherit plugin wiring (#1593).
+func (a *Agent) Plugins() []*plugin.Plugin {
+	if a == nil || len(a.plugins) == 0 {
+		return nil
+	}
+	return slices.Clone(a.plugins)
+}
+
+// SubRunWrapper returns the sub-run wrapper installed via WithSubRunWrapper,
+// or nil when unset (#1593).
+func (a *Agent) SubRunWrapper() SubRunWrapper {
+	if a == nil {
+		return nil
+	}
+	return a.subRunWrapper
+}
+
+func dedupePlugins(plugins []*plugin.Plugin) []*plugin.Plugin {
+	if len(plugins) <= 1 {
+		return plugins
+	}
+	seen := make(map[string]struct{}, len(plugins))
+	out := make([]*plugin.Plugin, 0, len(plugins))
+	for _, p := range plugins {
+		if p == nil {
+			continue
+		}
+		if name := p.Name(); name != "" {
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+		}
+		out = append(out, p)
+	}
+	// Enforce Settled Decision 1 (docs/archive/durable-write-gate-design.md):
+	// the effects outbox plugin MUST precede the durable write-gate plugin so
+	// replayed completed calls are served from the outbox before re-gating.
+	effIdx, appIdx := -1, -1
+	for i, p := range out {
+		switch p.Name() {
+		case "mast-effects-outbox":
+			effIdx = i
+		case approval.PluginName:
+			appIdx = i
+		}
+	}
+	if effIdx > appIdx && appIdx >= 0 {
+		eff := out[effIdx]
+		copy(out[appIdx+1:effIdx+1], out[appIdx:effIdx])
+		out[appIdx] = eff
+	}
 	return out
 }
 

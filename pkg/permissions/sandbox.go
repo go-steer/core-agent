@@ -443,7 +443,7 @@ func (g *Gate) checkSandboxBash(ctx context.Context, command string) error {
 		return nil
 	}
 	mode := g.Mode()
-	enforcedOrUnprompted := sb.mode == config.SandboxModeEnforce || mode == ModeYolo || mode == ModeAcceptEdits || g.prompter == nil
+	enforcedOrUnprompted := sb.mode == config.SandboxModeEnforce || mode == ModeYolo || mode == ModeAcceptEdits || !g.HasLiveInteractivePrompter()
 	if enforcedOrUnprompted {
 		if target, blocked := g.findBashProtectedHostWrite(ctx, command); blocked {
 			return fmt.Errorf("bash refused (%w): command modifies protected host path %q", ErrSandboxDenied, target)

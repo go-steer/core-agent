@@ -184,9 +184,10 @@ type serializedTool struct {
 	mu    *MutationSerializer
 }
 
-func (st *serializedTool) Name() string        { return st.inner.Name() }
-func (st *serializedTool) Description() string { return st.inner.Description() }
-func (st *serializedTool) IsLongRunning() bool { return st.inner.IsLongRunning() }
+func (st *serializedTool) Name() string         { return st.inner.Name() }
+func (st *serializedTool) Description() string  { return st.inner.Description() }
+func (st *serializedTool) IsLongRunning() bool  { return st.inner.IsLongRunning() }
+func (st *serializedTool) Unwrap() adktool.Tool { return st.inner }
 
 func (st *serializedTool) Declaration() *genai.FunctionDeclaration {
 	if rn, ok := st.inner.(runnableTool); ok {

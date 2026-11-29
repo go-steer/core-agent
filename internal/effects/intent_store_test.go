@@ -16,10 +16,14 @@ package effects
 
 import (
 	"context"
+	"errors"
+	"iter"
 	"sync"
 	"testing"
 	"time"
 
+	adkagent "google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
@@ -189,4 +193,107 @@ func TestSubRunRecorder_ObserveResumeMessageReRecordsApprovedIntent(t *testing.T
 	if len(dangling) != 1 || dangling[0].CallID != "child-c1" || dangling[0].ToolName != "write_file" {
 		t.Fatalf("dangling after approved resume = %+v, want [write_file:child-c1]", dangling)
 	}
+}
+
+type failingGetSessionService struct {
+	session.Service
+	err  error
+	resp *session.GetResponse
+}
+
+func (f *failingGetSessionService) Get(context.Context, *session.GetRequest) (*session.GetResponse, error) {
+	return f.resp, f.err
+}
+
+func TestSubRunRecorder_ObserveResumeMessagePropagatesGetErrorAndAllowsNotFound(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	resumeMsg := &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{
+				ID:   "conf-1",
+				Name: toolconfirmation.FunctionCallName,
+				Response: map[string]any{
+					"confirmed": true,
+					"payload":   map[string]any{"verdict": "approve", "scope": "once"},
+				},
+			},
+		}},
+	}
+
+	t.Run("propagates_read_error_and_skips_child_run", func(t *testing.T) {
+		t.Parallel()
+		dbErr := errors.New("sqlite busy: transient read error")
+		store := NewMemoryIntentStore()
+		rec, err := NewSubRunRecorder(SubRunRecorderConfig{
+			Store:          store,
+			SessionID:      "parent-err",
+			Specialist:     "worker",
+			Predicate:      NewPredicate(nil),
+			SessionService: &failingGetSessionService{err: dbErr},
+			AppName:        "test-app",
+		})
+		if err != nil {
+			t.Fatalf("NewSubRunRecorder: %v", err)
+		}
+
+		dispatched := false
+		wrapped := WrapSubRunner(func(context.Context, string, string, *genai.Content, adkagent.RunConfig, ...runner.RunOption) iter.Seq2[*session.Event, error] {
+			dispatched = true
+			return func(func(*session.Event, error) bool) {}
+		}, rec)
+
+		var gotErr error
+		for _, rerr := range wrapped(ctx, "alice", "parent-err:sub:worker:call-1", resumeMsg, adkagent.RunConfig{}) {
+			gotErr = rerr
+		}
+		if !errors.Is(gotErr, dbErr) {
+			t.Fatalf("WrapSubRunner error = %v, want wrapped %v", gotErr, dbErr)
+		}
+		if dispatched {
+			t.Fatalf("WrapSubRunner dispatched child run despite SessionService.Get error")
+		}
+	})
+
+	t.Run("ignores_missing_session_not_found", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			svc  session.Service
+		}{
+			{name: "ErrNotFound", svc: &failingGetSessionService{err: session.ErrNotFound}},
+			{name: "nil_session", svc: &failingGetSessionService{resp: &session.GetResponse{}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				store := NewMemoryIntentStore()
+				rec, err := NewSubRunRecorder(SubRunRecorderConfig{
+					Store:          store,
+					SessionID:      "parent-missing",
+					Specialist:     "worker",
+					Predicate:      NewPredicate(nil),
+					SessionService: tc.svc,
+					AppName:        "test-app",
+				})
+				if err != nil {
+					t.Fatalf("NewSubRunRecorder: %v", err)
+				}
+				dispatched := false
+				wrapped := WrapSubRunner(func(context.Context, string, string, *genai.Content, adkagent.RunConfig, ...runner.RunOption) iter.Seq2[*session.Event, error] {
+					dispatched = true
+					return func(func(*session.Event, error) bool) {}
+				}, rec)
+				for _, rerr := range wrapped(ctx, "alice", "parent-missing:sub:worker:call-1", resumeMsg, adkagent.RunConfig{}) {
+					if rerr != nil {
+						t.Fatalf("unexpected error for missing session (%s): %v", tc.name, rerr)
+					}
+				}
+				if !dispatched {
+					t.Fatalf("expected child run to dispatch when session is genuinely missing (%s)", tc.name)
+				}
+			})
+		}
+	})
 }

@@ -17,6 +17,7 @@ package compose
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -270,10 +271,12 @@ func resolveComposeEffectPredicate(deps DurableGateDeps) effects.Predicate {
 		if hint != nil {
 			if _, sufExplicit := matchSuffixOverride(overrides, name); !sufExplicit {
 				if ro, known := hint(name); known {
-					if ro {
+					if cls == effects.ClassMutating && ro {
 						return effects.ClassReadOnly
 					}
-					return effects.ClassMutating
+					if cls == effects.ClassReadOnly && !ro {
+						return effects.ClassMutating
+					}
 				}
 			}
 		}
@@ -390,8 +393,12 @@ func composeEffectsAckedAt(handle *eventlog.Handle, defaultApp, defaultUser stri
 	}
 }
 
-func buildSessionDurableGateOpts(deps SessionFactoryDeps, sessionGate *permissions.Gate, toolsets []adktool.Toolset, userID string) ([]agent.Option, error) {
-	return BuildDurableGateOptions(DurableGateDeps{
+func buildSessionDurableGateOpts(deps SessionFactoryDeps, sessionGate *permissions.Gate, toolsets []adktool.Toolset, userID, sid string) ([]agent.Option, error) {
+	wtDir, bgAgentName, err := resolveSavedSessionRuntime(deps, userID, sid)
+	if err != nil {
+		return nil, err
+	}
+	opts, err := BuildDurableGateOptions(DurableGateDeps{
 		Cfg:        deps.Cfg,
 		Gate:       sessionGate,
 		EventLog:   deps.EventlogHandle,
@@ -402,4 +409,109 @@ func buildSessionDurableGateOpts(deps SessionFactoryDeps, sessionGate *permissio
 		UserID:     userID,
 		NotifyPark: deps.NotifyPark,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if bgAgentName != "" {
+		opts = append(opts, agent.WithName(bgAgentName))
+	}
+	if wtDir != "" {
+		opts = append(opts, agent.WithIsolatedWorktree(wtDir))
+	}
+	return opts, nil
+}
+
+func resolveSavedSessionRuntime(deps SessionFactoryDeps, userID, sid string) (wtDir, bgAgentName string, err error) {
+	if deps.EventlogHandle == nil || deps.EventlogHandle.Service == nil || sid == "" {
+		return "", "", nil
+	}
+	ctx := deps.DaemonCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	resp, err := deps.EventlogHandle.Service.Get(ctx, &session.GetRequest{
+		AppName:   agent.DefaultAppName,
+		UserID:    userID,
+		SessionID: sid,
+	})
+	if err != nil {
+		if eventlog.IsSessionNotFound(err) {
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("compose: read saved worktree for session %s: %w", sid, err)
+	}
+	if resp == nil || resp.Session == nil {
+		return "", "", nil
+	}
+	bgAgentName = savedBackgroundAgentName(sid, resp.Session)
+	wtDir = savedIsolatedWorktreeFromSession(resp.Session)
+	if wtDir == "" {
+		return "", bgAgentName, nil
+	}
+	info, statErr := os.Stat(wtDir)
+	if statErr != nil {
+		return "", "", fmt.Errorf("compose: session %s isolated worktree %q is unavailable: %w", sid, wtDir, statErr)
+	}
+	if !info.IsDir() {
+		return "", "", fmt.Errorf("compose: session %s isolated worktree %q is not a directory", sid, wtDir)
+	}
+	return wtDir, bgAgentName, nil
+}
+
+// savedBackgroundAgentName recovers a background child's agent name when
+// ReproduceAgent rebuilds a persisted background child session ("...:sub:bg.<name>")
+// so ADK's RequestConfirmationRequestProcessor matches the child's parked
+// confirmation events (which enforce event.Author == ctx.Agent().Name()).
+// Requires both the derived session ID suffix and a session event stamped by
+// subsession.BranchInjectingService for that exact branch and author.
+func savedBackgroundAgentName(sid string, sess session.Session) string {
+	if sess == nil {
+		return ""
+	}
+	var candidate string
+	switch {
+	case strings.Contains(sid, ":sub:bg."):
+		candidate = sid[strings.LastIndex(sid, ":sub:bg.")+len(":sub:bg."):]
+	case strings.HasPrefix(sid, "sub:bg."):
+		candidate = strings.TrimPrefix(sid, "sub:bg.")
+	default:
+		return ""
+	}
+	if candidate == "" || strings.Contains(candidate, ":") {
+		return ""
+	}
+	wantBranch := "bg." + candidate
+	wantSuffix := "." + wantBranch
+	for ev := range sess.Events().All() {
+		if ev == nil || ev.Author != candidate {
+			continue
+		}
+		if ev.Branch == wantBranch || strings.HasSuffix(ev.Branch, wantSuffix) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func savedIsolatedWorktreeFromSession(sess session.Session) string {
+	if sess == nil {
+		return ""
+	}
+	if v, err := sess.State().Get(agent.IsolatedWorktreeStateKey); err == nil {
+		if s, ok := v.(string); ok {
+			return strings.TrimSpace(s)
+		}
+	}
+	var wtDir string
+	for ev := range sess.Events().All() {
+		if ev == nil || ev.Actions.StateDelta == nil {
+			continue
+		}
+		if raw, exists := ev.Actions.StateDelta[agent.IsolatedWorktreeStateKey]; exists {
+			if s, ok := raw.(string); ok {
+				wtDir = strings.TrimSpace(s)
+			}
+		}
+	}
+	return wtDir
 }

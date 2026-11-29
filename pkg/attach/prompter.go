@@ -264,6 +264,11 @@ func (b *PromptBroker) AskApprovalAttributed(ctx context.Context, req permission
 			// in serveStream cleans them up.
 		}
 	}
+	if delivered == 0 && permissions.RequireLiveDeliveryFromContext(ctx) {
+		delete(b.pending, id)
+		b.mu.Unlock()
+		return permissions.Approval{Decision: permissions.DecisionDeny}, permissions.ErrPromptUndelivered
+	}
 	b.mu.Unlock()
 
 	// Nobody saw it. Count DELIVERIES, not registered subscribers: a

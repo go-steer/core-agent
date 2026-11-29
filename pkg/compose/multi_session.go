@@ -773,7 +773,7 @@ func ReproduceAgent(deps SessionFactoryDeps, caller auth.Caller, sid string, ori
 		}
 	}
 
-	durableOpts, err := buildSessionDurableGateOpts(deps, sessionGate, cust.Toolsets, caller.Identity)
+	durableOpts, err := buildSessionDurableGateOpts(deps, sessionGate, cust.Toolsets, caller.Identity, sid)
 	if err != nil {
 		broker.Close()
 		if bgClose != nil {

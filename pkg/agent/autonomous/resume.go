@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 
 	"github.com/go-steer/core-agent/v3/pkg/agent"
@@ -126,7 +127,17 @@ func Resume(ctx context.Context, build ResumeBuildFunc, ref SessionRef, opts ...
 			OutputTokens: latest.OutputTokens,
 			CostUSD:      latest.CostUSD,
 			DoneDetail:   latest.DoneDetail,
+			Returned:     latest.Returned,
 		}, nil
+	}
+
+	// Approval-pause guard: keep durable approval/input parks distinct from
+	// timed scheduler deferrals. While any durable park remains open on the
+	// session, Resume must not skip the pause or send a continuation prompt.
+	if res, paused, err := checkPendingApprovalPause(leaseCtx, lock, ref, latest, found, resumeStart); err != nil {
+		return res, err
+	} else if paused {
+		return res, nil
 	}
 
 	// Build the resume prompt. If we have a checkpoint, use its
@@ -166,6 +177,8 @@ func Resume(ctx context.Context, build ResumeBuildFunc, ref SessionRef, opts ...
 			OutputTokens: latest.OutputTokens,
 			CostUSD:      latest.CostUSD,
 			FinalText:    latest.FinalText,
+			DoneDetail:   latest.DoneDetail,
+			Returned:     latest.Returned,
 		},
 		// Carried across the restart rather than re-derived: a resumed run
 		// that forgot the pre-crash FinalText came from a tool-using turn
@@ -258,6 +271,62 @@ func leaseLost(lock *eventlog.SessionLock) bool {
 	default:
 		return false
 	}
+}
+
+func checkPendingApprovalPause(
+	ctx context.Context,
+	lock *eventlog.SessionLock,
+	ref SessionRef,
+	latest checkpointPayload,
+	found bool,
+	resumeStart time.Time,
+) (RunResult, bool, error) {
+	baseResult := RunResult{
+		FinalText:    latest.FinalText,
+		Turns:        latest.Turn,
+		InputTokens:  latest.InputTokens,
+		OutputTokens: latest.OutputTokens,
+		CostUSD:      latest.CostUSD,
+		DoneDetail:   latest.DoneDetail,
+		Returned:     latest.Returned,
+	}
+	pausedResult := baseResult
+	pausedResult.Reason = StopReasonDeferred
+	pausedResult.AwaitingApproval = true
+	if ref.Handle == nil || ref.Handle.Service == nil {
+		if found && latest.AwaitingApproval {
+			return pausedResult, true, nil
+		}
+		return RunResult{}, false, nil
+	}
+	resp, err := ref.Handle.Service.Get(ctx, &session.GetRequest{
+		AppName:   ref.AppName,
+		UserID:    ref.UserID,
+		SessionID: ref.SessionID,
+	})
+	if err != nil {
+		if eventlog.IsSessionNotFound(err) {
+			if found && latest.AwaitingApproval {
+				return pausedResult, true, nil
+			}
+			return RunResult{}, false, nil
+		}
+		if leaseLost(lock) {
+			res, lerr := leaseLostResult(baseResult, resumeStart)
+			return res, false, lerr
+		}
+		return RunResult{}, false, fmt.Errorf("agent: Resume: check pending parks: %w", err)
+	}
+	if resp == nil || resp.Session == nil {
+		if found && latest.AwaitingApproval {
+			return pausedResult, true, nil
+		}
+		return RunResult{}, false, nil
+	}
+	if len(eventlog.ScanPendingParks(resp.Session.Events())) > 0 {
+		return pausedResult, true, nil
+	}
+	return RunResult{}, false, nil
 }
 
 // loadLatestCheckpoint walks the session's event log via Since(0)

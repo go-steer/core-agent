@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/uuid"
 	adkagent "google.golang.org/adk/v2/agent"
+	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -433,10 +434,14 @@ func NewSubagentTool(opts SubagentOptions) (tool.Tool, error) {
 				Output: outMap,
 			}.withCalls(&calls), nil
 		}
-		return functiontool.New(functiontool.Config{
+		tl, err := functiontool.New(functiontool.Config{
 			Name:        name,
 			Description: desc,
 		}, taskHandler)
+		if err != nil {
+			return nil, err
+		}
+		return subagentToolWrapper{Tool: tl}, nil
 	default:
 		return nil, fmt.Errorf("agent: NewSubagentTool %q: unknown mode %q", name, mode)
 	}
@@ -463,10 +468,58 @@ func NewSubagentTool(opts SubagentOptions) (tool.Tool, error) {
 		return subagentResult{Result: text}.withCalls(&calls), nil
 	}
 
-	return functiontool.New(functiontool.Config{
+	tl, err := functiontool.New(functiontool.Config{
 		Name:        name,
 		Description: desc,
 	}, handler)
+	if err != nil {
+		return nil, err
+	}
+	return subagentToolWrapper{Tool: tl}, nil
+}
+
+// subagentToolWrapper preserves ADK's tool execution/declaration contracts while
+// exposing GateNamespace ("spawn_agent") so the durable write gate's deferred
+// check evaluates allow/auto.eligible rules under the same "spawn_agent" bucket
+// that runSubagentInvocation checks internally.
+type subagentToolWrapper struct {
+	tool.Tool
+}
+
+func (w subagentToolWrapper) GateNamespace() string { return subagentGateBucket }
+func (w subagentToolWrapper) Unwrap() tool.Tool     { return w.Tool }
+
+func (w subagentToolWrapper) Declaration() *genai.FunctionDeclaration {
+	if rn, ok := w.Tool.(interface {
+		Declaration() *genai.FunctionDeclaration
+	}); ok {
+		return rn.Declaration()
+	}
+	return nil
+}
+
+func (w subagentToolWrapper) Run(ctx adkagent.Context, args any) (map[string]any, error) {
+	rn, ok := w.Tool.(interface {
+		Run(ctx adkagent.Context, args any) (map[string]any, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("agent: subagent tool %q is not runnable", w.Name())
+	}
+	return rn.Run(ctx, args)
+}
+
+func (w subagentToolWrapper) ProcessRequest(ctx adkagent.Context, req *adkmodel.LLMRequest) error {
+	if rp, ok := w.Tool.(interface {
+		ProcessRequest(ctx adkagent.Context, req *adkmodel.LLMRequest) error
+	}); ok {
+		if err := rp.ProcessRequest(ctx, req); err != nil {
+			return err
+		}
+		if req != nil && req.Tools != nil {
+			req.Tools[w.Name()] = w
+		}
+	}
+	return nil
 }
 
 func subagentToolDescription(opts SubagentOptions) string {
@@ -562,7 +615,7 @@ func runSubagentInvocation(
 	childCtx, served := buildSubagentChildContext(toolCtx, name, args.Request)
 	childCtx, reqText, finishTurn := opts.Inner.prepareSubagentTurn(childCtx, wrapped, fullBranch, innerAppName, innerUserID, subagentSessionID, args.Request, opts.Gate)
 
-	msg, staleRefusal, msgErr := buildSubagentTurnMessage(childCtx, toolCtx, parentService, innerAppName, innerUserID, subagentSessionID, name, reqText)
+	msg, staleRefusal, msgErr := buildSubagentTurnMessage(childCtx, toolCtx, parentService, innerAppName, innerUserID, parentSessionID, subagentSessionID, name, reqText)
 	if msgErr != nil {
 		finishTurn(msgErr)
 		return "", nil, "", calls, "", msgErr
@@ -849,11 +902,29 @@ func buildSubagentTurnMessage(
 	ctx context.Context,
 	toolCtx adkagent.Context,
 	parentService session.Service,
-	appName, userID, subagentSessionID, name, reqText string,
+	appName, userID, parentSessionID, subagentSessionID, name, reqText string,
 ) (*genai.Content, string, error) {
 	if toolCtx != nil {
 		if c := toolCtx.ToolConfirmation(); c != nil {
-			return buildChildConfirmationResumeMessage(ctx, toolCtx, parentService, appName, userID, subagentSessionID, name, c)
+			// Distinguish confirmations bound to a bubbled child interrupt
+			// (which carry child_interrupt_id on the parent's confirmation
+			// request) from parent-direct confirmations (for example when an
+			// exact tools.policies override marks the subagent itself as
+			// mutating before any child session exists). Confirmations with
+			// no stored child interrupt metadata are intentionally NOT routed
+			// to child-park resume so a parent-direct approval starts the
+			// child turn normally and an unbound confirmation can never
+			// guess or match an unrelated child interrupt.
+			expectedID, err := bubbledChildInterruptID(ctx, toolCtx, parentService, appName, userID, parentSessionID)
+			if err != nil {
+				return nil, "", fmt.Errorf("subagent %q: %w", name, err)
+			}
+			if expectedID != "" {
+				return buildChildConfirmationResumeMessage(ctx, parentService, appName, userID, subagentSessionID, name, expectedID, c)
+			}
+			if !c.Confirmed {
+				return nil, fmt.Sprintf("subagent %q delegation was rejected by operator confirmation and was not started", name), nil
+			}
 		}
 	}
 	return genai.NewContentFromText(reqText, genai.RoleUser), "", nil
@@ -861,9 +932,8 @@ func buildSubagentTurnMessage(
 
 func buildChildConfirmationResumeMessage(
 	ctx context.Context,
-	toolCtx adkagent.Context,
 	svc session.Service,
-	appName, userID, subagentSessionID, name string,
+	appName, userID, subagentSessionID, name, expectedID string,
 	c *toolconfirmation.ToolConfirmation,
 ) (*genai.Content, string, error) {
 	if svc == nil {
@@ -880,14 +950,13 @@ func buildChildConfirmationResumeMessage(
 	if resp == nil || resp.Session == nil {
 		return nil, "", fmt.Errorf("subagent %q: child session %s not found for confirmation resume", name, subagentSessionID)
 	}
-	expectedID := bubbledChildInterruptID(toolCtx)
 	var approvalParks []eventlog.ParkedCall
 	for _, park := range eventlog.ScanPendingParks(resp.Session.Events()) {
 		if park.Awaiting != eventlog.AwaitingApproval || park.InterruptID == "" {
 			continue
 		}
 		approvalParks = append(approvalParks, park)
-		if expectedID == "" || park.InterruptID == expectedID {
+		if park.InterruptID == expectedID {
 			fr := genai.NewPartFromFunctionResponse(toolconfirmation.FunctionCallName, map[string]any{
 				"confirmed": c.Confirmed,
 				"payload":   c.Payload,
@@ -907,30 +976,110 @@ func buildChildConfirmationResumeMessage(
 	return nil, fmt.Sprintf("subagent %q confirmation for session %s has no open approval park (verdict is stale and was not replayed)", name, subagentSessionID), nil
 }
 
-func bubbledChildInterruptID(toolCtx adkagent.Context) string {
-	if toolCtx == nil || toolCtx.Session() == nil || toolCtx.FunctionCallID() == "" {
-		return ""
+func bubbledChildInterruptID(
+	ctx context.Context,
+	toolCtx adkagent.Context,
+	parentService session.Service,
+	fallbackApp, fallbackUser, fallbackParentSID string,
+) (string, error) {
+	if toolCtx == nil || toolCtx.FunctionCallID() == "" || parentService == nil {
+		return "", nil
+	}
+	appName := toolCtx.AppName()
+	if appName == "" {
+		appName = fallbackApp
+	}
+	userID := toolCtx.UserID()
+	if userID == "" {
+		userID = fallbackUser
+	}
+	parentSID := toolCtx.SessionID()
+	if parentSID == "" {
+		parentSID = fallbackParentSID
+	}
+	if appName == "" || userID == "" || parentSID == "" {
+		return "", nil
+	}
+	// ADK's toolContextWrapper.Session() is unsupported and returns nil, so
+	// read the parent session through parentService to inspect the persisted
+	// adk_request_confirmation event for this FunctionCallID.
+	resp, err := parentService.Get(ctx, &session.GetRequest{
+		AppName:   appName,
+		UserID:    userID,
+		SessionID: parentSID,
+	})
+	if err != nil {
+		if eventlog.IsSessionNotFound(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("load parent session %s to inspect confirmation metadata: %w", parentSID, err)
+	}
+	if resp == nil || resp.Session == nil {
+		return "", nil
 	}
 	parentCallID := toolCtx.FunctionCallID()
-	var matched string
-	for ev := range toolCtx.Session().Events().All() {
+	var events []*session.Event
+	for ev := range resp.Session.Events().All() {
+		events = append(events, ev)
+	}
+	answeredIDs, confIdx := latestAnsweredConfirmationIDs(events)
+	if len(answeredIDs) == 0 {
+		return "", nil
+	}
+	agentName := toolCtx.AgentName()
+	for i := confIdx - 1; i >= 0; i-- {
+		ev := events[i]
 		if ev == nil || ev.Content == nil {
+			continue
+		}
+		if agentName != "" && ev.Author != agentName {
 			continue
 		}
 		for _, p := range ev.Content.Parts {
 			if p == nil || p.FunctionCall == nil || p.FunctionCall.Name != toolconfirmation.FunctionCallName {
 				continue
 			}
+			if !answeredIDs[p.FunctionCall.ID] {
+				continue
+			}
 			d := approval.DescribeConfirmation(p.FunctionCall.Args)
 			if d.CallID != parentCallID {
 				continue
 			}
-			if cid, _ := d.Request[bubbledChildInterruptKey].(string); cid != "" {
-				matched = cid
-			}
+			cid, _ := d.Request[bubbledChildInterruptKey].(string)
+			return cid, nil
 		}
 	}
-	return matched
+	return "", nil
+}
+
+// latestAnsweredConfirmationIDs mirrors ADK's RequestConfirmationRequestProcessor
+// by locating the most recent user-authored event and collecting the
+// adk_request_confirmation function-response IDs answered in this turn.
+func latestAnsweredConfirmationIDs(events []*session.Event) (map[string]bool, int) {
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if ev == nil || ev.Author != "user" {
+			continue
+		}
+		if ev.Content == nil {
+			return nil, -1
+		}
+		var ids map[string]bool
+		for _, p := range ev.Content.Parts {
+			if p == nil || p.FunctionResponse == nil {
+				continue
+			}
+			if p.FunctionResponse.Name == toolconfirmation.FunctionCallName && p.FunctionResponse.ID != "" {
+				if ids == nil {
+					ids = make(map[string]bool)
+				}
+				ids[p.FunctionResponse.ID] = true
+			}
+		}
+		return ids, i
+	}
+	return nil, -1
 }
 
 func attachChildInterruptID(payload any, childInterruptID string) any {

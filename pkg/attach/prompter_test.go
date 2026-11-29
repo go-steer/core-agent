@@ -325,3 +325,98 @@ func TestDecisionFromWire(t *testing.T) {
 		t.Error("DecisionFromWire(bogus) accepted; want rejected")
 	}
 }
+
+// TestPromptBroker_ZeroDeliveryWithRequireLiveDelivery verifies Thread 11 at
+// the broker layer for both zero-delivery triggers:
+//  1. Zero subscribers attached when RequireLiveDelivery is set (simulating a
+//     last-subscriber detach between HasLiveSubscribers() and fan-out).
+//  2. A registered subscriber whose 16-slot buffer is full (fan-out skips it).
+//
+// In both cases AskApprovalAttributed must return immediately with
+// permissions.ErrPromptUndelivered and leave zero pending prompts behind.
+func TestPromptBroker_ZeroDeliveryWithRequireLiveDelivery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("last_subscriber_detached", func(t *testing.T) {
+		t.Parallel()
+		b := NewPromptBroker()
+		defer b.Close()
+
+		_, unsub := b.Subscribe(context.Background())
+		if !b.HasLiveSubscribers() {
+			t.Fatal("expected HasLiveSubscribers() = true before detach")
+		}
+		unsub()
+
+		ctx := permissions.WithRequireLiveDelivery(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := b.AskApprovalAttributed(ctx, permissions.PromptRequest{
+				Kind:     permissions.PromptKindFileWrite,
+				ToolName: "write_file",
+				Detail:   "/tmp/x",
+			})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, permissions.ErrPromptUndelivered) {
+				t.Fatalf("AskApprovalAttributed err = %v, want ErrPromptUndelivered", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("AskApprovalAttributed blocked on zero subscribers despite RequireLiveDelivery")
+		}
+		if got := len(b.Pending()); got != 0 {
+			t.Fatalf("Pending() = %d after zero-delivery return, want 0", got)
+		}
+	})
+
+	t.Run("subscriber_buffer_full", func(t *testing.T) {
+		t.Parallel()
+		b := NewPromptBroker()
+		defer b.Close()
+
+		// Subscribe and fill the subscriber's 16-slot frames buffer without draining.
+		frames, unsub := b.Subscribe(context.Background())
+		defer unsub()
+		if !b.HasLiveSubscribers() {
+			t.Fatal("expected HasLiveSubscribers() = true")
+		}
+		fillCtx, cancelFill := context.WithCancel(context.Background())
+		defer cancelFill()
+		for i := range cap(frames) {
+			go func(idx int) {
+				_, _ = b.AskApproval(fillCtx, permissions.PromptRequest{
+					Kind:     permissions.PromptKindBash,
+					ToolName: "bash",
+					Detail:   fmt.Sprintf("fill-%d", idx),
+				})
+			}(i)
+		}
+		waitForPending(t, b, cap(frames))
+
+		ctx := permissions.WithRequireLiveDelivery(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := b.AskApprovalAttributed(ctx, permissions.PromptRequest{
+				Kind:     permissions.PromptKindFileWrite,
+				ToolName: "write_file",
+				Detail:   "/tmp/y",
+			})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, permissions.ErrPromptUndelivered) {
+				t.Fatalf("AskApprovalAttributed with full buffer err = %v, want ErrPromptUndelivered", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("AskApprovalAttributed blocked on full subscriber buffer despite RequireLiveDelivery")
+		}
+		// Only the 16 filler prompts may remain; the zero-delivery prompt must
+		// have been removed from b.pending.
+		if got := len(b.Pending()); got != cap(frames) {
+			t.Fatalf("Pending() = %d, want %d (zero-delivery prompt leaked into pending)", got, cap(frames))
+		}
+	})
+}

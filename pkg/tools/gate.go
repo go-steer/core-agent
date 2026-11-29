@@ -159,6 +159,10 @@ func (gt *gatedTool) IsLongRunning() bool { return gt.inner.IsLongRunning() }
 // and any inner digest wrapper (#1467).
 func (gt *gatedTool) Unwrap() adktool.Tool { return gt.inner }
 
+// GateNamespace reports the permission policy bucket ("mcp", "skill", etc.)
+// this wrapper uses when calling permissions.Gate.CheckToolCallWithArgs.
+func (gt *gatedTool) GateNamespace() string { return gt.namespace }
+
 // ReadOnlyHint forwards the wrapped tool's dispatch-class declaration
 // (tools.ReadOnlyHinter, #460). Without this forward, a hint declared
 // by an inner tool (e.g. an MCP readOnlyHint recovered off the wire

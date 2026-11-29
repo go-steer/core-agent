@@ -251,6 +251,32 @@ func askApproval(ctx context.Context, p Prompter, req PromptRequest) (Approval, 
 // is configured (e.g. headless mode without an explicit allowlist).
 var ErrNoPrompter = errors.New("permissions: interactive approval required but no prompter is configured")
 
+// ErrPromptUndelivered is returned when a live approval prompt reached no
+// attached subscriber (for example, the last /perms/stream subscriber detached
+// before fan-out or every registered subscriber's buffer was full) on a call
+// that requires live delivery rather than blocking indefinitely.
+var ErrPromptUndelivered = errors.New("permissions: live approval prompt reached no subscriber")
+
+type requireLiveDeliveryKey struct{}
+
+// WithRequireLiveDelivery marks ctx so a subscriber-backed PromptBroker fails
+// fast with ErrPromptUndelivered instead of blocking when fan-out delivers
+// zero frames. Used by the durable write gate so unattended or detached live
+// prompts fall back to durable confirmation parking.
+func WithRequireLiveDelivery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, requireLiveDeliveryKey{}, true)
+}
+
+// RequireLiveDeliveryFromContext reports whether ctx requests fail-fast
+// zero-delivery behavior from a subscriber-backed PromptBroker.
+func RequireLiveDeliveryFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(requireLiveDeliveryKey{}).(bool)
+	return v
+}
+
 // ErrPromptExpired is returned when a prompt went unanswered for longer
 // than the gate's configured approval timeout. The action was NOT
 // taken.

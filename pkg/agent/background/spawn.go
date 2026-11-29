@@ -154,6 +154,7 @@ type resolvedSpawn struct {
 	memoryCfg      *config.SubagentMemoryConfig
 	capability     string
 	adHoc          bool
+	worktreeDir    string
 }
 
 // Spawn launches a new background subagent under spec. parentBranch
@@ -376,6 +377,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 			return nil, err
 		}
 		handle.setWorktree(wtDir, wtCleanup)
+		rs.worktreeDir = wtDir
 		goCtx = permissions.WithIsolatedWorktree(goCtx, wtDir)
 	}
 
@@ -415,6 +417,10 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 	// is intentionally deterministic (unlike the parallel-tool-call
 	// subagent path in subagent.go, #364).
 	subSessionID := subsession.DeriveSessionID(parent.SessionID(), "bg."+rs.name, "")
+	if err := persistChildIsolatedWorktree(ctx, wrappedSvc, parent.AppName(), parent.UserID(), subSessionID, rs.worktreeDir); err != nil {
+		m.abortSpawn(rs.name, handle, cancel)
+		return nil, fmt.Errorf("background: persist worktree metadata for %q: %w", rs.name, err)
+	}
 
 	name := rs.name
 	goal := rs.goal
@@ -890,8 +896,53 @@ func (m *Manager) newSpawnAgentBuilder(parent *agent.Agent, subModel adkmodel.LL
 		if wrap := parent.SubRunWrapper(); wrap != nil {
 			opts = append(opts, agent.WithSubRunWrapper(wrap))
 		}
+		if rs.worktreeDir != "" {
+			opts = append(opts, agent.WithIsolatedWorktree(rs.worktreeDir))
+		}
 		return agent.New(subModel, opts...)
 	}
+}
+
+func persistChildIsolatedWorktree(ctx context.Context, svc session.Service, appName, userID, sessionID, wtDir string) error {
+	if svc == nil || sessionID == "" {
+		return nil
+	}
+	resp, err := svc.Get(ctx, &session.GetRequest{
+		AppName:   appName,
+		UserID:    userID,
+		SessionID: sessionID,
+	})
+	if err != nil {
+		if !errors.Is(err, session.ErrNotFound) {
+			return err
+		}
+		if wtDir == "" {
+			return nil
+		}
+		_, err = svc.Create(ctx, &session.CreateRequest{
+			AppName:   appName,
+			UserID:    userID,
+			SessionID: sessionID,
+			State: map[string]any{
+				agent.IsolatedWorktreeStateKey: wtDir,
+			},
+		})
+		return err
+	}
+	if resp == nil || resp.Session == nil {
+		return nil
+	}
+	cur, _ := resp.Session.State().Get(agent.IsolatedWorktreeStateKey)
+	curStr, _ := cur.(string)
+	if curStr == wtDir {
+		return nil
+	}
+	ev := session.NewEvent(ctx, "background-worktree")
+	ev.Author = "background"
+	ev.Actions.StateDelta = map[string]any{
+		agent.IsolatedWorktreeStateKey: wtDir,
+	}
+	return svc.AppendEvent(ctx, resp.Session, ev)
 }
 
 func parentHasWriteGate(parent *agent.Agent) bool {

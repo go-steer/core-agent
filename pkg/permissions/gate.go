@@ -313,7 +313,8 @@ type Gate struct {
 	// by DeriveForSession.
 	toolClasses         map[string]ToolClass
 	mutatingMode        MutatingMode
-	authorizedMutations map[string]bool
+	authorizedMutations map[string]mutationAuth
+	requireLiveCalls    map[string]bool
 
 	// sandbox enforces execution sandboxing and workspace write
 	// containment (#651). Inherited by DeriveForSession.
@@ -532,7 +533,8 @@ func New(opts Options) *Gate {
 		sessionAllowTools:    make(map[string]struct{}),
 		sessionAllowVerbs:    make(map[string]struct{}),
 		turnRefusals:         make(map[string]refusalKind),
-		authorizedMutations:  make(map[string]bool),
+		authorizedMutations:  make(map[string]mutationAuth),
+		requireLiveCalls:     make(map[string]bool),
 		requirePlanArtifact:  opts.RequirePlanArtifact,
 		bashSearchGate:       opts.BashSearchGate,
 		approvalTimeout:      opts.ApprovalTimeout,
@@ -820,7 +822,8 @@ func (template *Gate) DeriveForSession(sessionID string, prompter Prompter) *Gat
 		sessionAllowTools:   make(map[string]struct{}),
 		sessionAllowVerbs:   make(map[string]struct{}),
 		turnRefusals:        make(map[string]refusalKind),
-		authorizedMutations: make(map[string]bool),
+		authorizedMutations: make(map[string]mutationAuth),
+		requireLiveCalls:    make(map[string]bool),
 		requirePlanArtifact: template.requirePlanArtifact,
 		// Inherited, not defaulted: a sub-gate that dropped this would
 		// leave the search gate off for every daemon-created session
@@ -1561,16 +1564,26 @@ func (g *Gate) checkControlPlaneWrite(ctx context.Context, toolName, path string
 		return fmt.Errorf("%s denied by config policy: %q", toolName, path)
 	}
 	// An explicit operator approval carried through the durable write gate
-	// (RecordMutationVerdict; never policy-apply) authorizes this single
-	// control-plane write without re-prompting or blocking on an unwatched
-	// PromptBroker.
-	if g.consumeMutationAuth(ctx, true) {
-		g.recordApproval(toolName, path, DecisionAllowOnce, "")
+	// (RecordMutationVerdict or deferred live prompt for this exact path;
+	// never policy-apply or a non-file-write deferred check) authorizes this
+	// single control-plane write without re-prompting or blocking on an
+	// unwatched PromptBroker.
+	if kind, ok := g.consumeMutationAuthForPath(ctx, path, true); ok {
+		if kind != authDeferredLive {
+			g.recordApproval(toolName, path, DecisionAllowOnce, "")
+		}
 		return nil
 	}
 	prompter := g.currentPrompter()
 	if prompter == nil {
 		return fmt.Errorf("%s denied: %q is a privilege-bearing control-plane file (%w); it can only be modified with an explicit interactive approval, which is unavailable in this session. Edit it directly outside the agent if the change is intended", toolName, path, ErrControlPlaneWrite)
+	}
+	requireLive := RequireLiveDeliveryFromContext(ctx) || g.isRequireLiveCall(ctx)
+	if requireLive {
+		ctx = WithRequireLiveDelivery(ctx)
+		if lp, ok := prompter.(livePrompter); ok && !lp.HasLiveSubscribers() {
+			return fmt.Errorf("%s denied: %q is a privilege-bearing control-plane file (%w); it can only be modified with an explicit interactive approval, which reached no live operator in this session", toolName, path, ErrControlPlaneWrite)
+		}
 	}
 	detail := fmt.Sprintf("modify control-plane file %s", path)
 	// The elevated path bypasses Gate.prompt, so it carries its own
@@ -1604,6 +1617,9 @@ func (g *Gate) checkControlPlaneWrite(ctx context.Context, toolName, path string
 		Access:      AccessWrite,
 	})
 	if err != nil {
+		if errors.Is(err, ErrPromptUndelivered) {
+			return fmt.Errorf("%s denied: %q is a privilege-bearing control-plane file (%w); it can only be modified with an explicit interactive approval, which reached no live operator in this session", toolName, path, ErrControlPlaneWrite)
+		}
 		return fmt.Errorf("permissions: %w", err)
 	}
 	if approval.Decision == DecisionDeny {
@@ -1630,7 +1646,14 @@ func (g *Gate) gateRequest(ctx context.Context, kind PromptKind, toolName, key, 
 	if err := g.planFirstDenial(toolName, readOnly); err != nil {
 		return err
 	}
-	preAuth := !readOnly && g.consumeMutationAuth(ctx, false)
+	preAuth := false
+	if !readOnly {
+		if kind == PromptKindFileWrite {
+			preAuth = g.consumeMutationAuthForFileRequest(ctx, key)
+		} else {
+			preAuth = g.consumeMutationAuth(ctx, false)
+		}
+	}
 	switch g.matchPolicyInCtx(ctx, toolName, key) {
 	case OutcomeDeny:
 		return fmt.Errorf("%s denied by config policy: %q", toolName, key)
@@ -1706,8 +1729,10 @@ func (g *Gate) promptForPath(ctx context.Context, toolName, path string, op Acce
 	if err := g.planFirstDenial(toolName, false); err != nil {
 		return err
 	}
-	if op == AccessWrite && g.matchPolicy("path_scope", path) != OutcomeDeny && g.consumeMutationAuth(ctx, true) {
-		return nil
+	if op == AccessWrite && g.matchPolicy("path_scope", path) != OutcomeDeny {
+		if _, ok := g.consumeMutationAuthForPath(ctx, path, true); ok {
+			return nil
+		}
 	}
 	mode := g.Mode()
 	if mode == ModeYolo {
@@ -1839,23 +1864,38 @@ func (g *Gate) prompt(ctx context.Context, mode Mode, req PromptRequest) error {
 			return refusedEscalation(req)
 		}
 	}
+	requireLive := RequireLiveDeliveryFromContext(ctx) || g.isRequireLiveCall(ctx)
 	prompter := g.currentPrompter()
 	if prompter == nil {
 		if mode == ModeAuto {
-			// Armed like an expiry: nothing in this turn can change the
-			// answer, and unlike ask mode a retry is not free — an
-			// eligible call goes back to the approver, a paid model
-			// call, every time. Arming routes the repeat through
-			// turnRefusal, which also counts it for the #1081 cut.
-			g.rememberTurnRefusal(req, refusedNoPerson)
+			// When RequireLiveDelivery is active (the durable write gate's
+			// deferred check), do not arm turn refusal — the caller is about
+			// to hand this call off to durable confirmation parking.
+			if !requireLive {
+				// Armed like an expiry: nothing in this turn can change the
+				// answer, and unlike ask mode a retry is not free — an
+				// eligible call goes back to the approver, a paid model
+				// call, every time. Arming routes the repeat through
+				// turnRefusal, which also counts it for the #1081 cut.
+				g.rememberTurnRefusal(req, refusedNoPerson)
+			}
 			// The --yolo advice below is wrong here: the operator chose
 			// auto so that calls like this one reach a person.
 			return fmt.Errorf("%w (tool=%s detail=%q); this call needs a person's approval (the approver may not decide it, or passed it on), and no person can be asked in this session. %s", ErrNoPrompter, req.ToolName, req.Detail, expiryGuidance)
 		}
 		return fmt.Errorf("%w (tool=%s detail=%q); run with --yolo to bypass the gate, set permissions.mode=\"allow\" with an explicit allowlist for headless use, or attach an interactive stdin", ErrNoPrompter, req.ToolName, req.Detail)
 	}
+	if requireLive {
+		ctx = WithRequireLiveDelivery(ctx)
+		if lp, ok := prompter.(livePrompter); ok && !lp.HasLiveSubscribers() {
+			return fmt.Errorf("permissions: %w", ErrPromptUndelivered)
+		}
+	}
 	approval, err := g.askWithTimeout(ctx, prompter, req)
 	if err != nil {
+		if errors.Is(err, ErrPromptUndelivered) {
+			return fmt.Errorf("permissions: %w", err)
+		}
 		// ErrPromptExpired names the package itself: it is a sentinel
 		// callers match on and it travels as a context cause, where no
 		// wrap of ours reaches it. Wrapping it again produced the

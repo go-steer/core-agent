@@ -1178,6 +1178,12 @@ type RunResult struct {
 	// orchestrator wraps the process restarts at or after this time
 	// and Resume picks up the deferred checkpoint.
 	NextWakeAt time.Time
+	// AwaitingApproval is set when Reason==StopReasonDeferred because a
+	// turn ended with an open durable approval or operator-input park
+	// rather than a timed scheduler deferral. Resume checks for pending
+	// parks on the session before sending any continuation prompt so an
+	// approval pause is never skipped prematurely.
+	AwaitingApproval bool
 }
 
 // StopReason explains why Run returned.

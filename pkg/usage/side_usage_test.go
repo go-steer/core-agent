@@ -104,3 +104,74 @@ func TestRebuild_ReplaysSideUsage(t *testing.T) {
 		t.Errorf("Last() after rebuild = %+v, want the conversation's turn", last)
 	}
 }
+
+func TestSetOnSideAppend_FiresOnlyForSideUsage(t *testing.T) {
+	t.Parallel()
+	tr := NewTracker()
+	var (
+		appends     int
+		sideAppends int
+		seenTurns   int
+		seenLast    string
+	)
+	tr.SetOnAppend(func() { appends++ })
+	tr.SetOnSideAppend(func() {
+		sideAppends++
+		// Callback runs unlocked, so Tracker accessors must not deadlock
+		// and must already reflect the newly appended side turn.
+		seenTurns = tr.Totals().Turns
+		if last, ok := tr.Last(); ok {
+			seenLast = last.Model
+		}
+	})
+
+	tr.AppendUsage("claude-opus-5", TurnUsage{InputTokens: 50_000, OutputTokens: 100}, Pricing{InputPerMTok: 1})
+	if appends != 1 || sideAppends != 0 {
+		t.Fatalf("after AppendUsage: appends=%d sideAppends=%d, want 1/0", appends, sideAppends)
+	}
+
+	tr.AppendSideUsage("gemini-3.5-flash", TurnUsage{InputTokens: 900, OutputTokens: 30}, Pricing{InputPerMTok: 1, OutputPerMTok: 1})
+	if appends != 1 || sideAppends != 1 {
+		t.Fatalf("after AppendSideUsage: appends=%d sideAppends=%d, want 1/1", appends, sideAppends)
+	}
+	if seenTurns != 2 {
+		t.Errorf("Totals().Turns inside onSideAppend = %d, want 2", seenTurns)
+	}
+	if seenLast != "claude-opus-5" {
+		t.Errorf("Last().Model inside onSideAppend = %q, want claude-opus-5", seenLast)
+	}
+
+	// RestoreTurns must stay silent for both callbacks.
+	tr.RestoreTurns(Turn{Model: "restored-side", InputTokens: 10, Side: true})
+	if appends != 1 || sideAppends != 1 {
+		t.Errorf("after RestoreTurns: appends=%d sideAppends=%d, want 1/1", appends, sideAppends)
+	}
+
+	// Clearing with nil unregisters the side callback.
+	tr.SetOnSideAppend(nil)
+	tr.AppendSideUsage("gemini-3.5-flash", TurnUsage{InputTokens: 100, OutputTokens: 10}, Pricing{InputPerMTok: 1})
+	if sideAppends != 1 {
+		t.Errorf("after SetOnSideAppend(nil): sideAppends=%d, want 1", sideAppends)
+	}
+}
+
+func TestAppendSideUsageDeferred_DefersObserversUntilNotify(t *testing.T) {
+	t.Parallel()
+
+	tr := NewTracker()
+	var onTurnCount, onSideAppendCount int
+	tr.SetOnTurn(func(Turn) { onTurnCount++ })
+	tr.SetOnSideAppend(func() { onSideAppendCount++ })
+
+	turn, notify := tr.AppendSideUsageDeferred("gemini-2.5-flash", TurnUsage{InputTokens: 1000, OutputTokens: 50}, Pricing{InputPerMTok: 1})
+	if !turn.Side || tr.Totals().Turns != 1 {
+		t.Fatalf("turn stored = %+v, totals = %+v, want 1 side turn immediately visible", turn, tr.Totals())
+	}
+	if onTurnCount != 0 || onSideAppendCount != 0 {
+		t.Fatalf("observers fired before notify(): onTurn=%d onSideAppend=%d, want 0/0", onTurnCount, onSideAppendCount)
+	}
+	notify()
+	if onTurnCount != 1 || onSideAppendCount != 1 {
+		t.Fatalf("observers after notify(): onTurn=%d onSideAppend=%d, want 1/1", onTurnCount, onSideAppendCount)
+	}
+}

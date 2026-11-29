@@ -291,6 +291,9 @@ func PriceForRefreshed(modelID string, fallback Pricing) Pricing {
 	if globalCatalog.Load() == nil {
 		return fallback
 	}
+	if fallback.Backend != "" {
+		return PriceOn(fallback.Backend, modelID)
+	}
 	return PriceFor(modelID, nil)
 }
 

@@ -749,18 +749,19 @@ func runCostCeilingToolThenDone(t *testing.T, llm *toolThenDoneCostLLM, ceiling 
 }
 
 func TestSettlePreflightEstimates_PrefersNewestRequest(t *testing.T) {
+	key := preflightTurnKey{model: pricedModel}
 	a := &Agent{
 		guardrailState: guardrailState{
 			turnPreflightEstimates: []costPreflightEstimate{
 				{model: pricedModel, usd: 0.01},
 				{model: pricedModel, usd: 0.02},
 			},
-			turnPreflightBaseTurns: map[string]int{pricedModel: 0},
-			turnPreflightSettled:   make(map[string]int),
+			turnPreflightBaseTurns: map[preflightTurnKey]int{key: 0},
+			turnPreflightSettled:   make(map[preflightTurnKey]int),
 		},
 	}
 
-	a.settlePreflightEstimates(map[string]int{pricedModel: 1})
+	a.settlePreflightEstimates(map[preflightTurnKey]int{key: 1})
 	if len(a.turnPreflightEstimates) != 1 || a.turnPreflightEstimates[0].usd != 0.01 {
 		t.Errorf("unsettled estimates = %v, want only the older $0.01 estimate", a.turnPreflightEstimates)
 	}

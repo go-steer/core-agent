@@ -927,3 +927,25 @@ func TestAttachUsage_AThinkingCachedTurnStillShowsASaving(t *testing.T) {
 			info.Overall.CostUSDUncachedReference, info.Overall.CostUSD)
 	}
 }
+
+func TestAttachUsage_MarksSideTurnsInPerTurn(t *testing.T) {
+	t.Parallel()
+	tr := usage.NewTracker()
+	p := usage.Pricing{InputPerMTok: 1, OutputPerMTok: 2}
+	tr.AppendUsage("claude-opus-5", usage.TurnUsage{InputTokens: 40_000, OutputTokens: 200}, p)
+	tr.AppendSideUsage("claude-haiku-4-5", usage.TurnUsage{InputTokens: 150_000, OutputTokens: 400}, p)
+
+	info := New(newEchoAgent(t, agent.WithUsageTracker(tr))).AttachUsage()
+	if info.Overall.Turns != 2 || info.Overall.InputTokens != 190_000 {
+		t.Fatalf("Overall = %+v, want 2 turns / 190000 in", info.Overall)
+	}
+	if len(info.PerTurn) != 2 {
+		t.Fatalf("len(PerTurn) = %d, want 2", len(info.PerTurn))
+	}
+	if info.PerTurn[0].Side {
+		t.Errorf("PerTurn[0].Side = true, want false for conversation turn")
+	}
+	if !info.PerTurn[1].Side {
+		t.Errorf("PerTurn[1].Side = false, want true for side turn")
+	}
+}

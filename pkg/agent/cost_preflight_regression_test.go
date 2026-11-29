@@ -107,11 +107,10 @@ func TestPreflight_FailedRequestLeavesNoEstimate(t *testing.T) {
 
 // A side call (summarizer, session title, /btw, approver, agentic
 // subtask, MCP digest) is not screened: refusing one would cut the turn
-// for a call the agent needs to keep working. The approver, subtasks and
-// digests also record through AppendSideUsage, which settlement does not
-// count, so a screened one's estimate stayed pending all turn while its
-// real cost was also counted: the same spend twice. (The summarizer,
-// title and /btw record through AppendUsage, which settlement counts.)
+// for a call the agent needs to keep working. Its spend still counts
+// toward the turn after the fact, and per-bucket preflight watermarks
+// prevent unscreened side calls from retiring screened requests'
+// estimates (#1203).
 func TestPreflight_SideCallsAreNotScreened(t *testing.T) {
 	t.Parallel()
 	screened := 0

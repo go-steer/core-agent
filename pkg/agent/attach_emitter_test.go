@@ -89,3 +89,76 @@ func TestSetOperatorEventEmitter_UsageUpdatePopulatesLastTurn(t *testing.T) {
 			got.CostUSDTotal, got.LastTurn.CostUSD)
 	}
 }
+
+// TestSetOperatorEventEmitter_SideAppendEmitsTotalsOnlyUsageUpdate pins
+// Option 1 of #1203: side appends (subagents, subtasks, approver, digest
+// summarizers) emit a live totals-only usage-update frame (LastTurn == nil)
+// so attached operators see running spend tick up while the parent's
+// per-turn footer and context gauge remain untouched.
+func TestSetOperatorEventEmitter_SideAppendEmitsTotalsOnlyUsageUpdate(t *testing.T) {
+	t.Parallel()
+	tracker := usage.NewTracker()
+	a := &Agent{tracker: tracker}
+
+	var (
+		mu       sync.Mutex
+		captured []wire.UsageUpdate
+	)
+	a.SetOperatorEventEmitter(func(eventType string, payload any) {
+		if eventType != wire.EventUsageUpdate {
+			return
+		}
+		p, ok := payload.(wire.UsageUpdate)
+		if !ok {
+			t.Errorf("payload wrong type: %T", payload)
+			return
+		}
+		mu.Lock()
+		captured = append(captured, p)
+		mu.Unlock()
+	})
+
+	parentPrice := usage.Pricing{InputPerMTok: 10.0, OutputPerMTok: 30.0}
+	sidePrice := usage.Pricing{InputPerMTok: 1.0, OutputPerMTok: 4.0}
+	parentTurn := tracker.AppendUsage("claude-opus-5", usage.TurnUsage{
+		InputTokens:  20_000,
+		OutputTokens: 500,
+	}, parentPrice)
+	sideTurn := tracker.AppendSideUsage("gemini-3.5-flash", usage.TurnUsage{
+		InputTokens:  100_000,
+		OutputTokens: 2_000,
+	}, sidePrice)
+
+	mu.Lock()
+	if len(captured) != 2 {
+		t.Fatalf("captured %d UsageUpdate frames, want 2", len(captured))
+	}
+	first, second := captured[0], captured[1]
+	mu.Unlock()
+
+	if first.LastTurn == nil || first.LastTurn.Model != "claude-opus-5" {
+		t.Errorf("first frame LastTurn = %+v, want claude-opus-5", first.LastTurn)
+	}
+	if second.LastTurn != nil {
+		t.Errorf("side-append frame LastTurn = %+v, want nil (totals-only frame)", second.LastTurn)
+	}
+	if second.TurnsTotal != 2 || second.TokensInTotal != 120_000 || second.TokensOutTotal != 2_500 {
+		t.Errorf("side-append totals = %+v, want turns=2 in=120000 out=2500", second)
+	}
+	wantCost := parentTurn.CostUSD + sideTurn.CostUSD
+	if math.Abs(second.CostUSDTotal-wantCost) > 1e-9 {
+		t.Errorf("side-append CostUSDTotal = %v, want %v", second.CostUSDTotal, wantCost)
+	}
+	if len(second.ByModel) != 2 || second.ByModel["gemini-3.5-flash"].TokensIn != 100_000 {
+		t.Errorf("side-append ByModel = %+v, want both parent and side models", second.ByModel)
+	}
+
+	// Clearing the emitter must unregister SetOnSideAppend too.
+	a.SetOperatorEventEmitter(nil)
+	tracker.AppendSideUsage("gemini-3.5-flash", usage.TurnUsage{InputTokens: 5_000, OutputTokens: 50}, sidePrice)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 2 {
+		t.Errorf("captured %d frames after SetOperatorEventEmitter(nil), want 2", len(captured))
+	}
+}

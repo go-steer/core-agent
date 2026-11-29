@@ -383,6 +383,7 @@ func turnToAttach(turnIdx int, t usage.Turn, uncachedRef float64) attach.UsageTu
 		TotalTokens:              int64(t.InputTokens + t.OutputTokens + t.ThoughtsTokens + t.ToolUseTokens),
 		CostUSD:                  t.CostUSD,
 		CostUSDUncachedReference: uncachedRef,
+		Side:                     t.Side,
 	}
 }
 

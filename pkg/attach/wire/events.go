@@ -160,13 +160,16 @@ type StatusUpdate struct {
 	Capabilities *Capabilities `json:"capabilities,omitempty"`
 }
 
-// UsageUpdate is emitted after each turn finalizes and as a
-// cumulative snapshot on stream open. ByModel is optional — present
-// when the tracker has more than one model bucketed (typical when
-// --agentic-tools routes subtasks to a small model). LastTurn is
-// optional — populated on turn-end emissions (the tracker.Append
-// callback path), omitted on the snapshot emission at stream open
-// where there's no meaningful "last turn" to attribute.
+// UsageUpdate is emitted after each turn finalizes, on side-usage
+// appends (totals-only), and as a cumulative snapshot on stream open.
+// ByModel is optional — present when the tracker has more than one
+// model bucketed (typical when --agentic-tools routes subtasks to a
+// small model or subagents run on another tier). LastTurn is optional —
+// populated on conversation turn-end emissions (the tracker.AppendUsage
+// callback path), omitted on stream-open snapshots and on side-usage
+// appends (subagents, subtasks, approver, digest summarizers; #1203)
+// so attached surfaces update live totals without replacing the parent
+// conversation's per-turn footer or context gauge.
 //
 // LastTurn carries the just-completed turn's per-turn cost so
 // operator surfaces (remote TUI's per-turn footer) can render

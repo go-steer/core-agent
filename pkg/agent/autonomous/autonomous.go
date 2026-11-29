@@ -349,6 +349,17 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 	// pkg/usage.TurnTap and #156/#353; subtask.go uses the same
 	// discipline. Note a.Run can drive several model turns in one
 	// runOneTurn call (tool loops), so we accumulate across Commits.
+	// When billing to a parent/host side tracker under an inherited
+	// ancestor cost-preflight check (e.g. a background subagent running
+	// while its spawning parent turn is still active, #1203), bind a
+	// per-request settler so each turn's side append atomically retires
+	// only its own preflight estimate.
+	var sideSettler *agent.SideUsageSettler
+	if cfg.sideTracker != nil && cfg.sideTracker != cfg.tracker {
+		ctx, sideSettler = a.AttachSideUsageSettler(ctx, cfg.sideTracker)
+		defer sideSettler.DiscardUnbilled()
+	}
+
 	var tap usage.TurnTap
 	for ev, err := range a.Run(ctx, prompt) {
 		if err != nil {
@@ -425,24 +436,9 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 			// /pricing refresh leaves behind (#930). When the agent
 			// carries a per-agent pricing catalog (WithPricingCatalog),
 			// consult it so served-model overrides agree with
-			// Agent.resolvePrice even with no process catalog installed.
-			billedModel, rate := resolveAutonomousPricing(a, cfg.pricing, turnUsage.ModelVersion, modelName)
-			turnUsage.RequestedModel = modelName
-			if cfg.tracker != nil {
-				rec := cfg.tracker.AppendUsage(billedModel, turnUsage, rate)
-				out.costUSD += rec.CostUSD
-			} else if !cfg.pricing.IsZero() || cfg.pricing.Unpriced {
-				// Same pricing function the tracker applies, so a
-				// cache-warming turn costs the same whether or not a
-				// tracker happens to be wired. Checking cfg.pricing
-				// (not rate) preserves the "caller wired no pricing"
-				// signal when WithPricing was omitted (zero Pricing
-				// with Unpriced==false), while still billing when
-				// WithPricing was supplied for an unpriced requested
-				// alias (Unpriced==true) whose served ModelVersion
-				// resolved to a priced model (#1548).
-				out.costUSD += rate.CostUSDForTurn(turnUsage)
-			}
+			// Agent.resolvePrice even with no process catalog installed
+			// (#1548).
+			out.costUSD += recordTurnUsage(a, cfg, sideSettler, modelName, turnUsage)
 		}
 		// Text collection follows the same discipline as
 		// agent.collectFinalText: prefer the consolidated non-partial
@@ -568,7 +564,7 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 // (agent.WithPricingCatalog), that catalog is consulted directly so
 // served-model overrides agree with Agent.resolvePrice even when no
 // process-wide catalog is installed; otherwise falls back to
-// usage.ResolvePricingRefreshed.
+// usage.ResolvePricingRefreshed (preserving fallback.Backend).
 func resolveAutonomousPricing(a *agent.Agent, fallback usage.Pricing, served, requested string) (string, usage.Pricing) {
 	if fallback.Backend == "" && a != nil {
 		fallback.Backend = a.BillingBackend()
@@ -579,6 +575,65 @@ func resolveAutonomousPricing(a *agent.Agent, fallback usage.Pricing, served, re
 		}
 	}
 	return usage.ResolvePricingRefreshed(served, requested, fallback)
+}
+
+// recordTurnUsage commits one model turn's usage to the configured
+// tracker(s) and returns its billed CostUSD.
+//
+// WithTracker appends a normal conversation turn (AppendUsage) for the
+// autonomous agent's own fill/compaction; WithSideTracker appends a
+// side turn (AppendSideUsage) for a parent/host tracker so totals and
+// cost ceilings see every turn without overwriting the parent's Last()
+// or pending #975 estimate (#1203). When both are wired to distinct
+// trackers, each receives its respective append and CostUSD is returned
+// once so RunResult.CostUSD and WithMaxCost never double-count. Both
+// arms resolve served-first pricing on the configured backend (#1548).
+func recordTurnUsage(a *agent.Agent, cfg *autoConfig, sideSettler *agent.SideUsageSettler, modelName string, turnUsage usage.TurnUsage) float64 {
+	turnUsage.RequestedModel = modelName
+	var (
+		cost   float64
+		billed bool
+	)
+	if cfg.tracker != nil {
+		base := cfg.pricing
+		if base.IsZero() && !base.Unpriced {
+			base = cfg.sidePricing
+		}
+		billedModel, rate := resolveAutonomousPricing(a, base, turnUsage.ModelVersion, modelName)
+		rec := cfg.tracker.AppendUsage(billedModel, turnUsage, rate)
+		cost = rec.CostUSD
+		billed = true
+	}
+	if cfg.sideTracker != nil && cfg.sideTracker != cfg.tracker {
+		base := cfg.sidePricing
+		if base.IsZero() && !base.Unpriced {
+			base = cfg.pricing
+		}
+		billedModel, rate := resolveAutonomousPricing(a, base, turnUsage.ModelVersion, modelName)
+		rec := sideSettler.AppendSideUsage(cfg.sideTracker, billedModel, turnUsage, rate)
+		if !billed {
+			cost = rec.CostUSD
+			billed = true
+		}
+	}
+	if !billed {
+		base := cfg.pricing
+		if base.IsZero() && !base.Unpriced {
+			base = cfg.sidePricing
+		}
+		// Same pricing function the tracker applies, so a cache-warming
+		// turn costs the same whether or not a tracker happens to be
+		// wired. Checking base (not rate) preserves the "caller wired no
+		// pricing" signal when WithPricing was omitted (zero Pricing with
+		// Unpriced==false), while still billing when WithPricing was
+		// supplied for an unpriced requested alias (Unpriced==true) whose
+		// served ModelVersion resolved to a priced model (#1548).
+		if !base.IsZero() || base.Unpriced {
+			_, rate := resolveAutonomousPricing(a, base, turnUsage.ModelVersion, modelName)
+			cost = rate.CostUSDForTurn(turnUsage)
+		}
+	}
+	return cost
 }
 
 func formatEventOutput(out any, hasSchema bool) string {
@@ -801,6 +856,8 @@ type autoConfig struct {
 	continuationPrompt      string
 	tracker                 *usage.Tracker
 	pricing                 usage.Pricing
+	sideTracker             *usage.Tracker
+	sidePricing             usage.Pricing
 	progress                func(turn int, ev *session.Event)
 	retryPolicy             RetryPolicy
 	permissionsGate         *permissions.Gate
@@ -880,8 +937,8 @@ func WithMaxTokens(input, output int) Option {
 }
 
 // WithMaxCost caps the cumulative dollar cost of the run. Requires a
-// non-zero pricing source — either WithTracker(tracker, pricing) or
-// the recorded UsageMetadata being priced via the same Pricing.
+// non-zero pricing source — WithPricing, WithTracker, or
+// WithSideTracker.
 func WithMaxCost(usd float64) Option {
 	return func(c *autoConfig) { c.maxCostUSD = usd }
 }
@@ -963,15 +1020,38 @@ func WithContinuationPrompt(s string) Option {
 
 // WithTracker hands the driver an existing usage.Tracker plus the
 // Pricing to use for per-turn cost accounting. Each turn appends to
-// the tracker; RunResult also rolls up totals independently so
-// callers can read them without touching the tracker.
+// the tracker via AppendUsage; RunResult also rolls up totals
+// independently so callers can read them without touching the tracker.
 //
 // When omitted, RunResult still tracks tokens — but cost is zero
-// unless a non-zero Pricing is supplied via WithPricing.
+// unless a non-zero Pricing is supplied via WithPricing or
+// WithSideTracker.
 func WithTracker(t *usage.Tracker, p usage.Pricing) Option {
 	return func(c *autoConfig) {
 		c.tracker = t
 		c.pricing = p
+	}
+}
+
+// WithSideTracker hands the driver a host/parent usage.Tracker to bill
+// each turn into as side usage (Tracker.AppendSideUsage) rather than a
+// conversation turn, plus the Pricing to use for per-turn cost
+// accounting (#1203).
+//
+// Every committed turn still lands in Totals, TotalsByModel, cost
+// ceilings, and the durable spend ledger, and emits a totals-only
+// usage-update frame — while leaving the target tracker's Last(),
+// ContextWindowSize(), ContextWindowUsed(), and pending #975 estimate
+// anchored on its own conversation.
+//
+// Independent of WithTracker: a subagent with its own tracker may pass
+// WithTracker(ownTracker, p) alongside WithSideTracker(parentTracker, p)
+// so its own tracker records normal turns for compaction/fill while the
+// parent tracker records side turns for session totals and ceilings.
+func WithSideTracker(t *usage.Tracker, p usage.Pricing) Option {
+	return func(c *autoConfig) {
+		c.sideTracker = t
+		c.sidePricing = p
 	}
 }
 

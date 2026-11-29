@@ -69,10 +69,12 @@ type guardrailState struct {
 	turnCeilingTripped         bool
 	turnCeilingStreak          int
 	turnPreflightReservedUSD   float64
+	turnPreflightInFlight      map[preflightTurnKey]int
 	turnPreflightEstimates     []costPreflightEstimate
-	turnPreflightBaseTurns     map[string]int
-	turnPreflightSettled       map[string]int
+	turnPreflightBaseTurns     map[preflightTurnKey]int
+	turnPreflightSettled       map[preflightTurnKey]int
 	turnPreflightGen           uint64
+	nextPreflightEstimateID    uint64
 	testPreflightBeforeReserve func()
 	testPreflightBeforeTrip    func()
 	preflightOwner             *preflightOwner

@@ -469,7 +469,7 @@ On its own it registers no done tool at all. Combined with `WithReturnTool` the 
 |---|---|
 | `WithMaxTurns(n)` | Number of `agent.Run` invocations. Default 50. |
 | `WithMaxTokens(in, out)` | Cumulative input / output token totals across all turns. |
-| `WithMaxCost(usd)` | Cumulative dollar cost (requires `WithPricing` or `WithTracker`). |
+| `WithMaxCost(usd)` | Cumulative dollar cost (requires `WithPricing`, `WithTracker`, or `WithSideTracker`). |
 | `WithMaxWallclock(d)` | Total wall-clock duration of the run. |
 | `WithPerTurnTimeout(d)` | Per-turn `context.WithTimeout`; one rogue turn can't stall the run. |
 
@@ -827,13 +827,13 @@ parent, _ := agent.New(model,
 
 ### Cost of a delegated turn
 
-Every model turn a subagent takes is appended to the **parent's** `usage.Tracker` as it completes, priced by the subagent's own model — so a delegated turn shows up in `/usage`, in `/stats`, and under `--max-turn-cost-usd` / `--max-session-cost-usd`. `WithSubagents` wires this from the parent's `WithUsageTracker`; a consumer calling `NewSubagentTool` directly sets `SubagentOptions.ParentTracker` (it falls back to the inner agent's own tracker, then to no accounting at all).
+Every model turn a subagent takes is appended to the **parent's** `usage.Tracker` as side usage as it completes, priced by the subagent's own model — so a delegated turn shows up in `/usage`, in `/stats`, and under `--max-turn-cost-usd` / `--max-session-cost-usd`. `WithSubagents` wires this from the parent's `WithUsageTracker`; a consumer calling `NewSubagentTool` directly sets `SubagentOptions.ParentTracker` (if `Inner` also carries its own distinct tracker, `Inner`'s tracker records normal turns for its own context-fill accounting; when `ParentTracker` is nil, billing falls back to `Inner`'s tracker, then to no accounting at all).
 
 The subagent's turns are attributed to *its* model name, not the parent's, so a subagent running a cheaper tier reports as its own row in the per-model breakdown.
 
 Two properties worth knowing:
 
-- The roll-up happens **during** the parent's turn, from inside the tool call, so an attached client sees `usage-update` frames mid-turn — the same shape the asynchronous `spawn_agent` door already produced.
+- The roll-up happens **during** the parent's turn, from inside the tool call, as side usage (`AppendSideUsage`, [#1203](https://github.com/go-steer/core-agent/issues/1203)): an attached client sees totals-only `usage-update` frames (`last_turn` omitted) mid-turn while the parent's `Tracker.Last()`, context window, and pending fill estimate stay anchored on the parent conversation — the same shape the asynchronous `spawn_agent` door uses via `autonomous.WithSideTracker`.
 - A subagent's events live in a derived `<parent>:sub:<branch>` session row. In multi-session mode (`compose.ReproduceAgent`), every turn billed to the parent's tracker — the parent's own, a delegated subagent's, a `spawn_agent` background turn's, and side calls such as the auto-mode approver — is appended via `usage.Tracker.SetOnTurn` to the durable spend ledger (`eventlog.SpendStore`, table `agent_budget_spend`) at the price it was billed, keyed by its ADK event ID so a turn billed twice lands once; lazy session resume restores the tracker verbatim via `SpendStore.HistoryTree` and `usage.Tracker.RestoreTurns` so a `/pricing/refresh` between kill and resume cannot move historical spend, falling back to `usage.RebuildTrackerFromEvents` over `eventlog.WithSessionTree` only for sessions with no ledger rows (seeding the ledger atomically once replay succeeds). Direct `pkg/agent` embedders constructing `agent.New` outside `compose.ReproduceAgent` can wire `tracker.SetOnTurn` and `tracker.RestoreTurns` against `handle.Spend` for the same ledger-backed persistence, or call `usage.RebuildTrackerFromEvents` directly.
 
 ### Bounding one delegation

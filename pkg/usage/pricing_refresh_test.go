@@ -17,6 +17,8 @@ package usage
 import (
 	"testing"
 
+	"github.com/go-steer/core-models/profile"
+
 	"github.com/go-steer/core-agent/v3/pkg/pricing"
 )
 
@@ -105,5 +107,31 @@ func TestPriceForRefreshed_UnknownModelUnderACatalogIsUnpriced(t *testing.T) {
 	}
 	if got.InputPerMTok == 7 {
 		t.Errorf("InputPerMTok fell back to the captured 7; the installed catalog is authoritative")
+	}
+}
+
+func TestPriceForRefreshed_PreservesFallbackBackend(t *testing.T) {
+	isolatePricing(t)
+	cfg := cfgWithProvider("house-a")
+	cfg.Providers = []profile.Profile{
+		{Name: "house-a", Extends: "vllm", BaseURL: "http://10.0.0.2:8000/v1",
+			Models: []profile.Model{{ID: "shared-model", Rates: &profile.Rates{InputPerMTok: 1, OutputPerMTok: 2}}}},
+		{Name: "house-b", Extends: "vllm", BaseURL: "http://10.0.0.3:8000/v1",
+			Models: []profile.Model{{ID: "shared-model", Rates: &profile.Rates{InputPerMTok: 5, OutputPerMTok: 10}}}},
+	}
+	c, err := pricing.NewCatalog(pricing.Options{Declared: DeclaredRates(cfg)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetCatalog(c)
+	SetBackend("house-a")
+
+	gotB := PriceForRefreshed("shared-model", Pricing{InputPerMTok: 99, Backend: "house-b"})
+	if gotB.InputPerMTok != 5 || gotB.OutputPerMTok != 10 || gotB.Backend != "house-b" {
+		t.Errorf("PriceForRefreshed(house-b) = %+v, want 5/10 on house-b", gotB)
+	}
+	gotDefault := PriceForRefreshed("shared-model", Pricing{InputPerMTok: 99})
+	if gotDefault.InputPerMTok != 1 || gotDefault.OutputPerMTok != 2 {
+		t.Errorf("PriceForRefreshed(unspecified backend) = %+v, want process backend house-a 1/2", gotDefault)
 	}
 }

@@ -107,6 +107,15 @@ is_non_go_path() {
       ;;
   esac
 
+  # Any Go source or module/workspace file anywhere in the repo (including
+  # under docs/site/) must run the full Go pipeline because `go test ./...`
+  # and `golangci-lint` walk the module from the repo root.
+  case "$p" in
+    *.go|go.mod|*/go.mod|go.sum|*/go.sum|go.work|*/go.work|go.work.sum|*/go.work.sum)
+      return 1
+      ;;
+  esac
+
   # Explicit non-Go allowlist.
   case "$p" in
     # Markdown outside the Go-tested/embedded trees above (docs/, SKILLS/,
@@ -144,18 +153,47 @@ GO_REQUIRED=true
 CHANGELOG_CHANGED=false
 CLASSIFY_REASON=""
 
+# sanitize_log_path TEXT — render TEXT as a single printable ASCII line with
+# control characters, non-ASCII bytes, `%`, and GitHub Actions workflow-command
+# markers (`::`) percent-escaped so untrusted Git paths can never forge log
+# lines or workflow commands on stderr (CWE-117).
+sanitize_log_path() {
+  local s="$1"
+  local safe_re='^[A-Za-z0-9/._ +@-]+$'
+  local LC_ALL=C
+  if [[ "$s" =~ $safe_re ]]; then
+    printf '%s' "$s"
+    return 0
+  fi
+  python3 -c '
+import os, sys
+raw = os.fsencode(sys.argv[1])
+out = []
+for b in raw:
+    if b == 0x25:
+        out.append("%25")
+    elif 0x20 <= b <= 0x7E:
+        out.append(chr(b))
+    else:
+        out.append(f"%{b:02X}")
+sys.stdout.write("".join(out).replace("::", "%3A%3A"))
+' "$s"
+}
+
 # classify_paths_stdin_z — read NUL-delimited repo-relative paths on stdin and
-# set GO_REQUIRED, CHANGELOG_CHANGED, CLASSIFY_REASON. Also inspects a trailing
-# non-NUL-terminated record so manual `--classify-stdin-z` callers fail closed
-# rather than silently dropping the last entry.
+# set GO_REQUIRED, CHANGELOG_CHANGED, CLASSIFY_REASON. Fails closed if a
+# trailing record lacks a NUL terminator (e.g. a truncated stream or manual
+# caller forgetting the terminating NUL).
 classify_paths_stdin_z() {
   local count=0
   local go_req=false
   local changelog=false
+  local partial=false
   local first_go=""
+  local safe_first=""
   local p
 
-  while IFS= read -r -d '' p || [[ -n "$p" ]]; do
+  while IFS= read -r -d '' p || { [[ -n "$p" ]] && partial=true; }; do
     count=$((count + 1))
     if [[ "$p" == "CHANGELOG.md" ]]; then
       changelog=true
@@ -168,6 +206,13 @@ classify_paths_stdin_z() {
     fi
   done
 
+  if [[ "$partial" == "true" ]]; then
+    GO_REQUIRED=true
+    CHANGELOG_CHANGED=false
+    CLASSIFY_REASON="unterminated trailing path record (fail closed)"
+    return 0
+  fi
+
   if [[ "$count" -eq 0 ]]; then
     GO_REQUIRED=true
     CHANGELOG_CHANGED=false
@@ -178,7 +223,8 @@ classify_paths_stdin_z() {
   GO_REQUIRED="$go_req"
   CHANGELOG_CHANGED="$changelog"
   if [[ "$go_req" == "true" ]]; then
-    CLASSIFY_REASON="Go-relevant change detected (${first_go}; ${count} file(s) changed)"
+    safe_first="$(sanitize_log_path "$first_go")"
+    CLASSIFY_REASON="Go-relevant change detected (${safe_first}; ${count} file(s) changed)"
   elif [[ "$changelog" == "true" ]]; then
     CLASSIFY_REASON="non-Go change with CHANGELOG.md (${count} file(s) changed)"
   else
@@ -227,7 +273,7 @@ classify_git_repo() {
     *)
       GO_REQUIRED=true
       CHANGELOG_CHANGED=false
-      CLASSIFY_REASON="unsupported event '${event}' (fail closed)"
+      CLASSIFY_REASON="unsupported event '$(sanitize_log_path "$event")' (fail closed)"
       return 0
       ;;
   esac
@@ -242,7 +288,7 @@ classify_git_repo() {
     rm -f "$tmp_diff"
     GO_REQUIRED=true
     CHANGELOG_CHANGED=false
-    CLASSIFY_REASON="git diff failed for ${base_ref}..${head_ref} (fail closed)"
+    CLASSIFY_REASON="git diff failed for $(sanitize_log_path "$base_ref")..$(sanitize_log_path "$head_ref") (fail closed)"
     return 0
   fi
 
@@ -291,10 +337,13 @@ errors: list[str] = []
 KEY_RE = re.compile(
     r"""^(?:"((?:\\.|[^"\\])+)"|'((?:''|[^'])+)'|([A-Za-z0-9_.-]+))\s*:(.*)$"""
 )
-BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?[0-9]*[+-]?$")
+BLOCK_SCALAR_RE = re.compile(r"^([|>])([+-])?([1-9])?([+-])?$")
 FLOW_PATHS_RE = re.compile(
     r"""(?:^|[{,\s])(?:"paths(?:-ignore)?"|'paths(?:-ignore)?'|paths(?:-ignore)?)\s*:"""
 )
+# YAML double-quoted escapes outside simple literal escapes (\t, \n, \r, \x,
+# \u, \U, \0, etc. are rejected so unquote() never disagrees with YAML decoding).
+UNSUPPORTED_DQ_ESCAPE_RE = re.compile(r"""\\[^"\\/ ]""")
 
 
 def strip_comment(s: str) -> str:
@@ -314,6 +363,40 @@ def strip_comment(s: str) -> str:
             return s[:i].rstrip()
         i += 1
     return s.rstrip()
+
+
+def has_unsupported_yaml_scalar(raw_val: str) -> str | None:
+    """Reject YAML scalar constructs this parser cannot safely decode
+    (anchors, aliases, tags, unclosed/multiline quotes, hex/unicode escapes).
+    """
+    s = strip_comment(raw_val).strip()
+    if not s:
+        return None
+    if s[0] == '"':
+        if len(s) < 2 or not s.endswith('"'):
+            return "unsupported multiline quoted scalar"
+        inner = s[1:-1]
+        # Reject escaped trailing quote (e.g. "\"") that wasn't really closed
+        # or complex YAML escape sequences (\x6c, \u006c, etc.).
+        bs = 0
+        j = len(inner) - 1
+        while j >= 0 and inner[j] == "\\":
+            bs += 1
+            j -= 1
+        if bs % 2 == 1:
+            return "unsupported multiline quoted scalar"
+        if UNSUPPORTED_DQ_ESCAPE_RE.search(inner):
+            return "unsupported double-quoted YAML escape sequence"
+        return None
+    if s[0] == "'":
+        if len(s) < 2 or not s.endswith("'"):
+            return "unsupported multiline quoted scalar"
+        return None
+    if s[0] in ("&", "*", "!"):
+        return "unsupported YAML anchor, alias, or tag"
+    if s[0] in ("[", "{"):
+        return "unsupported inline YAML flow collection"
+    return None
 
 
 def unquote(s: str) -> str:
@@ -342,22 +425,429 @@ def starts_block_scalar(val: str) -> bool:
     return bool(BLOCK_SCALAR_RE.match(strip_comment(val).strip()))
 
 
-def parse_workflow(path: pathlib.Path) -> tuple[list[tuple[int, str]], list[dict]]:
+def decode_block_scalar(header: str, owner_indent: int, raw_lines: list[tuple[int, str]]) -> str:
+    m = BLOCK_SCALAR_RE.match(header.strip())
+    if not m:
+        return ""
+    style = m.group(1)
+    chomp = m.group(2) or m.group(4) or "clip"
+    explicit_indent = int(m.group(3)) if m.group(3) else None
+
+    trimmed = list(raw_lines)
+    trailing_empty = 0
+    while trimmed and trimmed[-1][1] == "":
+        trimmed.pop()
+        trailing_empty += 1
+
+    if not trimmed:
+        return "\n" * trailing_empty if chomp == "+" else ""
+
+    if explicit_indent is not None:
+        content_indent = owner_indent + explicit_indent
+    else:
+        content_indent = min(ind for ind, line in trimmed if line != "")
+
+    content_lines = [
+        "" if line == "" else (line[content_indent:] if ind >= content_indent else line.lstrip(" "))
+        for ind, line in trimmed
+    ]
+
+    if style == "|":
+        result = "\n".join(content_lines)
+    else:
+        # Folded block scalar (`>`): fold single line breaks between ordinary
+        # lines into spaces while preserving blank lines and more-indented lines.
+        parts: list[str] = []
+        for idx, line in enumerate(content_lines):
+            if idx == 0:
+                parts.append(line)
+                continue
+            prev = content_lines[idx - 1]
+            if line == "":
+                parts.append("\n")
+            elif prev == "":
+                parts.append(line)
+            elif prev.startswith((" ", "\t")) or line.startswith((" ", "\t")):
+                parts.append("\n" + line)
+            else:
+                parts.append(" " + line)
+        result = "".join(parts)
+
+    if chomp == "clip":
+        result += "\n"
+    elif chomp == "+":
+        result += "\n" * (1 + trailing_empty)
+    return result
+
+
+def parse_flow_list(s: str) -> list[str] | None:
+    s = strip_comment(s).strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        return None
+    inner = s[1:-1].strip()
+    if not inner:
+        return []
+    items: list[str] = []
+    cur: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if ch == "\\" and in_dq:
+            cur.append(ch)
+            if i + 1 < len(inner):
+                cur.append(inner[i + 1])
+                i += 2
+                continue
+            return None
+        if ch == "'" and not in_dq:
+            if in_sq and i + 1 < len(inner) and inner[i + 1] == "'":
+                cur.append("''")
+                i += 2
+                continue
+            in_sq = not in_sq
+            cur.append(ch)
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+            cur.append(ch)
+        elif not in_sq and not in_dq and ch in "[]{}":
+            return None
+        elif not in_sq and not in_dq and ch == ",":
+            tok = "".join(cur).strip()
+            if tok:
+                if has_unsupported_yaml_scalar(tok):
+                    return None
+                items.append(unquote(tok))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if in_sq or in_dq:
+        return None
+    tail = "".join(cur).strip()
+    if tail:
+        if has_unsupported_yaml_scalar(tail):
+            return None
+        items.append(unquote(tail))
+    return items
+
+
+def parse_on_triggers(on_lines: list[tuple[int, int, str]]) -> tuple[dict[str, dict], str | None]:
+    """Parse top-level `on:` trigger config into per-event branch/tag/type dicts.
+
+    Returns (events, top_level_error). Fails closed on duplicate keys, flow
+    mappings, YAML anchors/tags, or unrecognized trigger shapes.
+    """
+    events: dict[str, dict] = {}
+    top_error: str | None = None
+
+    def new_event(lineno: int) -> dict:
+        return {
+            "line": lineno,
+            "branches": None,
+            "branches-ignore": None,
+            "tags": None,
+            "tags-ignore": None,
+            "types": None,
+            "seen_keys": set(),
+            "unsupported": False,
+        }
+
+    def add_event(ev: str, lineno: int) -> dict | None:
+        nonlocal top_error
+        if ev in events:
+            top_error = f"duplicate trigger `{ev}` under `on:`"
+            return None
+        obj = new_event(lineno)
+        events[ev] = obj
+        return obj
+
+    event_indent: int | None = None
+    cur_event: dict | None = None
+    sub_indent: int | None = None
+    cur_list_key: str | None = None
+    cur_list_key_indent: int | None = None
+
+    for lineno, indent, text in on_lines:
+        cleaned = strip_comment(text).strip()
+        if not cleaned:
+            continue
+
+        if indent == 0:
+            # Handle column-0 aligned sequence items (`on:\n- push\n- pull_request`).
+            dash_m = re.match(r"^-(?:\s+(.*))?$", cleaned)
+            if dash_m:
+                raw_ev = (dash_m.group(1) or "").strip()
+                if not raw_ev or has_unsupported_yaml_scalar(raw_ev):
+                    top_error = "unsupported YAML syntax in `on:` trigger sequence"
+                else:
+                    add_event(unquote(raw_ev), lineno)
+                continue
+            if cleaned.startswith("["):
+                parsed = parse_flow_list(cleaned) if cleaned.endswith("]") else None
+                if parsed is None:
+                    top_error = "unsupported YAML syntax in `on:` trigger list"
+                else:
+                    for ev in parsed:
+                        add_event(ev, lineno)
+            elif cleaned.startswith("{") or starts_block_scalar(cleaned) or has_unsupported_yaml_scalar(cleaned):
+                top_error = "unsupported YAML syntax in `on:` trigger block"
+            else:
+                add_event(unquote(cleaned), lineno)
+            continue
+
+        if event_indent is None:
+            event_indent = indent
+
+        if indent == event_indent:
+            cur_event = None
+            sub_indent = None
+            cur_list_key = None
+            cur_list_key_indent = None
+            dash_m = re.match(r"^-(?:\s+(.*))?$", cleaned)
+            if dash_m:
+                raw_ev = (dash_m.group(1) or "").strip()
+                if not raw_ev or has_unsupported_yaml_scalar(raw_ev):
+                    top_error = "unsupported YAML syntax in `on:` trigger sequence"
+                else:
+                    add_event(unquote(raw_ev), lineno)
+                continue
+            kv = split_key_val(cleaned)
+            if not kv:
+                top_error = "unsupported YAML syntax in `on:` trigger block"
+                continue
+            ev, rest = kv
+            cur_event = add_event(ev, lineno)
+            if cur_event is None:
+                continue
+            rest_clean = strip_comment(rest).strip()
+            if rest_clean not in ("", "null", "~", "{}"):
+                cur_event["unsupported"] = True
+            continue
+
+        if cur_event is None or indent < event_indent:
+            continue
+
+        if cur_list_key is not None:
+            if indent < cur_list_key_indent or (
+                indent == cur_list_key_indent and not re.match(r"^-(?:\s|$)", cleaned)
+            ):
+                cur_list_key = None
+                cur_list_key_indent = None
+            else:
+                dash_m = re.match(r"^-(?:\s+(.*))?$", cleaned)
+                if dash_m:
+                    item = (dash_m.group(1) or "").strip()
+                    if item and not has_unsupported_yaml_scalar(item):
+                        cur_event[cur_list_key].append(unquote(item))
+                    else:
+                        cur_event["unsupported"] = True
+                else:
+                    cur_event["unsupported"] = True
+                continue
+
+        if sub_indent is None:
+            sub_indent = indent
+        if indent == sub_indent:
+            kv = split_key_val(cleaned)
+            if not kv:
+                cur_event["unsupported"] = True
+                continue
+            sk, sv = kv
+            sv_clean = strip_comment(sv).strip()
+            if sk in ("branches", "branches-ignore", "tags", "tags-ignore", "types"):
+                if sk in cur_event["seen_keys"]:
+                    cur_event["unsupported"] = True
+                    continue
+                cur_event["seen_keys"].add(sk)
+                if sv_clean == "":
+                    cur_event[sk] = []
+                    cur_list_key = sk
+                    cur_list_key_indent = indent
+                elif sv_clean.startswith("["):
+                    parsed = parse_flow_list(sv_clean) if sv_clean.endswith("]") else None
+                    if parsed is None:
+                        cur_event["unsupported"] = True
+                    else:
+                        cur_event[sk] = parsed
+                elif sv_clean.startswith("{") or starts_block_scalar(sv) or has_unsupported_yaml_scalar(sv_clean):
+                    cur_event["unsupported"] = True
+                else:
+                    cur_event[sk] = [unquote(sv_clean)]
+
+    return events, top_error
+
+
+def compile_gha_branch_pattern(pattern: str) -> re.Pattern[str] | None:
+    """Compile a GitHub Actions branch filter pattern (non-negated) into a regex.
+
+    GitHub Actions filter cheat sheet semantics:
+      - `*` matches 0+ non-'/' characters
+      - `**` matches 0+ characters including '/'
+      - `?` matches 0 or 1 of the preceding character (regex quantifier, NOT fnmatch)
+      - `+` matches 1+ of the preceding character (regex quantifier)
+      - `[...]` character class
+      - `\\c` escapes literal character c
+    Returns None on invalid or ambiguous syntax (caller fails closed).
+    """
+    out = [r"\A"]
+    i = 0
+    n = len(pattern)
+    has_prev_atom = False
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            out.append(re.escape(pattern[i + 1]))
+            i += 2
+            has_prev_atom = True
+        elif ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                out.append(".*")
+                i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+            has_prev_atom = False
+        elif ch in ("?", "+"):
+            if not has_prev_atom:
+                return None
+            out.append(ch)
+            i += 1
+            has_prev_atom = False
+        elif ch == "[":
+            i += 1
+            cls_parts = ["["]
+            if i < n and pattern[i] in ("^", "!"):
+                cls_parts.append("^")
+                i += 1
+            closed = False
+            first = True
+            while i < n:
+                c = pattern[i]
+                if c == "]" and not first:
+                    closed = True
+                    i += 1
+                    break
+                first = False
+                if c == "\\":
+                    if i + 1 >= n:
+                        return None
+                    cls_parts.append(re.escape(pattern[i + 1]))
+                    i += 2
+                else:
+                    cls_parts.append(re.escape(c) if c not in ("-",) else "-")
+                    i += 1
+            if not closed:
+                return None
+            cls_parts.append("]")
+            out.append("".join(cls_parts))
+            has_prev_atom = True
+        else:
+            out.append(re.escape(ch))
+            i += 1
+            has_prev_atom = True
+    out.append(r"\Z")
+    try:
+        return re.compile("".join(out))
+    except re.error:
+        return None
+
+
+def branch_patterns_cover_main(patterns: list[str]) -> tuple[bool, bool]:
+    """Return (covers_main, ok). When ok is False, a pattern was unsupported."""
+    matched = False
+    for pat in patterns:
+        neg = pat.startswith("!")
+        body = pat[1:] if neg else pat
+        rx = compile_gha_branch_pattern(body)
+        if rx is None:
+            return False, False
+        if rx.match("main"):
+            matched = not neg
+    return matched, True
+
+
+def validate_main_trigger(rel: str, ev_name: str, events: dict[str, dict]) -> list[str]:
+    errs: list[str] = []
+    if ev_name not in events:
+        errs.append(f"{rel}:1: ci.yml must trigger on `{ev_name}` targeting `main`")
+        return errs
+    cfg = events[ev_name]
+    line = cfg["line"]
+    if cfg["unsupported"]:
+        errs.append(
+            f"{rel}:{line}: ci.yml `{ev_name}` trigger uses unsupported YAML syntax "
+            f"that verify-ci-routing cannot verify"
+        )
+        return errs
+    branches = cfg["branches"]
+    branches_ignore = cfg["branches-ignore"]
+    tags = cfg["tags"]
+    tags_ignore = cfg["tags-ignore"]
+    if branches is not None and branches_ignore is not None:
+        errs.append(
+            f"{rel}:{line}: ci.yml `{ev_name}` trigger cannot specify both `branches` and `branches-ignore`"
+        )
+        return errs
+    if branches is not None:
+        covers, ok = branch_patterns_cover_main(branches)
+        if not ok:
+            errs.append(
+                f"{rel}:{line}: ci.yml `{ev_name}` trigger has unsupported branch pattern syntax (branches={branches!r})"
+            )
+        elif not covers:
+            errs.append(
+                f"{rel}:{line}: ci.yml `{ev_name}` trigger does not cover branch `main` (branches={branches!r})"
+            )
+    else:
+        if tags is not None or tags_ignore is not None:
+            errs.append(
+                f"{rel}:{line}: ci.yml `{ev_name}` trigger filters on tags without covering branch `main`"
+            )
+        if branches_ignore is not None:
+            ignores_main, ok = branch_patterns_cover_main(branches_ignore)
+            if not ok:
+                errs.append(
+                    f"{rel}:{line}: ci.yml `{ev_name}` trigger has unsupported branches-ignore pattern syntax ({branches_ignore!r})"
+                )
+            elif ignores_main:
+                errs.append(
+                    f"{rel}:{line}: ci.yml `{ev_name}` trigger excludes branch `main` via `branches-ignore`"
+                )
+    if ev_name == "pull_request" and cfg["types"] is not None:
+        required_types = {"opened", "synchronize", "reopened"}
+        missing_types = sorted(required_types - set(cfg["types"]))
+        if missing_types:
+            errs.append(
+                f"{rel}:{line}: ci.yml `pull_request` trigger `types:` is missing {missing_types!r}"
+            )
+    return errs
+
+
+def parse_workflow(path: pathlib.Path, rel: str) -> tuple[list[tuple[int, int, str]], list[dict], list[str]]:
     """Parse top-level `on:` lines and `jobs:` (including per-step dicts).
 
-    Handles quoted YAML keys (`"on":`, `'paths-ignore':`, `"if":`), both
-    aligned and indented sequence dashes under `steps:`, and skips block
-    scalar bodies (`run: |`, `run: >`, etc.) so shell snippets are never
-    mistaken for workflow YAML keys.
+    Handles quoted YAML keys (`"on":`, `'paths-ignore':`, `"if":`), aligned
+    and indented sequence dashes, decodes block-scalar job `name:` values,
+    falls back to job ID when `name:` is empty/null (matching GitHub Actions),
+    and fails closed on duplicate `on:` blocks, inline flow `jobs:`/<job_id>:,
+    and unsupported multiline/anchored/tagged/escaped job `name:` syntax.
     """
     lines = path.read_text(encoding="utf-8").splitlines()
-    on_lines: list[tuple[int, str]] = []
+    on_lines: list[tuple[int, int, str]] = []
     jobs: list[dict] = []
+    parse_errors: list[str] = []
 
+    seen_on = False
+    seen_jobs = False
     section: str | None = None
     job_indent: int | None = None
     prop_indent: int | None = None
     cur_job: dict | None = None
+    last_prop_key: str | None = None
 
     in_steps = False
     steps_key_indent: int | None = None
@@ -368,11 +858,29 @@ def parse_workflow(path: pathlib.Path) -> tuple[list[tuple[int, str]], list[dict
     with_key_indent: int | None = None
 
     block_scalar_owner_indent: int | None = None
+    block_scalar_target: tuple[dict, str, str] | None = None
+    block_scalar_lines: list[tuple[int, str]] = []
+
+    def finalize_block_scalar() -> None:
+        nonlocal block_scalar_owner_indent, block_scalar_target, block_scalar_lines
+        if block_scalar_target is not None and block_scalar_owner_indent is not None:
+            target_obj, field, header = block_scalar_target
+            val = decode_block_scalar(header, block_scalar_owner_indent, block_scalar_lines)
+            if field == "name" and not val.strip():
+                # GitHub Actions falls back to the job ID when `name:` is empty.
+                target_obj[field] = target_obj["id"]
+            else:
+                target_obj[field] = val
+        block_scalar_owner_indent = None
+        block_scalar_target = None
+        block_scalar_lines = []
 
     def apply_step_kv(step: dict, key: str, val: str, line_indent: int) -> None:
-        nonlocal in_with, with_key_indent, block_scalar_owner_indent
+        nonlocal in_with, with_key_indent, block_scalar_owner_indent, block_scalar_target, block_scalar_lines
         if starts_block_scalar(val):
             block_scalar_owner_indent = line_indent
+            block_scalar_target = None
+            block_scalar_lines = []
         if key == "id":
             step["id"] = unquote(val)
         elif key == "uses":
@@ -390,19 +898,31 @@ def parse_workflow(path: pathlib.Path) -> tuple[list[tuple[int, str]], list[dict
 
     for lineno, raw in enumerate(lines, start=1):
         stripped = raw.lstrip(" ")
-        if not stripped or stripped.startswith("#"):
-            continue
         indent = len(raw) - len(stripped)
 
         if block_scalar_owner_indent is not None:
-            if indent > block_scalar_owner_indent:
+            if not stripped:
+                if block_scalar_target is not None:
+                    block_scalar_lines.append((0, ""))
                 continue
-            block_scalar_owner_indent = None
+            if indent > block_scalar_owner_indent:
+                if block_scalar_target is not None:
+                    block_scalar_lines.append((indent, raw))
+                continue
+            finalize_block_scalar()
+
+        if not stripped or stripped.startswith("#"):
+            continue
 
         if indent == 0:
+            # Support column-0 aligned sequence dashes under `on:` (`on:\n- push\n- pull_request`).
+            if section == "on" and re.match(r"^-(?:\s|$)", stripped):
+                on_lines.append((lineno, 0, stripped))
+                continue
             cur_job = None
             job_indent = None
             prop_indent = None
+            last_prop_key = None
             in_steps = False
             cur_step = None
             in_with = False
@@ -411,12 +931,24 @@ def parse_workflow(path: pathlib.Path) -> tuple[list[tuple[int, str]], list[dict
                 key, rest = kv
                 if starts_block_scalar(rest):
                     block_scalar_owner_indent = 0
+                    block_scalar_target = None
+                    block_scalar_lines = []
                 if key == "on":
+                    if seen_on:
+                        parse_errors.append(f"{rel}:{lineno}: duplicate top-level `on:` trigger block")
+                    seen_on = True
                     section = "on"
-                    if rest.strip():
-                        on_lines.append((lineno, rest))
+                    if strip_comment(rest).strip():
+                        on_lines.append((lineno, 0, rest))
                 elif key == "jobs":
+                    if seen_jobs:
+                        parse_errors.append(f"{rel}:{lineno}: duplicate top-level `jobs:` block")
+                    seen_jobs = True
                     section = "jobs"
+                    if strip_comment(rest).strip():
+                        parse_errors.append(
+                            f"{rel}:{lineno}: unsupported inline value on `jobs:` (flow mappings cannot be verified)"
+                        )
                 else:
                     section = None
             else:
@@ -427,7 +959,9 @@ def parse_workflow(path: pathlib.Path) -> tuple[list[tuple[int, str]], list[dict
             kv = split_key_val(stripped)
             if kv and starts_block_scalar(kv[1]):
                 block_scalar_owner_indent = indent
-            on_lines.append((lineno, stripped))
+                block_scalar_target = None
+                block_scalar_lines = []
+            on_lines.append((lineno, indent, stripped))
             continue
 
         if section != "jobs":
@@ -439,14 +973,21 @@ def parse_workflow(path: pathlib.Path) -> tuple[list[tuple[int, str]], list[dict
             in_steps = False
             cur_step = None
             in_with = False
+            last_prop_key = None
             kv = split_key_val(stripped)
             if kv:
-                jid, _ = kv
+                jid, jrest = kv
+                if strip_comment(jrest).strip():
+                    parse_errors.append(
+                        f"{rel}:{lineno}: job {jid!r}: unsupported inline value on job definition "
+                        f"(flow mappings cannot be verified)"
+                    )
                 cur_job = {
                     "id": jid,
                     "line": lineno,
                     "name": jid,
                     "name_line": lineno,
+                    "name_error": None,
                     "has_if": False,
                     "if_line": None,
                     "has_needs": False,
@@ -506,6 +1047,8 @@ def parse_workflow(path: pathlib.Path) -> tuple[list[tuple[int, str]], list[dict
                         if kv:
                             if starts_block_scalar(kv[1]):
                                 block_scalar_owner_indent = indent
+                                block_scalar_target = None
+                                block_scalar_lines = []
                             cur_step["with"][kv[0]] = unquote(kv[1])
                         continue
                     if step_prop_indent is None:
@@ -519,14 +1062,39 @@ def parse_workflow(path: pathlib.Path) -> tuple[list[tuple[int, str]], list[dict
         if prop_indent is None:
             prop_indent = indent
         if indent == prop_indent:
+            last_prop_key = None
             kv = split_key_val(stripped)
             if kv:
                 pkey, pval = kv
+                last_prop_key = pkey
                 if starts_block_scalar(pval):
                     block_scalar_owner_indent = indent
-                if pkey == "name":
-                    cur_job["name"] = unquote(pval)
+                    if pkey == "name":
+                        cur_job["name"] = cur_job["id"]
+                        cur_job["name_line"] = lineno
+                        block_scalar_target = (cur_job, "name", strip_comment(pval).strip())
+                        block_scalar_lines = []
+                        last_prop_key = None
+                    else:
+                        block_scalar_target = None
+                        block_scalar_lines = []
+                elif pkey == "name":
+                    cleaned_val = strip_comment(pval).strip()
                     cur_job["name_line"] = lineno
+                    scalar_err = has_unsupported_yaml_scalar(cleaned_val)
+                    if not cleaned_val:
+                        cur_job["name"] = cur_job["id"]
+                        cur_job["name_error"] = "unsupported empty or multiline job `name:` syntax"
+                    elif scalar_err is not None:
+                        cur_job["name"] = cur_job["id"]
+                        cur_job["name_error"] = f"{scalar_err} in job `name:`"
+                    elif cleaned_val[0] not in ('"', "'") and cleaned_val.lower() in ("null", "~"):
+                        # Unquoted YAML null falls back to the job ID in GitHub Actions.
+                        cur_job["name"] = cur_job["id"]
+                    else:
+                        decoded = unquote(pval)
+                        # Empty/whitespace-only name falls back to job ID in GitHub Actions.
+                        cur_job["name"] = decoded if decoded.strip() else cur_job["id"]
                 elif pkey == "if":
                     cur_job["has_if"] = True
                     cur_job["if_line"] = lineno
@@ -541,8 +1109,569 @@ def parse_workflow(path: pathlib.Path) -> tuple[list[tuple[int, str]], list[dict
                     cur_step = None
                     in_with = False
                     with_key_indent = None
+        elif indent > prop_indent and last_prop_key == "name":
+            if cur_job["name_error"] is None:
+                cur_job["name_error"] = "unsupported multiline plain job `name:` syntax"
 
-    return on_lines, jobs
+    finalize_block_scalar()
+    return on_lines, jobs, parse_errors
+
+
+def _shell_unquote_word(tok: str) -> str:
+    """Remove simple single/double quotes and backslash escapes from a single
+    shell command word (used only on top-level unconditional simple commands).
+    """
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(tok)
+    while i < n:
+        ch = tok[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            else:
+                out.append(ch)
+            i += 1
+        elif in_dq:
+            if ch == "\\" and i + 1 < n and tok[i + 1] in ('"', "\\", "$", "`"):
+                out.append(tok[i + 1])
+                i += 2
+            elif ch == '"':
+                in_dq = False
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                out.append(tok[i + 1])
+                i += 2
+            elif ch == "'":
+                in_sq = True
+                i += 1
+            elif ch == '"':
+                in_dq = True
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def script_invokes_classifier(script: str) -> bool:
+    """Return True iff bash `script` contains an unconditional, top-level
+    invocation of `dev/tools/verify-ci-routing --classify`.
+
+    Check shape (docs/contributor-pitfalls.md "Testing that a shell script
+    calls something"): this check FAILS when it cannot find the invocation.
+    Erring toward rejection on exotic shell constructs is safe; accepting a
+    script where bash never executes the classifier is fatal.
+
+    Blanks comments, quoted spans ('...', "...", $'...'), and heredoc bodies
+    (handling `<<<`, `$((1 << 2))`, `<<-`, `<<\\EOF`, `<<""`), tracks compound
+    blocks (`if`/`case`/`for`/`while`/`until`/`{`/`(`), and rejects commands
+    gated by `&&`, `||`, or `|`.
+    """
+    lines = script.splitlines()
+    # Pass 1: strip heredoc bodies and join unquoted trailing-backslash lines
+    # into executable lines while tracking quotes ('...', "...", $'...') and
+    # $((...)) across line boundaries so multiline quotes never reset.
+    exec_lines: list[str] = []
+    pending_heredocs: list[tuple[str, bool]] = []  # (delim, strip_tabs)
+    in_heredoc: tuple[str, bool] | None = None
+    p1_in_sq = False
+    p1_in_dq = False
+    p1_in_ansic = False
+    p1_arith_depth = 0
+
+    def scan_heredocs_on_line(line: str) -> list[tuple[str, bool]]:
+        nonlocal p1_in_sq, p1_in_dq, p1_in_ansic, p1_arith_depth
+        found: list[tuple[str, bool]] = []
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if p1_in_ansic:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == "'":
+                    p1_in_ansic = False
+                i += 1
+                continue
+            if p1_in_sq:
+                if ch == "'":
+                    p1_in_sq = False
+                i += 1
+                continue
+            if p1_in_dq:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == '"':
+                    p1_in_dq = False
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "#" and (i == 0 or line[i - 1] in " \t;&|("):
+                break
+            if ch == "$" and i + 1 < n and line[i + 1] == "'":
+                p1_in_ansic = True
+                i += 2
+                continue
+            if ch == "$" and line[i:i + 3] == "$((":
+                p1_arith_depth += 1
+                i += 3
+                continue
+            if p1_arith_depth > 0 and line[i:i + 2] == "))":
+                p1_arith_depth -= 1
+                i += 2
+                continue
+            if ch == "'":
+                p1_in_sq = True
+                i += 1
+                continue
+            if ch == '"':
+                p1_in_dq = True
+                i += 1
+                continue
+            if p1_arith_depth == 0 and line[i:i + 2] == "<<":
+                prev_is_lt = i > 0 and line[i - 1] == "<"
+                next_is_lt = i + 2 < n and line[i + 2] == "<"
+                if not prev_is_lt and not next_is_lt:
+                    j = i + 2
+                    strip_tabs = False
+                    if j < n and line[j] == "-":
+                        strip_tabs = True
+                        j += 1
+                    while j < n and line[j] in " \t":
+                        j += 1
+                    # Parse delimiter word (handling 'EOF', "EOF", \EOF, "").
+                    delim_chars: list[str] = []
+                    saw_delim_token = False
+                    d_sq = False
+                    d_dq = False
+                    while j < n:
+                        c = line[j]
+                        if d_sq:
+                            if c == "'":
+                                d_sq = False
+                            else:
+                                delim_chars.append(c)
+                            j += 1
+                        elif d_dq:
+                            if c == "\\" and j + 1 < n:
+                                delim_chars.append(line[j + 1])
+                                j += 2
+                            elif c == '"':
+                                d_dq = False
+                                j += 1
+                            else:
+                                delim_chars.append(c)
+                                j += 1
+                        else:
+                            if c in " \t;&|<>()":
+                                break
+                            saw_delim_token = True
+                            if c == "\\" and j + 1 < n:
+                                delim_chars.append(line[j + 1])
+                                j += 2
+                            elif c == "'":
+                                d_sq = True
+                                j += 1
+                            elif c == '"':
+                                d_dq = True
+                                j += 1
+                            else:
+                                delim_chars.append(c)
+                                j += 1
+                    if saw_delim_token:
+                        found.append(("".join(delim_chars), strip_tabs))
+                    i = j
+                    continue
+            i += 1
+        return found
+
+    idx = 0
+    while idx < len(lines):
+        raw_line = lines[idx]
+        idx += 1
+        if in_heredoc is not None:
+            delim, strip_tabs = in_heredoc
+            candidate = raw_line.lstrip("\t") if strip_tabs else raw_line
+            if candidate == delim:
+                in_heredoc = pending_heredocs.pop(0) if pending_heredocs else None
+            continue
+        # Join trailing-backslash continuations when not inside single/ANSI-C quotes.
+        combined = raw_line
+        while not p1_in_sq and not p1_in_ansic:
+            if not p1_in_dq and combined.lstrip(" \t").startswith("#"):
+                break
+            bs = 0
+            k = len(combined) - 1
+            while k >= 0 and combined[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 1 and idx < len(lines):
+                combined = combined[:-1] + lines[idx]
+                idx += 1
+            else:
+                break
+        exec_lines.append(combined)
+        new_hds = scan_heredocs_on_line(combined)
+        if new_hds:
+            in_heredoc = new_hds[0]
+            pending_heredocs.extend(new_hds[1:])
+
+    # Pass 2: tokenize across line boundaries (so multiline quotes never reset),
+    # track typed compound-block stack (`if`, `case`, `loop`, `{`, `(`), and
+    # accept only an unconditional top-level simple command.
+    OPEN_MAP = {
+        "if": "if",
+        "case": "case",
+        "for": "loop",
+        "while": "loop",
+        "until": "loop",
+        "{": "{",
+    }
+    CLOSE_MAP = {
+        "fi": "if",
+        "esac": "case",
+        "done": "loop",
+        "}": "{",
+    }
+    ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+    block_stack: list[str] = []
+    tokens: list[tuple[str, str]] = []  # ("op" | "word", text)
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    in_ansic = False
+
+    def flush_word() -> None:
+        if buf:
+            tokens.append(("word", "".join(buf)))
+            buf.clear()
+
+    def process_statement_tokens(stmt_tokens: list[tuple[str, str]]) -> bool | None:
+        """Process one newline-terminated list of tokens in source order.
+        Returns True if classifier invoked, False on unconditional exit/return,
+        or None to continue scanning.
+        """
+        cur_words: list[str] = []
+        gated = False
+
+        def handle_words(words: list[str], is_gated: bool) -> bool | None:
+            if not words:
+                return None
+            first = words[0]
+            if first == "function":
+                if "{" in words:
+                    block_stack.append("{")
+                return None
+            if first in OPEN_MAP:
+                block_stack.append(OPEN_MAP[first])
+                return None
+            if first in CLOSE_MAP:
+                want = CLOSE_MAP[first]
+                if block_stack and block_stack[-1] == want:
+                    block_stack.pop()
+                return None
+            if words[-1] == "{":
+                block_stack.append("{")
+                return None
+            if block_stack or is_gated:
+                return None
+            # Unconditional top-level simple command: skip VAR=val prefixes & optional `exec`.
+            w_idx = 0
+            while w_idx < len(words) and ENV_ASSIGN_RE.match(words[w_idx]):
+                w_idx += 1
+            if w_idx < len(words) and words[w_idx] == "exec":
+                w_idx += 1
+            cmd_words = words[w_idx:]
+            if not cmd_words:
+                return None
+            if _shell_unquote_word(cmd_words[0]) in ("exit", "return"):
+                return False
+            if len(cmd_words) < 2:
+                return None
+            if any(x in cmd_words[0] for x in ("$(", "`")) or any(x in cmd_words[1] for x in ("$(", "`")):
+                return None
+            cmd = _shell_unquote_word(cmd_words[0])
+            arg1 = _shell_unquote_word(cmd_words[1])
+            if cmd in ("dev/tools/verify-ci-routing", "./dev/tools/verify-ci-routing") and arg1 == "--classify":
+                return True
+            return None
+
+        for kind, val in stmt_tokens:
+            if kind == "op":
+                if val == ";":
+                    res = handle_words(cur_words, gated)
+                    if res is not None:
+                        return res
+                    cur_words = []
+                    gated = False
+                elif val == "(":
+                    res = handle_words(cur_words, True)
+                    if res is not None:
+                        return res
+                    cur_words = []
+                    block_stack.append("(")
+                    gated = True
+                elif val == ")":
+                    res = handle_words(cur_words, True)
+                    if res is not None:
+                        return res
+                    cur_words = []
+                    # Only close a subshell `(`, never a `case` arm delimiter `yes)`.
+                    if block_stack and block_stack[-1] == "(":
+                        block_stack.pop()
+                    gated = True
+                else:
+                    # &&, ||, |, &, ;; -> conditional/pipeline/background/case-arm end
+                    res = handle_words(cur_words, True)
+                    if res is not None:
+                        return res
+                    cur_words = []
+                    gated = True
+            else:
+                cur_words.append(val)
+        return handle_words(cur_words, gated)
+
+    for line in exec_lines:
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if in_ansic:
+                buf.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    buf.append(line[i + 1])
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_ansic = False
+                i += 1
+                continue
+            if in_sq:
+                buf.append(ch)
+                if ch == "'":
+                    in_sq = False
+                i += 1
+                continue
+            if in_dq:
+                buf.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    buf.append(line[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_dq = False
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                buf.append(ch)
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == "#" and not buf:
+                break
+            if ch in " \t":
+                flush_word()
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and line[i + 1] == "'":
+                in_ansic = True
+                buf.append("$'")
+                i += 2
+                continue
+            if ch == "'":
+                in_sq = True
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == '"':
+                in_dq = True
+                buf.append(ch)
+                i += 1
+                continue
+            if line[i:i + 2] in ("&&", "||", ";;"):
+                flush_word()
+                tokens.append(("op", line[i:i + 2]))
+                i += 2
+                continue
+            if ch in (";", "|", "&", "(", ")"):
+                flush_word()
+                tokens.append(("op", ch))
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+
+        if in_sq or in_dq or in_ansic:
+            # Stay inside the open multiline quote across the newline.
+            buf.append("\n")
+            continue
+
+        flush_word()
+        if tokens:
+            res = process_statement_tokens(tokens)
+            tokens = []
+            if res is not None:
+                return res
+
+    return False
+
+
+def action_runs_classifier(path: pathlib.Path) -> tuple[bool, str]:
+    """Verify `.github/actions/classify-changes/action.yml` invokes
+    `dev/tools/verify-ci-routing --classify` in an active composite `run:` step.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    in_runs = False
+    runs_prop_indent: int | None = None
+    using = ""
+    in_steps = False
+    steps_key_indent: int | None = None
+    step_dash_indent: int | None = None
+    step_prop_indent: int | None = None
+    cur_step: dict | None = None
+    steps: list[dict] = []
+
+    block_scalar_owner_indent: int | None = None
+    block_scalar_target: tuple[dict, str, str] | None = None
+    block_scalar_lines: list[tuple[int, str]] = []
+
+    def finalize_block_scalar() -> None:
+        nonlocal block_scalar_owner_indent, block_scalar_target, block_scalar_lines
+        if block_scalar_target is not None and block_scalar_owner_indent is not None:
+            target_obj, field, header = block_scalar_target
+            target_obj[field] = decode_block_scalar(header, block_scalar_owner_indent, block_scalar_lines)
+        block_scalar_owner_indent = None
+        block_scalar_target = None
+        block_scalar_lines = []
+
+    def apply_action_step_kv(step: dict, key: str, val: str, line_indent: int) -> None:
+        nonlocal block_scalar_owner_indent, block_scalar_target, block_scalar_lines
+        if starts_block_scalar(val):
+            block_scalar_owner_indent = line_indent
+            if key == "run":
+                block_scalar_target = (step, "run", strip_comment(val).strip())
+                block_scalar_lines = []
+            else:
+                block_scalar_target = None
+                block_scalar_lines = []
+            return
+        if key == "run":
+            step["run"] = unquote(val)
+        elif key == "if":
+            step["has_if"] = True
+        elif key == "continue-on-error":
+            step["continue_on_error"] = unquote(val).lower()
+
+    for raw in lines:
+        stripped = raw.lstrip(" ")
+        indent = len(raw) - len(stripped)
+
+        if block_scalar_owner_indent is not None:
+            if not stripped:
+                if block_scalar_target is not None:
+                    block_scalar_lines.append((0, ""))
+                continue
+            if indent > block_scalar_owner_indent:
+                if block_scalar_target is not None:
+                    block_scalar_lines.append((indent, raw))
+                continue
+            finalize_block_scalar()
+
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if indent == 0:
+            in_runs = False
+            runs_prop_indent = None
+            in_steps = False
+            cur_step = None
+            kv = split_key_val(stripped)
+            if kv:
+                k, rest = kv
+                if starts_block_scalar(rest):
+                    block_scalar_owner_indent = 0
+                    block_scalar_target = None
+                    block_scalar_lines = []
+                if k == "runs":
+                    in_runs = True
+            continue
+
+        if not in_runs:
+            continue
+
+        if in_steps:
+            if indent < steps_key_indent or (
+                indent == steps_key_indent and not re.match(r"^-(?:\s|$)", stripped)
+            ):
+                in_steps = False
+                cur_step = None
+            else:
+                dash_m = re.match(r"^-(?:\s+(.*))?$", stripped)
+                if dash_m and (step_dash_indent is None or indent == step_dash_indent):
+                    step_dash_indent = indent
+                    cur_step = {"has_if": False, "continue_on_error": "", "run": ""}
+                    steps.append(cur_step)
+                    step_prop_indent = None
+                    rest = (dash_m.group(1) or "").strip()
+                    if rest:
+                        after_dash = indent + (len(stripped) - len(rest))
+                        step_prop_indent = after_dash
+                        kv = split_key_val(rest)
+                        if kv:
+                            apply_action_step_kv(cur_step, kv[0], kv[1], after_dash)
+                    continue
+                if cur_step is not None:
+                    if step_prop_indent is None:
+                        step_prop_indent = indent
+                    if indent == step_prop_indent:
+                        kv = split_key_val(stripped)
+                        if kv:
+                            apply_action_step_kv(cur_step, kv[0], kv[1], indent)
+                continue
+
+        if runs_prop_indent is None:
+            runs_prop_indent = indent
+        if indent == runs_prop_indent:
+            kv = split_key_val(stripped)
+            if kv:
+                rk, rv = kv
+                if starts_block_scalar(rv):
+                    block_scalar_owner_indent = indent
+                    block_scalar_target = None
+                    block_scalar_lines = []
+                elif rk == "using":
+                    using = unquote(rv)
+                elif rk == "steps":
+                    in_steps = True
+                    steps_key_indent = indent
+                    step_dash_indent = None
+                    step_prop_indent = None
+                    cur_step = None
+
+    finalize_block_scalar()
+
+    if using != "composite":
+        return False, "must declare `runs.using: composite`"
+
+    for step in steps:
+        if step["has_if"] or step["continue_on_error"] == "true":
+            continue
+        if step["run"] and script_invokes_classifier(step["run"]):
+            return True, ""
+
+    return False, "must invoke `dev/tools/verify-ci-routing --classify` in an active run step"
 
 
 if not wf_dir.is_dir():
@@ -558,22 +1687,34 @@ else:
 
     for wf in wf_files:
         rel = wf.relative_to(root).as_posix()
-        on_lines, jobs = parse_workflow(wf)
+        on_lines, jobs, parse_errors = parse_workflow(wf, rel)
+        errors.extend(parse_errors)
+
+        for job in jobs:
+            if job["name_error"]:
+                errors.append(f"{rel}:{job['name_line']}: job {job['id']!r}: {job['name_error']}")
 
         if wf == ci_path:
             if not on_lines:
                 errors.append(f"{rel}:1: ci.yml is missing a top-level `on:` trigger block")
-            for lineno, text in on_lines:
-                cleaned = strip_comment(text)
-                kv = split_key_val(cleaned)
-                if (kv and kv[0] in ("paths", "paths-ignore")) or FLOW_PATHS_RE.search(cleaned):
-                    errors.append(
-                        f"{rel}:{lineno}: ci.yml must not filter triggers with paths/paths-ignore "
-                        f"(use ./.github/actions/classify-changes inside jobs instead; #1271)"
-                    )
+            else:
+                for lineno, _, text in on_lines:
+                    cleaned = strip_comment(text)
+                    kv = split_key_val(cleaned)
+                    if (kv and kv[0] in ("paths", "paths-ignore")) or FLOW_PATHS_RE.search(cleaned):
+                        errors.append(
+                            f"{rel}:{lineno}: ci.yml must not filter triggers with paths/paths-ignore "
+                            f"(use ./.github/actions/classify-changes inside jobs instead; #1271)"
+                        )
+                on_events, on_top_err = parse_on_triggers(on_lines)
+                if on_top_err is not None:
+                    errors.append(f"{rel}:1: ci.yml `on:` trigger block error: {on_top_err}")
+                else:
+                    errors.extend(validate_main_trigger(rel, "push", on_events))
+                    errors.extend(validate_main_trigger(rel, "pull_request", on_events))
 
             for job in jobs:
-                jname = job["name"]
+                jname = job["name"].strip()
                 if jname not in REQUIRED_CHECKS:
                     continue
                 ci_required_seen[jname] = ci_required_seen.get(jname, 0) + 1
@@ -625,7 +1766,7 @@ else:
                     )
         else:
             for job in jobs:
-                jname = job["name"]
+                jname = job["name"].strip()
                 if jname in REQUIRED_CHECKS:
                     errors.append(
                         f"{rel}:{job['name_line']}: workflow duplicates required CI check name {jname!r} "
@@ -642,11 +1783,9 @@ else:
 if not action_path.is_file():
     errors.append("missing .github/actions/classify-changes/action.yml")
 else:
-    action_text = action_path.read_text(encoding="utf-8")
-    if "dev/tools/verify-ci-routing --classify" not in action_text:
-        errors.append(
-            ".github/actions/classify-changes/action.yml must invoke `dev/tools/verify-ci-routing --classify`"
-        )
+    ok_action, action_err = action_runs_classifier(action_path)
+    if not ok_action:
+        errors.append(f".github/actions/classify-changes/action.yml {action_err}")
 
 if errors:
     for e in errors:
@@ -656,15 +1795,12 @@ PY
 
   # Verify every file matched by a Go //go:embed directive in the repo is
   # classified as go_required=true so embedded non-Go assets can never bypass
-  # the Go pipeline.
-  local embed_file
-  while IFS= read -r -d '' embed_file; do
-    if is_non_go_path "$embed_file"; then
-      echo "verify-ci-routing: //go:embed target '${embed_file}' is classified as non-Go (must require Go CI)" >&2
-      failed=1
-    fi
-  done < <(python3 - "$root" <<'PY'
-import glob
+  # the Go pipeline. Capture scanner exit status via a temp file so partial
+  # output or unreadable Go source can never silently pass on EOF.
+  local embed_tmp embed_rc=0 embed_file
+  embed_tmp="$(mktemp)"
+  register_cleanup "$embed_tmp"
+  python3 - "$root" >"$embed_tmp" <<'PY' || embed_rc=$?
 import os
 import pathlib
 import re
@@ -672,57 +1808,233 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 seen: set[str] = set()
-EMBED_LINE_RE = re.compile(r"^//go:embed[ \t]+(.+)$")
+# Allow leading horizontal whitespace so gofmt-indented `//go:embed` inside a
+# package-level `var ( ... )` block is scanned just as `go/build` parses it.
+EMBED_LINE_RE = re.compile(r"^[ \t]*//go:embed[ \t]+(.+)$")
 TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|`[^`]*`|[^\s]+')
+WALK_SKIP_DIRS = {".git", "node_modules", ".worktrees"}
+# Matches Go's cmd/go/internal/load/pkg.go isBadEmbedName VCS directories.
+VCS_DIRS = {".git", ".hg", ".bzr", ".svn"}
 
 
-def unquote_embed_token(tok: str) -> str:
+def on_walk_error(exc: OSError) -> None:
+    print(f"verify-ci-routing: failed walking {exc.filename}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+
+def is_module_vendor(parent_dir: pathlib.Path, name: str) -> bool:
+    return name == "vendor" and (parent_dir == root or (parent_dir / "go.mod").is_file())
+
+
+def parse_embed_token(tok: str) -> tuple[bool, str]:
+    include_all = False
     if tok.startswith("all:"):
+        include_all = True
         tok = tok[len("all:"):]
     if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
         tok = re.sub(r'\\(.)', r'\1', tok[1:-1])
     elif len(tok) >= 2 and tok[0] == "`" and tok[-1] == "`":
         tok = tok[1:-1]
     if tok.startswith("all:"):
+        include_all = True
         tok = tok[len("all:"):]
-    return tok
+    return include_all, tok
 
 
-for dirpath, dirnames, filenames in os.walk(root):
-    dirnames[:] = [d for d in dirnames if d not in (".git", "vendor", "node_modules", ".worktrees")]
-    for fn in filenames:
+def compile_go_path_segment(seg: str) -> re.Pattern[str] | None:
+    """Compile a single Go path.Match pattern segment into a regex.
+
+    Matches Go's `embed` direct wildcard semantics (stdlib `path/match.go`),
+    where `*` and `?` match leading `.` and `_` entries and character-class
+    range bounds parse `\\c` escapes before checking `-`.
+    """
+    out = [r"\A"]
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if ch == "*":
+            out.append(".*")
+            i += 1
+        elif ch == "?":
+            out.append(".")
+            i += 1
+        elif ch == "\\":
+            if i + 1 >= n:
+                return None
+            out.append(re.escape(seg[i + 1]))
+            i += 2
+        elif ch == "[":
+            i += 1
+            neg = False
+            if i < n and seg[i] == "^":
+                neg = True
+                i += 1
+            cls_parts = ["[^" if neg else "["]
+            first = True
+            closed = False
+            while i < n:
+                if seg[i] == "]" and not first:
+                    closed = True
+                    i += 1
+                    break
+                first = False
+                # Match Go path/match.go: parse lo (including \c escape) first,
+                # then check if followed by '-' and hi (including \c escape).
+                if seg[i] == "\\":
+                    if i + 1 >= n:
+                        return None
+                    lo = seg[i + 1]
+                    i += 2
+                else:
+                    lo = seg[i]
+                    i += 1
+                if i < n and seg[i] == "-":
+                    i += 1
+                    if i >= n or seg[i] == "]":
+                        return None
+                    if seg[i] == "\\":
+                        if i + 1 >= n:
+                            return None
+                        hi = seg[i + 1]
+                        i += 2
+                    else:
+                        hi = seg[i]
+                        i += 1
+                    cls_parts.append(f"{re.escape(lo)}-{re.escape(hi)}")
+                else:
+                    cls_parts.append(re.escape(lo))
+            if not closed:
+                return None
+            cls_parts.append("]")
+            out.append("".join(cls_parts))
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append(r"\Z")
+    try:
+        return re.compile("".join(out), re.DOTALL)
+    except re.error:
+        return None
+
+
+def match_direct_embed(base_dir: pathlib.Path, pattern: str) -> list[pathlib.Path]:
+    """Match a //go:embed pattern relative to base_dir using Go path.Match
+    semantics on each segment (including hidden files on direct wildcards).
+    """
+    if not pattern or pattern.startswith("/") or pattern.endswith("/"):
+        return []
+    segs = pattern.split("/")
+    if any(s in ("", ".", "..") for s in segs):
+        return []
+    compiled: list[re.Pattern[str]] = []
+    for seg in segs:
+        rx = compile_go_path_segment(seg)
+        if rx is None:
+            return []
+        compiled.append(rx)
+
+    current = [base_dir]
+    for rx in compiled:
+        nxt: list[pathlib.Path] = []
+        for d in current:
+            if not d.is_dir():
+                continue
+            try:
+                entries = sorted(os.scandir(d), key=lambda e: e.name)
+            except OSError as exc:
+                print(f"verify-ci-routing: failed listing {d}: {exc}", file=sys.stderr)
+                sys.exit(1)
+            for entry in entries:
+                if entry.name in VCS_DIRS or is_module_vendor(d, entry.name) or entry.is_symlink():
+                    continue
+                if not rx.match(entry.name):
+                    continue
+                ep = pathlib.Path(entry.path)
+                if entry.is_dir(follow_symlinks=False) and (ep / "go.mod").is_file():
+                    continue
+                nxt.append(ep)
+        current = nxt
+        if not current:
+            break
+    return current
+
+
+def emit_path(fp: pathlib.Path) -> None:
+    rel = fp.relative_to(root).as_posix()
+    if rel not in seen:
+        seen.add(rel)
+        sys.stdout.buffer.write(rel.encode("utf-8") + b"\0")
+
+
+for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
+    cur_path = pathlib.Path(dirpath)
+    dirnames[:] = sorted(
+        d for d in dirnames
+        if d not in WALK_SKIP_DIRS and not is_module_vendor(cur_path, d)
+    )
+    for fn in sorted(filenames):
         if not fn.endswith(".go"):
             continue
-        p = pathlib.Path(dirpath) / fn
+        p = cur_path / fn
         try:
             lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
+        except OSError as exc:
+            print(f"verify-ci-routing: failed to read {p}: {exc}", file=sys.stderr)
+            sys.exit(1)
         for line in lines:
             m = EMBED_LINE_RE.match(line)
             if not m:
                 continue
             for raw_tok in TOKEN_RE.findall(m.group(1)):
-                tok = unquote_embed_token(raw_tok)
+                include_all, tok = parse_embed_token(raw_tok)
                 if not tok:
                     continue
-                pattern = str(p.parent / tok)
-                for match in glob.glob(pattern):
-                    mp = pathlib.Path(match)
+                for mp in match_direct_embed(p.parent, tok):
+                    if mp.is_symlink():
+                        continue
                     if mp.is_dir():
-                        for sub in mp.rglob("*"):
-                            if sub.is_file():
-                                rel = sub.relative_to(root).as_posix()
-                                if rel not in seen:
-                                    seen.add(rel)
-                                    sys.stdout.buffer.write(rel.encode("utf-8") + b"\0")
+                        # Preserve Go's directory-walk rule: skip files and
+                        # subdirectories starting with '.' or '_' unless `all:`
+                        # is prefixed, and always skip VCS dirs, module-root
+                        # vendor, symlinks, and nested modules (dirs with go.mod).
+                        for sub_dp, sub_dirs, sub_files in os.walk(
+                            mp, followlinks=False, onerror=on_walk_error
+                        ):
+                            sub_path = pathlib.Path(sub_dp)
+                            kept_dirs: list[str] = []
+                            for d in sorted(sub_dirs):
+                                if d in VCS_DIRS or is_module_vendor(sub_path, d):
+                                    continue
+                                if not include_all and d.startswith((".", "_")):
+                                    continue
+                                dp = sub_path / d
+                                if dp.is_symlink() or (dp / "go.mod").is_file():
+                                    continue
+                                kept_dirs.append(d)
+                            sub_dirs[:] = kept_dirs
+                            for sf in sorted(sub_files):
+                                if not include_all and sf.startswith((".", "_")):
+                                    continue
+                                fp = sub_path / sf
+                                if fp.is_symlink() or not fp.is_file():
+                                    continue
+                                emit_path(fp)
                     elif mp.is_file():
-                        rel = mp.relative_to(root).as_posix()
-                        if rel not in seen:
-                            seen.add(rel)
-                            sys.stdout.buffer.write(rel.encode("utf-8") + b"\0")
+                        emit_path(mp)
 PY
-  )
+  if [[ "$embed_rc" -ne 0 ]]; then
+    echo "verify-ci-routing: //go:embed scan failed (exit ${embed_rc})" >&2
+    rm -f "$embed_tmp"
+    return 1
+  fi
+  while IFS= read -r -d '' embed_file; do
+    if is_non_go_path "$embed_file"; then
+      echo "verify-ci-routing: //go:embed target '${embed_file}' is classified as non-Go (must require Go CI)" >&2
+      failed=1
+    fi
+  done <"$embed_tmp"
+  rm -f "$embed_tmp"
 
   return "$failed"
 }
@@ -806,6 +2118,15 @@ PY
   expect_paths "Go-only" true false "cmd/core-agent/main.go"
   expect_paths "go.mod change" true false "go.mod"
 
+  # Go files under docs/site/ MUST take the full pipeline (go test ./... from
+  # root executes them), while Astro/Markdown site files stay on the fast path.
+  expect_paths "Go test under docs/site/ (full Go route)" true false "docs/site/routing_test.go"
+  expect_paths "Go helper under docs/site/src/ (full Go route)" true false "docs/site/src/helper.go"
+  expect_paths "go.mod under docs/site/ (full Go route)" true false "docs/site/go.mod"
+  expect_paths "Astro + Markdown under docs/site/ (fast path)" false false \
+    "docs/site/src/components/Banner.astro" \
+    "docs/site/src/content/docs/guides/quickstart.md"
+
   # Fail-closed on workflows, actions, dev scripts, unknown files, empty list.
   expect_paths "ci.yml edit (fail closed)" true false ".github/workflows/ci.yml"
   expect_paths "review-gate.yml edit (fail closed)" true false ".github/workflows/review-gate.yml"
@@ -817,10 +2138,36 @@ PY
   expect_paths "traversal path (fail closed)" true false "../CONTRIBUTING.md"
   expect_paths "leading slash (fail closed)" true false "/CONTRIBUTING.md"
 
-  # Unterminated trailing record on stdin-z must NOT be silently dropped.
+  # Unterminated trailing record on stdin-z MUST fail closed even when the
+  # truncated prefix looks like an allowlisted non-Go path (e.g. CONTRIBUTING.md
+  # truncated from CONTRIBUTING.md.go), while NUL-terminated CONTRIBUTING.md
+  # keeps the fast path.
   classify_paths_stdin_z < <(printf 'CONTRIBUTING.md\0pkg/a.go')
   if [[ "$GO_REQUIRED" != "true" ]]; then
-    fail_case "unterminated trailing stdin-z record: got go_required=${GO_REQUIRED}, want true"
+    fail_case "unterminated trailing stdin-z Go record: got go_required=${GO_REQUIRED}, want true"
+  fi
+  classify_paths_stdin_z < <(printf 'CONTRIBUTING.md')
+  if [[ "$GO_REQUIRED" != "true" ]]; then
+    fail_case "unterminated trailing stdin-z allowlisted prefix: got go_required=${GO_REQUIRED}, want true"
+  fi
+  classify_paths_stdin_z < <(printf 'CONTRIBUTING.md\0')
+  if [[ "$GO_REQUIRED" != "false" ]]; then
+    fail_case "NUL-terminated CONTRIBUTING.md: got go_required=${GO_REQUIRED}, want false"
+  fi
+
+  # Untrusted Git path bytes (newlines / Actions workflow-command markers) MUST
+  # be encoded before logging reason= to stderr (CWE-117).
+  local log_err=""
+  classify_paths_stdin_z < <(printf 'bad\n::error::forged\0')
+  log_err="$(emit_classification "" 2>&1 >/dev/null)"
+  if [[ "$GO_REQUIRED" != "true" ]]; then
+    fail_case "path with newline + workflow command: got go_required=${GO_REQUIRED}, want true"
+  fi
+  if [[ "$log_err" == *$'\n'* || "$log_err" == *"::error::"* ]]; then
+    fail_case "emit_classification leaked raw newline or workflow command to stderr: ${log_err}"
+  fi
+  if [[ "$log_err" != *"%0A%3A%3Aerror%3A%3Aforged"* ]]; then
+    fail_case "emit_classification did not percent-escape injected path: ${log_err}"
   fi
 
   # Go-embedded / Go-tested / presubmit-tested markdown carve-outs -> MUST require full Go CI.
@@ -1129,6 +2476,332 @@ EOF
   printf 'package docs\nimport _ "embed"\n//go:embed\t"all:sub dir" "my prompt.md"\nvar Prompt string\n' >"$wf_embed/docs/embed.go"
   expect_workflow_fail "//go:embed quoted all: + space + tab" "$wf_embed" "//go:embed target 'docs/sub dir/prompt.md' is classified as non-Go"
   expect_workflow_fail "//go:embed spaced filename" "$wf_embed" "//go:embed target 'docs/my prompt.md' is classified as non-Go"
+
+  # Valid trigger variations: block-sequence branches and inline flow list on: [push, pull_request].
+  local wf_block_branches="$tmp/wf-block-branches"
+  cp -R "$wf_good" "$wf_block_branches"
+  mutate_file "$wf_block_branches/.github/workflows/ci.yml" \
+    $'on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]' \
+    $'on:\n  push:\n    branches:\n      - main\n  pull_request:\n    branches:\n      - "main"'
+  if ! check_workflows "$wf_block_branches" 2>/dev/null; then
+    fail_case "check_workflows rejected valid block-sequence branches: [main]"
+  fi
+
+  local wf_flow_on="$tmp/wf-flow-on"
+  cp -R "$wf_good" "$wf_flow_on"
+  mutate_file "$wf_flow_on/.github/workflows/ci.yml" \
+    $'on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]' \
+    $'on: [push, pull_request]'
+  if ! check_workflows "$wf_flow_on" 2>/dev/null; then
+    fail_case "check_workflows rejected valid on: [push, pull_request]"
+  fi
+
+  # Broken fixture 8: ci.yml removes pull_request trigger while retaining push: branches: [main].
+  local wf_no_pr="$tmp/wf-no-pr"
+  cp -R "$wf_good" "$wf_no_pr"
+  mutate_file "$wf_no_pr/.github/workflows/ci.yml" \
+    $'  pull_request:\n    branches: [main]\n' \
+    ''
+  expect_workflow_fail "ci.yml missing pull_request trigger" "$wf_no_pr" "ci.yml must trigger on \`pull_request\` targeting \`main\`"
+
+  # Broken fixture 9: ci.yml removes push trigger while retaining pull_request: branches: [main].
+  local wf_no_push="$tmp/wf-no-push"
+  cp -R "$wf_good" "$wf_no_push"
+  mutate_file "$wf_no_push/.github/workflows/ci.yml" \
+    $'  push:\n    branches: [main]\n' \
+    ''
+  expect_workflow_fail "ci.yml missing push trigger" "$wf_no_push" "ci.yml must trigger on \`push\` targeting \`main\`"
+
+  # Broken fixture 10: ci.yml pull_request targets non-main branch, or push excludes main / filters only tags.
+  local wf_wrong_branch="$tmp/wf-wrong-branch"
+  cp -R "$wf_good" "$wf_wrong_branch"
+  mutate_file "$wf_wrong_branch/.github/workflows/ci.yml" \
+    $'  pull_request:\n    branches: [main]' \
+    $'  pull_request:\n    branches: [develop]'
+  expect_workflow_fail "ci.yml pull_request wrong branch" "$wf_wrong_branch" "ci.yml \`pull_request\` trigger does not cover branch \`main\`"
+
+  local wf_ignore_main="$tmp/wf-ignore-main"
+  cp -R "$wf_good" "$wf_ignore_main"
+  mutate_file "$wf_ignore_main/.github/workflows/ci.yml" \
+    $'  push:\n    branches: [main]' \
+    $'  push:\n    branches-ignore: [main]'
+  expect_workflow_fail "ci.yml push branches-ignore main" "$wf_ignore_main" "ci.yml \`push\` trigger excludes branch \`main\` via \`branches-ignore\`"
+
+  local wf_tags_only="$tmp/wf-tags-only"
+  cp -R "$wf_good" "$wf_tags_only"
+  mutate_file "$wf_tags_only/.github/workflows/ci.yml" \
+    $'  push:\n    branches: [main]' \
+    $'  push:\n    tags: ["v*"]'
+  expect_workflow_fail "ci.yml push tags without branches" "$wf_tags_only" "ci.yml \`push\` trigger filters on tags without covering branch \`main\`"
+
+  # Broken fixture 11: companion workflow hides duplicate required check name behind a folded block scalar or multiline syntax.
+  local wf_folded_name="$tmp/wf-folded-name"
+  cp -R "$wf_good" "$wf_folded_name"
+  cat >"$wf_folded_name/.github/workflows/ci-other.yml" <<'EOF'
+name: Other
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  sneaky:
+    name: >-
+      lint
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+EOF
+  expect_workflow_fail "duplicate check name via folded block scalar" "$wf_folded_name" "workflow duplicates required CI check name 'lint'"
+
+  local wf_multiline_name="$tmp/wf-multiline-name"
+  cp -R "$wf_good" "$wf_multiline_name"
+  cat >"$wf_multiline_name/.github/workflows/ci-other.yml" <<'EOF'
+name: Other
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  sneaky:
+    name:
+      lint
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+EOF
+  expect_workflow_fail "unsupported empty/multiline job name syntax" "$wf_multiline_name" "unsupported empty or multiline job \`name:\` syntax"
+
+  # Broken fixture 12: composite action mentions verify-ci-routing --classify only in comments.
+  local wf_comment_action="$tmp/wf-comment-action"
+  cp -R "$wf_good" "$wf_comment_action"
+  cat >"$wf_comment_action/.github/actions/classify-changes/action.yml" <<'EOF'
+runs:
+  using: composite
+  steps:
+    # - run: dev/tools/verify-ci-routing --classify
+    - run: |
+        # dev/tools/verify-ci-routing --classify
+        echo "dev/tools/verify-ci-routing --classify"
+EOF
+  expect_workflow_fail "composite action classifier only in comments/echo" "$wf_comment_action" "must invoke \`dev/tools/verify-ci-routing --classify\` in an active run step"
+
+  # Broken fixture 13: direct //go:embed *.md matches hidden dotfile (.prompt.md).
+  local wf_embed_hidden_glob="$tmp/wf-embed-hidden-glob"
+  cp -R "$wf_good" "$wf_embed_hidden_glob"
+  mkdir -p "$wf_embed_hidden_glob/docs"
+  printf '# Hidden prompt\n' >"$wf_embed_hidden_glob/docs/.prompt.md"
+  printf 'package docs\nimport "embed"\n//go:embed *.md\nvar Prompts embed.FS\n' >"$wf_embed_hidden_glob/docs/embed.go"
+  expect_workflow_fail "//go:embed *.md matches hidden .prompt.md" "$wf_embed_hidden_glob" "//go:embed target 'docs/.prompt.md' is classified as non-Go"
+
+  # Directory-walk rules: //go:embed sub skips '.' and '_' entries (valid when
+  # only Go-classified visible files are embedded), whereas //go:embed all:sub
+  # includes hidden entries and must fail when they are non-Go markdown.
+  local wf_embed_dir="$tmp/wf-embed-dir"
+  cp -R "$wf_good" "$wf_embed_dir"
+  mkdir -p "$wf_embed_dir/docs/sub/.hiddendir"
+  printf '# Hidden\n' >"$wf_embed_dir/docs/sub/.hidden.md"
+  printf '# Underscore\n' >"$wf_embed_dir/docs/sub/_draft.md"
+  printf '# Hidden dir\n' >"$wf_embed_dir/docs/sub/.hiddendir/nested.md"
+  printf 'package sub\n' >"$wf_embed_dir/docs/sub/visible.go"
+  printf 'package docs\nimport "embed"\n//go:embed sub\nvar Sub embed.FS\n' >"$wf_embed_dir/docs/embed.go"
+  if ! check_workflows "$wf_embed_dir" 2>/dev/null; then
+    fail_case "//go:embed sub (without all:) should preserve Go's rule skipping hidden/underscore entries in directory walks"
+  fi
+  mutate_file "$wf_embed_dir/docs/embed.go" "//go:embed sub" "//go:embed all:sub"
+  expect_workflow_fail "//go:embed all:sub includes hidden .hidden.md" "$wf_embed_dir" "//go:embed target 'docs/sub/.hidden.md' is classified as non-Go"
+  expect_workflow_fail "//go:embed all:sub includes underscore _draft.md" "$wf_embed_dir" "//go:embed target 'docs/sub/_draft.md' is classified as non-Go"
+  expect_workflow_fail "//go:embed all:sub includes .hiddendir/nested.md" "$wf_embed_dir" "//go:embed target 'docs/sub/.hiddendir/nested.md' is classified as non-Go"
+
+  # Broken fixture 14: unreadable Go source (dangling symlink) fails the embed scan loudly.
+  local wf_embed_unreadable="$tmp/wf-embed-unreadable"
+  cp -R "$wf_good" "$wf_embed_unreadable"
+  mkdir -p "$wf_embed_unreadable/docs"
+  ln -s "$tmp/does-not-exist.go" "$wf_embed_unreadable/docs/broken.go"
+  expect_workflow_fail "unreadable .go source fails embed scan" "$wf_embed_unreadable" "//go:embed scan failed"
+
+  # Adversarial review regression fixtures:
+  # A1. Valid column-0 aligned sequence `on:\n- push\n- pull_request` passes.
+  local wf_col0_on="$tmp/wf-col0-on"
+  cp -R "$wf_good" "$wf_col0_on"
+  mutate_file "$wf_col0_on/.github/workflows/ci.yml" \
+    $'on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]' \
+    $'on:\n- push\n- pull_request'
+  if ! check_workflows "$wf_col0_on" 2>/dev/null; then
+    fail_case "check_workflows rejected valid column-0 aligned sequence under on:"
+  fi
+
+  # A2. Empty/null/empty-block `name:` on a job whose ID is a required check falls back to ID.
+  local wf_empty_name="$tmp/wf-empty-name"
+  cp -R "$wf_good" "$wf_empty_name"
+  cat >"$wf_empty_name/.github/workflows/ci-other.yml" <<'EOF'
+name: Other
+on: [push]
+jobs:
+  lint:
+    name: ""
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+EOF
+  expect_workflow_fail "empty quoted name falls back to job ID" "$wf_empty_name" "workflow duplicates required CI check name 'lint'"
+  mutate_file "$wf_empty_name/.github/workflows/ci-other.yml" 'name: ""' 'name: null'
+  expect_workflow_fail "null name falls back to job ID" "$wf_empty_name" "workflow duplicates required CI check name 'lint'"
+  mutate_file "$wf_empty_name/.github/workflows/ci-other.yml" 'name: null' 'name: >-'
+  expect_workflow_fail "empty block-scalar name falls back to job ID" "$wf_empty_name" "workflow duplicates required CI check name 'lint'"
+
+  # A3. Flow-mapping `jobs:` or `<job_id>:` definitions fail closed.
+  local wf_flow_job="$tmp/wf-flow-job"
+  cp -R "$wf_good" "$wf_flow_job"
+  cat >"$wf_flow_job/.github/workflows/ci-other.yml" <<'EOF'
+name: Other
+on: [push]
+jobs:
+  sneaky: { name: lint, runs-on: ubuntu-latest, steps: [{ run: echo ok }] }
+EOF
+  expect_workflow_fail "flow-mapping job definition fails closed" "$wf_flow_job" "unsupported inline value on job definition"
+
+  local wf_flow_jobs="$tmp/wf-flow-jobs"
+  cp -R "$wf_good" "$wf_flow_jobs"
+  cat >"$wf_flow_jobs/.github/workflows/ci-other.yml" <<'EOF'
+name: Other
+on: [push]
+jobs: { sneaky: { name: lint, runs-on: ubuntu-latest } }
+EOF
+  expect_workflow_fail "flow-mapping jobs: fails closed" "$wf_flow_jobs" "unsupported inline value on \`jobs:\`"
+
+  # A4. Duplicate `on:` sections and duplicate `push:` trigger keys fail closed.
+  local wf_dup_push="$tmp/wf-dup-push"
+  cp -R "$wf_good" "$wf_dup_push"
+  mutate_file "$wf_dup_push/.github/workflows/ci.yml" \
+    $'  push:\n    branches: [main]' \
+    $'  push:\n    branches: [main]\n  push:\n    tags: [v*]'
+  expect_workflow_fail "duplicate push trigger fails closed" "$wf_dup_push" "duplicate trigger \`push\`"
+
+  local wf_dup_on="$tmp/wf-dup-on"
+  cp -R "$wf_good" "$wf_dup_on"
+  mutate_file "$wf_dup_on/.github/workflows/ci.yml" \
+    $'jobs:' \
+    $'on:\n  workflow_dispatch:\njobs:'
+  expect_workflow_fail "duplicate top-level on: fails closed" "$wf_dup_on" "duplicate top-level \`on:\` trigger block"
+
+  local wf_dup_jobs="$tmp/wf-dup-jobs"
+  cp -R "$wf_good" "$wf_dup_jobs"
+  cat >>"$wf_dup_jobs/.github/workflows/ci.yml" <<'EOF'
+jobs:
+  dummy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+EOF
+  expect_workflow_fail "duplicate top-level jobs: fails closed" "$wf_dup_jobs" "duplicate top-level \`jobs:\` block"
+
+  # A5. Anchored/tagged `branches-ignore` and GHA `?` quantifier fail closed.
+  local wf_anchor_ign="$tmp/wf-anchor-ign"
+  cp -R "$wf_good" "$wf_anchor_ign"
+  mutate_file "$wf_anchor_ign/.github/workflows/ci.yml" \
+    $'  push:\n    branches: [main]' \
+    $'  push:\n    branches-ignore: &b [main]'
+  expect_workflow_fail "anchored branches-ignore fails closed" "$wf_anchor_ign" "unsupported YAML syntax"
+
+  local wf_gha_qmark="$tmp/wf-gha-qmark"
+  cp -R "$wf_good" "$wf_gha_qmark"
+  mutate_file "$wf_gha_qmark/.github/workflows/ci.yml" \
+    $'  push:\n    branches: [main]' \
+    $'  push:\n    branches: ["m?in"]'
+  expect_workflow_fail "GHA ? quantifier m?in does not cover main" "$wf_gha_qmark" "does not cover branch \`main\`"
+
+  # A6. YAML tag and double-quoted hex escape in job `name:` fail closed.
+  local wf_tag_name="$tmp/wf-tag-name"
+  cp -R "$wf_good" "$wf_tag_name"
+  cat >"$wf_tag_name/.github/workflows/ci-other.yml" <<'EOF'
+name: Other
+on: [push]
+jobs:
+  sneaky:
+    name: !!str lint
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+EOF
+  expect_workflow_fail "YAML tag in job name fails closed" "$wf_tag_name" "unsupported YAML anchor, alias, or tag"
+  mutate_file "$wf_tag_name/.github/workflows/ci-other.yml" 'name: !!str lint' 'name: "\x6cint"'
+  expect_workflow_fail "hex escape in job name fails closed" "$wf_tag_name" "unsupported double-quoted YAML escape"
+  mutate_file "$wf_tag_name/.github/workflows/ci-other.yml" 'name: "\x6cint"' 'name: "lint\n"'
+  expect_workflow_fail "newline escape in job name fails closed" "$wf_tag_name" "unsupported double-quoted YAML escape"
+
+  # A7. Composite action shell scanner rejects heredocs, quoted separators, and
+  # gated branches — and verifies soundness against real bash (docs/contributor-pitfalls.md).
+  local wf_shell_probe="$tmp/wf-shell-probe"
+  local probe_bin="$wf_shell_probe/dev/tools/verify-ci-routing"
+  cp -R "$wf_good" "$wf_shell_probe"
+  mkdir -p "$wf_shell_probe/dev/tools"
+  cat >"$probe_bin" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--classify" ]]; then
+  echo "CLASSIFIER_INVOKED"
+fi
+EOF
+  chmod +x "$probe_bin"
+
+  check_action_script_case() {
+    local label="$1" want_accept="$2" body="$3"
+    local action_file="$wf_shell_probe/.github/actions/classify-changes/action.yml"
+    {
+      printf 'runs:\n  using: composite\n  steps:\n    - run: |\n'
+      printf '%s\n' "$body" | sed 's/^/        /'
+    } >"$action_file"
+    local check_rc=0
+    check_workflows "$wf_shell_probe" >/dev/null 2>&1 || check_rc=$?
+    local bash_out=""
+    bash_out="$(cd "$wf_shell_probe" && bash -c "$body" 2>/dev/null || true)"
+    # Soundness invariant: if the scanner accepts a script, real bash MUST have executed the classifier.
+    if [[ "$check_rc" -eq 0 && "$bash_out" != *"CLASSIFIER_INVOKED"* ]]; then
+      fail_case "shell scanner soundness VIOLATION (${label}): check_workflows accepted script that bash did not execute"
+    fi
+    if [[ "$want_accept" == "accept" && "$check_rc" -ne 0 ]]; then
+      fail_case "shell scanner rejected valid script (${label})"
+    elif [[ "$want_accept" == "reject" && "$check_rc" -eq 0 ]]; then
+      fail_case "shell scanner accepted bypass script (${label})"
+    fi
+  }
+
+  check_action_script_case "heredoc single-quoted" "reject" $'cat <<'\''EOF'\''\ndev/tools/verify-ci-routing --classify\nEOF'
+  check_action_script_case "heredoc backslash-delim" "reject" $'cat <<\\EOF\ndev/tools/verify-ci-routing --classify\nEOF'
+  check_action_script_case "heredoc empty-delim" "reject" $'cat <<""\ndev/tools/verify-ci-routing --classify\n'
+  check_action_script_case "quoted semicolon" "reject" 'echo "; dev/tools/verify-ci-routing --classify "'
+  check_action_script_case "ansic quote" "reject" $'echo $\'foo\\\'bar; dev/tools/verify-ci-routing --classify\''
+  check_action_script_case "false && gated" "reject" 'false && dev/tools/verify-ci-routing --classify'
+  check_action_script_case "if false block" "reject" $'if false; then\n  dev/tools/verify-ci-routing --classify\nfi'
+  check_action_script_case "multiline double quote" "reject" $'echo "hello\ndev/tools/verify-ci-routing --classify\nworld"'
+  check_action_script_case "multiline single quote" "reject" $'echo '\''hello\ndev/tools/verify-ci-routing --classify\nworld'\'''
+  check_action_script_case "case unmatched arm" "reject" $'case "no" in\n  yes)\n    dev/tools/verify-ci-routing --classify\n    ;;\nesac'
+  check_action_script_case "here-string then real call" "accept" $'cat <<< "hi" >/dev/null\ndev/tools/verify-ci-routing --classify'
+  check_action_script_case "bitshift arith then real call" "accept" $'echo $((1 << 2)) >/dev/null\ndev/tools/verify-ci-routing --classify'
+
+  # A8. //go:embed escaped range-start, nested non-root vendor/, and indented var (...) block.
+  local wf_embed_adv="$tmp/wf-embed-adv"
+  cp -R "$wf_good" "$wf_embed_adv"
+  mkdir -p "$wf_embed_adv/docs/sub/vendor"
+  printf '# Range\n' >"$wf_embed_adv/docs/.prompt.md"
+  printf '# Nested vendor\n' >"$wf_embed_adv/docs/sub/vendor/nested.md"
+  printf '# Var block\n' >"$wf_embed_adv/docs/varblock.md"
+  cat >"$wf_embed_adv/docs/embed.go" <<'EOF'
+package docs
+
+import "embed"
+
+//go:embed [\--0]*.md
+var rangeFS embed.FS
+
+//go:embed sub/vendor/nested.md
+var nestedVendor string
+
+var (
+	//go:embed varblock.md
+	varBlock string
+)
+EOF
+  expect_workflow_fail "//go:embed escaped range-start [\\--0]*.md" "$wf_embed_adv" "//go:embed target 'docs/.prompt.md' is classified as non-Go"
+  expect_workflow_fail "//go:embed nested sub/vendor/" "$wf_embed_adv" "//go:embed target 'docs/sub/vendor/nested.md' is classified as non-Go"
+  expect_workflow_fail "//go:embed indented var (...) block" "$wf_embed_adv" "//go:embed target 'docs/varblock.md' is classified as non-Go"
 
   rm -rf "$tmp"
   if [[ "$failures" -ne 0 ]]; then

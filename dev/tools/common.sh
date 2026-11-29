@@ -171,18 +171,21 @@ run_step() {
 # when they are not gitignored.
 #
 # Exits 0 without running <cmd> when no .go files exist, chunks arguments via
-# xargs -0 to respect ARG_MAX and preserve special characters, skips deleted
-# tracked files and symlinks, and fails loudly if git ls-files or <cmd> fails.
+# xargs -0 to respect ARG_MAX and preserve special characters, clears ambient
+# Git pathspec/repo overrides, skips deleted tracked files, symlinks, and
+# paths traversing symlinked ancestor directories, and fails loudly if
+# git ls-files or <cmd> fails.
 run_on_go_files() {
   (
     set -euo pipefail
     cd -- "$(repo_root)" || exit $?
-    local tmp="" filtered="" f prev="" count=0
+    local tmp="" filtered="" f prev="" dir="" has_symlink_parent=0 count=0
     trap '[[ -n "$tmp" ]] && rm -f "$tmp"; [[ -n "$filtered" ]] && rm -f "$filtered"' EXIT
     tmp="$(mktemp)" || exit $?
     filtered="$(mktemp)" || exit $?
 
-    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_CEILING_DIRECTORIES
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_CEILING_DIRECTORIES \
+      GIT_LITERAL_PATHSPECS GIT_NOGLOB_PATHSPECS GIT_GLOB_PATHSPECS GIT_ICASE_PATHSPECS
     git ls-files -z --cached --others --exclude-standard -- '*.go' > "$tmp" || exit $?
 
     while IFS= read -r -d '' f; do
@@ -191,11 +194,30 @@ run_on_go_files() {
         continue
       fi
       prev="$f"
-      # Skip deleted-on-disk tracked files, directories, and symlinks.
-      if [[ -f "$f" && ! -L "$f" ]]; then
-        printf '%s\0' "$f"
-        count=$((count + 1))
+      # Skip deleted-on-disk tracked files, directories, and leaf symlinks.
+      if [[ ! -f "$f" || -L "$f" ]]; then
+        continue
       fi
+      # Reject paths where any ancestor directory component inside the repo
+      # is a symlink (e.g. a tracked dir replaced with a symlink into another
+      # worktree, which --cached still lists and -f follows).
+      dir="$f"
+      has_symlink_parent=0
+      while [[ "$dir" == */* ]]; do
+        dir="${dir%/*}"
+        if [[ -z "$dir" ]]; then
+          break
+        fi
+        if [[ -L "$dir" ]]; then
+          has_symlink_parent=1
+          break
+        fi
+      done
+      if [[ "$has_symlink_parent" -ne 0 ]]; then
+        continue
+      fi
+      printf '%s\0' "$f"
+      count=$((count + 1))
     done < "$tmp" > "$filtered"
 
     if [[ "$count" -eq 0 ]]; then

@@ -904,7 +904,16 @@ func TestAwaitResultWithRelease_ReusedNamePreservesOtherHandleAlerts(t *testing.
 		defer mgr.Close()
 
 		// Handle passed takeSyncClaim (syncPassed) with Done still open,
-		// about to push its terminal alert and close Done.
+		// about to push its terminal alert and close Done. Use a context
+		// whose Done() signals once awaitResultWithRelease enters select,
+		// deterministically keeping h.Done() open past claimSync.
+		enteredSelect := make(chan struct{})
+		var selectOnce sync.Once
+		waitCtx := &selectCheckpointCtx{
+			Context: context.Background(),
+			onDone:  func() { selectOnce.Do(func() { close(enteredSelect) }) },
+		}
+
 		done := make(chan struct{})
 		h := &Handle{
 			Name:   "check",
@@ -914,13 +923,13 @@ func TestAwaitResultWithRelease_ReusedNamePreservesOtherHandleAlerts(t *testing.
 			sync:   syncPassed,
 		}
 		go func() {
-			time.Sleep(15 * time.Millisecond)
+			<-enteredSelect
 			mgr.pushTerminalAlert(h, Alert{From: "check", Kind: "completed", Text: "fast", Timestamp: time.Now()})
 			close(done)
 		}()
 
 		beforeWaitCalled := false
-		res := mgr.awaitResultWithRelease(context.Background(), h, func() {
+		res := mgr.awaitResultWithRelease(waitCtx, h, func() {
 			beforeWaitCalled = true
 		})
 		if res.Status != "completed" {
@@ -931,6 +940,31 @@ func TestAwaitResultWithRelease_ReusedNamePreservesOtherHandleAlerts(t *testing.
 		}
 		if rem := drainAll(mgr); len(rem) != 0 {
 			t.Fatalf("expected terminal alert reclaimed, got %+v", rem)
+		}
+	})
+
+	t.Run("handle_without_terminal_alert_reclaims_nothing", func(t *testing.T) {
+		t.Parallel()
+		mgr, _ := newFakeManager(t)
+		newTestParent(t, mgr)
+		defer mgr.Close()
+
+		// h1 never pushed a terminal alert (e.g. shouldAlert was false);
+		// h2 reused the name and pushed its own alert. Reclaiming h1 must
+		// NOT evict h2's alert.
+		h1Done := make(chan struct{})
+		close(h1Done)
+		h1 := &Handle{Name: "check", Branch: "bg.check", status: StatusCompleted, done: h1Done}
+		h2Done := make(chan struct{})
+		close(h2Done)
+		h2 := &Handle{Name: "check", Branch: "bg.check", status: StatusCompleted, done: h2Done}
+
+		mgr.pushTerminalAlert(h2, Alert{From: "check", Kind: "completed", Text: "h2-done", Timestamp: time.Now()})
+		mgr.reclaimTerminalAlert(h1)
+
+		rem := drainAll(mgr)
+		if len(rem) != 1 || rem[0].Text != "h2-done" {
+			t.Fatalf("remaining alerts = %+v, want [h2-done] preserved when h1 never pushed an alert", rem)
 		}
 	})
 
@@ -997,6 +1031,18 @@ func TestAwaitResultWithRelease_ReusedNamePreservesOtherHandleAlerts(t *testing.
 			t.Errorf("rem[1] = %+v, want h2-done terminal alert", rem[1])
 		}
 	})
+}
+
+type selectCheckpointCtx struct {
+	context.Context
+	onDone func()
+}
+
+func (c *selectCheckpointCtx) Done() <-chan struct{} {
+	if c.onDone != nil {
+		c.onDone()
+	}
+	return c.Context.Done()
 }
 
 type lockProbingRemoteSpawner struct {

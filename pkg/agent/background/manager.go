@@ -1061,21 +1061,21 @@ func (m *Manager) pushTerminalAlert(h *Handle, a Alert) {
 	m.pushAlert(a)
 }
 
-// reclaimTerminalAlert removes h's already-enqueued terminal alert
-// ("completed" | "failed" | "stopped" | "deferred") from m.alerts while
-// preserving intermediate "alert" messages, alerts from other
-// subagents, and terminal alerts belonging to earlier or later handles
-// that reused the same name (#1551, #1563).
+// reclaimTerminalAlert removes h's already-enqueued terminal alert from
+// m.alerts while preserving intermediate "alert" messages, alerts from
+// other subagents, and terminal alerts belonging to earlier or later
+// handles that reused the same name (#1551, #1563). A handle that never
+// pushed a terminal alert (e.g. shouldAlert was false) reclaims nothing.
 func (m *Manager) reclaimTerminalAlert(h *Handle) {
-	if m == nil || h == nil || h.Name == "" {
+	if m == nil || h == nil {
 		return
 	}
 	h.mu.Lock()
-	var target Alert
-	hasTarget := h.terminalAlert != nil
-	if hasTarget {
-		target = *h.terminalAlert
+	if h.terminalAlert == nil {
+		h.mu.Unlock()
+		return
 	}
+	target := *h.terminalAlert
 	h.mu.Unlock()
 
 	m.mu.Lock()
@@ -1090,19 +1090,10 @@ drain:
 			break drain
 		}
 	}
-	// Search newest-to-oldest: match h's exact recorded terminal alert
-	// when available; otherwise (synthetic test handles without
-	// pushTerminalAlert) drop the newest matching terminal alert for
-	// h.Name so an older unread alert is not silently evicted.
 	dropIdx := -1
 	for i := len(all) - 1; i >= 0; i-- {
 		a := all[i]
-		if hasTarget {
-			if a.From == target.From && a.Kind == target.Kind && a.Text == target.Text && a.Timestamp.Equal(target.Timestamp) {
-				dropIdx = i
-				break
-			}
-		} else if a.From == h.Name && a.Kind != "" && a.Kind != "alert" {
+		if a.From == target.From && a.Kind == target.Kind && a.Text == target.Text && a.Timestamp.Equal(target.Timestamp) {
 			dropIdx = i
 			break
 		}

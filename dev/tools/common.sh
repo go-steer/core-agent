@@ -23,14 +23,24 @@
 #   resolve_toolchain  — the Go version go.mod pins us to (e.g. 1.26.6)
 #   ensure_tool        — go install <pkg>@<ver> if the binary isn't on PATH
 #   run_step           — run a command + print a "▸ name" header (for ci aggregator)
+#   run_on_go_files    — run a formatter over this worktree's existing .go files
 #
 # Sourcing this also exports GOTOOLCHAIN, pinning every go command these
 # scripts run to the toolchain go.mod names. See pin_toolchain below.
 
 set -euo pipefail
 
+# Capture common.sh's own physical directory once, at source time, before the
+# caller runs `cd "$(repo_root)"` (or any other `cd`). Leaving ${BASH_SOURCE[0]}
+# unresolved until repo_root() is called breaks any relative-path invocation
+# from outside the repo root on the second call — in a git worktree nested
+# under the main checkout, the relative path can even walk up into the main
+# checkout and answer with the wrong repo (#1276).
+_COMMON_SH_DIR="$(unset CDPATH; cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+_REPO_ROOT="$(unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_CEILING_DIRECTORIES; git -C "${_COMMON_SH_DIR}" rev-parse --show-toplevel)"
+
 repo_root() {
-  git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel
+  printf '%s\n' "${_REPO_ROOT}"
 }
 
 # resolve_toolchain — print the Go toolchain version go.mod pins us to,
@@ -146,4 +156,51 @@ run_step() {
   local label="$1"; shift
   printf '\n\033[1m▸ %s\033[0m\n' "$label"
   "$@"
+}
+
+# run_on_go_files <cmd> [args...]
+#
+# Runs `<cmd> [args...] -- <file1> <file2> ...` over every existing regular
+# .go file belonging to the current worktree (git-tracked plus untracked
+# non-ignored files).
+#
+# Walking the filesystem with `.` descends into nested git worktrees (such as
+# .worktrees/* and .claude/worktrees/*), multiplying format time and letting
+# fix-go-format rewrite other branches' files (#1160). `git ls-files` respects
+# .gitignore and stops at nested git repositories (worktrees/submodules) even
+# when they are not gitignored.
+#
+# Exits 0 without running <cmd> when no .go files exist, chunks arguments via
+# xargs -0 to respect ARG_MAX and preserve special characters, skips deleted
+# tracked files and symlinks, and fails loudly if git ls-files or <cmd> fails.
+run_on_go_files() {
+  (
+    set -euo pipefail
+    cd -- "$(repo_root)" || exit $?
+    local tmp="" filtered="" f prev="" count=0
+    trap '[[ -n "$tmp" ]] && rm -f "$tmp"; [[ -n "$filtered" ]] && rm -f "$filtered"' EXIT
+    tmp="$(mktemp)" || exit $?
+    filtered="$(mktemp)" || exit $?
+
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_CEILING_DIRECTORIES
+    git ls-files -z --cached --others --exclude-standard -- '*.go' > "$tmp" || exit $?
+
+    while IFS= read -r -d '' f; do
+      # Deduplicate consecutive entries (e.g. unmerged conflict stages 1/2/3).
+      if [[ "$f" == "$prev" ]]; then
+        continue
+      fi
+      prev="$f"
+      # Skip deleted-on-disk tracked files, directories, and symlinks.
+      if [[ -f "$f" && ! -L "$f" ]]; then
+        printf '%s\0' "$f"
+        count=$((count + 1))
+      fi
+    done < "$tmp" > "$filtered"
+
+    if [[ "$count" -eq 0 ]]; then
+      exit 0
+    fi
+    xargs -0 "$@" -- < "$filtered"
+  )
 }

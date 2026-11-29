@@ -13,7 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Reformat all Go source: gofmt -s + goimports (with local-prefix grouping).
+# Reformat all Go source in this worktree: gofmt -s + goimports (with
+# local-prefix grouping). Scopes to git-tracked and untracked non-ignored
+# .go files via run_on_go_files so nested worktrees (such as .worktrees/*
+# and .claude/worktrees/*) are never modified (#1160).
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 cd "$(repo_root)"
@@ -22,5 +25,5 @@ ensure_tool goimports golang.org/x/tools/cmd/goimports@latest
 
 # gofmt is part of the toolchain; goimports adds import grouping.
 # Both are idempotent.
-gofmt -s -w .
-goimports -w -local github.com/go-steer/core-agent .
+run_on_go_files gofmt -s -w
+run_on_go_files goimports -w -local github.com/go-steer/core-agent

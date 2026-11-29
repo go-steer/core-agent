@@ -108,17 +108,7 @@ func globalArg(t *testing.T, ins []instruction, name string) string {
 // built on the wrong Go.
 func resolvedToolchain(t *testing.T) string {
 	t.Helper()
-	//
-	// The path must be absolute. common.sh re-derives the repo root from
-	// its own relative dirname after the script has already cd'd to the
-	// root, so a relative path resolves against the wrong directory. In
-	// a git worktree under .claude/worktrees/ that wrong directory is the
-	// main checkout, whose go.mod answered silently, which is how this
-	// went unnoticed until the sweep ran inside the soak image.
-	script, err := filepath.Abs(filepath.Join(repoRoot, "dev", "tools", "verify-go-toolchain"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	script := filepath.Join(repoRoot, "dev", "tools", "verify-go-toolchain")
 	var stderr strings.Builder
 	cmd := exec.Command("bash", script, "--print")
 	cmd.Stderr = &stderr

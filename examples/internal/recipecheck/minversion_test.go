@@ -407,20 +407,29 @@ func TestReleasedVersionsSkipsHeadingsItCannotParse(t *testing.T) {
 // script that writes what it parses.
 //
 // ReleasedVersions recovers folded pre-release tags out of the trailer
-// cut-ga-tag.sh emits. That is a contract between two files that have no
-// other reason to agree, and the failure mode if they stop agreeing is
-// silent: the check just forgets that 2.9.0-dev.1 was ever released and
-// starts calling every recipe's pin unpublished. Asserting the literal
-// makes a reword over there a red build over here.
+// cut-ga-tag.sh (via dev/release/fold-fragments.py) emits. That is a
+// contract between two files that have no other reason to agree, and the
+// failure mode if they stop agreeing is silent: the check just forgets
+// that 2.9.0-dev.1 was ever released and starts calling every recipe's
+// pin unpublished. Asserting the literal makes a reword over there a red
+// build over here.
 func TestFoldTrailerMatchesReleaseScript(t *testing.T) {
 	t.Parallel()
 	script := filepath.Join("..", "..", "..", "dev", "release", "cut-ga-tag.sh")
-	body, err := os.ReadFile(script)
+	scriptBody, err := os.ReadFile(script)
 	if err != nil {
 		t.Fatalf("read %s: %v", script, err)
 	}
+	if !strings.Contains(string(scriptBody), "fold-fragments.py") || !strings.Contains(string(scriptBody), "fold-ga") {
+		t.Fatalf("dev/release/cut-ga-tag.sh no longer delegates to fold-fragments.py fold-ga")
+	}
+	helper := filepath.Join("..", "..", "..", "dev", "release", "fold-fragments.py")
+	body, err := os.ReadFile(helper)
+	if err != nil {
+		t.Fatalf("read %s: %v", helper, err)
+	}
 	if !strings.Contains(string(body), recipecheck.FoldTrailerPrefix) {
-		t.Fatalf("dev/release/cut-ga-tag.sh no longer writes %q.\n\n"+
+		t.Fatalf("dev/release/fold-fragments.py no longer writes %q.\n\n"+
 			"ReleasedVersions parses that trailer to remember the pre-release tags the fold\n"+
 			"deletes. If the wording changed, update foldTrailerPrefix in minversion.go to\n"+
 			"match; if the trailer went away entirely, every folded dev tag is now invisible\n"+

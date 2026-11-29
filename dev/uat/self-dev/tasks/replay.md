@@ -18,4 +18,6 @@ GitHub, and here they change:
   the PR title and body applies to that file. It is gitignored, so leave
   it uncommitted. Your terminal state is the pushed branch plus that
   file.
-- **The CHANGELOG** still cites the issue by its number.
+- **The changelog entry** still cites the issue by its number; follow the
+  clone's own `AGENTS.md` (`CHANGELOG.md` on pre-`changelog.d/` bases, or
+  `changelog.d/` on newer ones).

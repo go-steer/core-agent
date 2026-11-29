@@ -5,7 +5,7 @@ description: Land a stack of dependent PRs in core-agent without closing the dow
 
 # Stacked PR order
 
-When `feat/B` depends on `feat/A`, base PR B on branch A. Three things go
+When `feat/B` depends on `feat/A`, base PR B on branch A. Two things go
 wrong, in this order of likelihood.
 
 ## 1. Retarget downstream PRs to `main` BEFORE merging the parent
@@ -54,11 +54,12 @@ preceding `git fetch` disarms it** — it compares against the remote-tracking
 ref the fetch just updated, so it will happily overwrite someone else's push.
 Use the explicit form: `--force-with-lease=<ref>:<sha>`.
 
-## 3. The CHANGELOG duplication
+## 3. Changelog fragments (no `CHANGELOG.md` conflicts)
 
-A base-update on a branch stacked on a release-promotion PR duplicates the
-version heading with no conflict. See the `changelog-bullet` skill — it is
-the same hazard and the check is `git diff <base>...HEAD -- CHANGELOG.md`.
+Feature and fix PRs add per-PR files under `changelog.d/` rather than editing
+`CHANGELOG.md` (#1619), so stacked branches no longer collide on
+`CHANGELOG.md` or duplicate release headings (#993). Keep each stacked PR's
+fragment in its own `changelog.d/<issue>[-<slug>].<kind>.md` file.
 
 ## Reading merge state
 

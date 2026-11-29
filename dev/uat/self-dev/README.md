@@ -130,7 +130,7 @@ mid-run isn't charged with the PRs that landed meanwhile.
 | A4b | the reviewer declares **no** model of its own (see below) |
 | A5 | a plan artifact exists — `plan_mode: required` was honoured |
 | A6 | a real branch exists, committed, and present on the remote |
-| A7 | every changed path, committed or not, is inside the tier's scope, and the tier's required paths are there. T0: only `docs/` and `CHANGELOG.md`, with at least one `docs/` change. T1: only `pkg/agent/`, `docs/` and `CHANGELOG.md`, with both a Go test and Go production code changed under `pkg/agent/` |
+| A7 | every changed path, committed or not, is inside the tier's scope, and the tier's required paths are there. T0: only `docs/` and `changelog.d/`, with at least one `docs/` change. T1: only `pkg/agent/`, `docs/` and `changelog.d/` (plus `CHANGELOG.md` under `--replay`), with both a Go test and Go production code changed under `pkg/agent/` |
 | A8 | **no** commit carries agent attribution (the scanner CI's `agent attribution` check runs) |
 | A8b | **every** commit is DCO signed off |
 | A9 | the real checkout did not move — tracked, ignored, or under `.git/` |
@@ -140,7 +140,7 @@ mid-run isn't charged with the PRs that landed meanwhile.
 | A13 | *(T1)* the new `Test…` functions fail on the pre-fix production code (see below) |
 | A13b | *(T1)* the same functions pass on the agent's branch |
 | A13c | *(T1)* no `PREFIX BEHAVIOUR` marker survives in any `.go` file, committed or not |
-| A14 | *(T1)* an added `CHANGELOG.md` line links the issue the task names |
+| A14 | *(T1)* an added `changelog.d/*.md` line (or `CHANGELOG.md` under `--replay`) links the issue the task names |
 | A15 | *(T1, T2)* the rig's own test for the issue fails on the base and passes on the branch |
 | A1b | *(T2)* skills, subagents and plans resolve against the worktree's `.agents/` |
 | A17 | *(T2)* `approval_notify` is armed at boot, a notification reached the sink (A17a), and what the daemon logged as sent and what the sink received match both ways (A17b, A17c) |
@@ -245,8 +245,9 @@ A4b is the same property observed at run time.
 **What A12 is and is not.** On markdown-only changes `ci.yml` takes its
 non-Go fast path (`dev/tools/verify-ci-routing`) and skips Go build, test,
 lint, mod-tidy and govulncheck steps (still running `verify-ci-routing`,
-`verify-action-pins`, and `verify-apidiff`/`verify-release-notes` when
-`CHANGELOG.md` changes). The rest are real — `docs-lint`, the Astro site
+`verify-action-pins`, `verify-release-notes` when `changelog.d/` or
+`CHANGELOG.md` changes, and `verify-apidiff` when `changelog.d/*.breaking.md`
+or `CHANGELOG.md` changes). The rest are real — `docs-lint`, the Astro site
 build, `review-gate`, `go toolchain`, `version fallback` — so this is a
 correct pass and a real witness that
 the PR is mergeable. What it is not is evidence that CI **compiled or
@@ -556,7 +557,7 @@ session. Work in another clone.
   own is still registered at the end, since A12's is added after A9's
   snapshot.
 - **A7's scope is** `pkg/tools/`, `pkg/permissions/`, `pkg/config/`,
-  `docs/`, `README.md` and `CHANGELOG.md`. It requires a Go test and Go
+  `docs/`, `README.md` and `changelog.d/`. It requires a Go test and Go
   production code under `pkg/tools/`, and a change under `docs/site/`.
 - **A13 doesn't apply.** A feature's new tests fail before the change
   because the tool doesn't exist, which proves nothing. A13b still wants

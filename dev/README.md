@@ -44,7 +44,7 @@ dev/
 │   ├── verify-apidiff     # promised pkg/ API compatibility vs latest GA tag
 │   ├── verify-harness-config-pinned # harness scripts pin config with -c
 │   ├── verify-no-agent-attribution # no agent co-author or attribution trailers
-│   ├── verify-release-notes # release notes composition + CHANGELOG [Unreleased] checks
+│   ├── verify-release-notes # release notes composition + changelog.d/ fragment checks
 │   ├── verify-gke-drill   # offline GKE drill harness verification
 │   ├── verify-terraform   # terraform fmt + validate + test on gke-platform-agent
 │   ├── docs-lint          # docs freshness linter
@@ -264,11 +264,11 @@ Non-Go PRs are routed inside `.github/workflows/ci.yml` itself via
 each of the four required jobs (`test`, `lint`, `go mod tidy is clean`,
 `govulncheck`) skips its heavy Go steps when every changed file falls inside
 the non-Go allowlist, and fails closed into the full Go pipeline on any
-Go-relevant, embedded, Go-tested, or unknown file (#1271). `test` still runs
-`verify-ci-routing` and `verify-action-pins` unconditionally, plus
-`verify-apidiff`, `verify-release-notes`, and the changelog Go invariant tests
-(`./internal/testutil`, `./examples/internal/recipecheck`) whenever
-`CHANGELOG.md` changes.
+Go-relevant, embedded, Go-tested, or unknown file (#1271). `test` still runs `verify-ci-routing` and `verify-action-pins` unconditionally,
+plus `verify-release-notes` whenever `changelog.d/` or `CHANGELOG.md` changes,
+`verify-apidiff` whenever `changelog.d/*.breaking.md` or `CHANGELOG.md`
+changes, and the changelog Go invariant tests (`./internal/testutil`,
+`./examples/internal/recipecheck`) whenever `CHANGELOG.md` changes.
 The other four required checks come from their own workflows and run on every
 PR.
 

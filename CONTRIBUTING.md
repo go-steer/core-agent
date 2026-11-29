@@ -21,13 +21,13 @@ For substantive features, sketch the scope in the issue upfront — design decis
 ### Workflow
 
 1. Fork and create a short-lived feature branch off `main` (e.g. `feat/m3-subagents`, `fix/mcp-leak`, `docs/install-snippet`).
-2. Make your change. Keep the diff focused; unrelated cleanup belongs in a separate PR.
+2. Make your change. Keep the diff focused; unrelated cleanup belongs in a separate PR. For user-visible changes, add a single-line fragment under [`changelog.d/`](./changelog.d/README.md) (`changelog.d/<issue>[-<slug>].<kind>.md`) instead of editing `CHANGELOG.md`.
 3. Run the full local CI before pushing:
    ```bash
    dev/tools/ci
    ```
    This is the same script that runs in GitHub Actions — green locally means green remotely. See [`dev/README.md`](./dev/README.md) for the full layout and how to add new checks.
-4. Open the PR against `main`. CI runs on the PR, and branch protection's required checks gate the merge. List them with `gh api repos/go-steer/core-agent/branches/main/protection/required_status_checks --jq '.contexts[]'`. On a non-Go PR, `ci.yml` classifies the diff in-job via `dev/tools/verify-ci-routing` and skips the heavy Go build/test/lint/vuln steps (while still running CI routing, action-pin, and `CHANGELOG.md` checks); any Go-relevant file runs the full Go pipeline. The other required checks run in their own workflows on every PR.
+4. Open the PR against `main`. CI runs on the PR, and branch protection's required checks gate the merge. List them with `gh api repos/go-steer/core-agent/branches/main/protection/required_status_checks --jq '.contexts[]'`. On a non-Go PR, `ci.yml` classifies the diff in-job via `dev/tools/verify-ci-routing` and skips the heavy Go build/test/lint/vuln steps (while still running CI routing, action-pin, `verify-release-notes` for `changelog.d/` or `CHANGELOG.md`, and `verify-apidiff` for `changelog.d/*.breaking.md` or `CHANGELOG.md`); any Go-relevant file runs the full Go pipeline. The other required checks run in their own workflows on every PR.
 
 ### Commit messages — Conventional Commits
 

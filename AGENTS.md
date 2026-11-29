@@ -248,13 +248,8 @@ There is one long-lived branch, `main`. Work happens on short-lived branches
   - Retarget downstream PRs to `main` *before* merging the parent, because
     `--delete-branch` closes them.
   - After each parent lands, rebase with `--onto`.
-  - After a base-update on a branch stacked on a release-promotion PR, read
-    `git diff <base>...HEAD -- CHANGELOG.md`. A duplicated version heading
-    merges without conflict.
 
   Skill: [`stacked-pr-order`](./.agents/skills/stacked-pr-order/SKILL.md).
-  The hazard is explained in
-  [contributor-pitfalls § stacked PRs](./docs/contributor-pitfalls.md#stacked-prs-and-the-changelog-version-heading-duplication).
 - **Admin merge.** `gh pr merge <N> --admin --squash --delete-branch` is the
   maintainer path for the rebase cascade and for release commits. It is not a
   way to skip review on contributor PRs. Confirm every required check on the
@@ -276,23 +271,24 @@ There is one long-lived branch, `main`. Work happens on short-lived branches
   `dev/tools/docs-lint`. It hard-fails the drift that has bitten before:
   numeric tool counts, spelled-out image-variant counts, pinned `@vX.Y.Z` in
   install snippets, and prose version pins for the wrong major.
-- **`[Unreleased]` grows on every merged PR that ships a user-visible
-  change.** Add one bullet to `## [Unreleased]` in `CHANGELOG.md`, under
-  `#### Feature`, `#### Bug or Regression`, `#### Documentation`,
-  `#### Other (Cleanup)` or `#### Security`, capped at 300 characters and
-  ending with a `([#NNN](url))` link. Breaking changes get a `**BREAKING:**`
-  prefix under `#### Changed`. Cite the issue, not the PR. Enforced by
-  `verify-release-notes`. Skill:
-  [`changelog-bullet`](./.agents/skills/changelog-bullet/SKILL.md).
-- **Which doc changes are user-visible.** Three kinds get a
-  `#### Documentation` bullet:
+- **User-visible PRs add one fragment under `changelog.d/` (never edit
+  `CHANGELOG.md`).** Name it `changelog.d/<issue>[-<slug>].<kind>.md` where
+  `<kind>` is `feat`, `bug`, `docs`, `cleanup`, `security`, or `breaking`
+  (see [`changelog.d/README.md`](./changelog.d/README.md)). Content is one
+  `- ` bullet capped at 300 characters ending with a `([#NNN](url))` link
+  matching `<issue>`; `.breaking.md` starts with `- **BREAKING:** `. Cite the
+  issue, not the PR. `## [Unreleased]` in `CHANGELOG.md` stays static between
+  releases. Enforced by `verify-release-notes` (on both Go and docs-only PRs).
+  Skill: [`changelog-bullet`](./.agents/skills/changelog-bullet/SKILL.md).
+- **Which doc changes are user-visible.** Three kinds get a `.docs.md`
+  fragment under `changelog.d/`:
   - the published site under `docs/site/src/content/docs/`;
   - `README.md` and the READMEs under `examples/`;
   - a change to a *rule* in `AGENTS.md`, `CONTRIBUTING.md`,
     `docs/release-process.md` or a skill under `.agents/`.
 
-  Everything else under `docs/` and `dev/` is internal and needs no bullet of
-  its own. When an internal doc records a user-visible change, the bullet
+  Everything else under `docs/` and `dev/` is internal and needs no fragment
+  of its own. When an internal doc records a user-visible change, the fragment
   belongs to that change. History:
   [contributor-pitfalls § user-visible docs](./docs/contributor-pitfalls.md#which-doc-changes-are-user-visible-the-history).
 
@@ -305,15 +301,16 @@ What a PR author needs:
   when feasible. A major bump renames the module path to `/vN` **before any
   `vN` tag**, pre-releases included; a tag cut first can never be
   `go install`ed (#327).
-- **Never hand-carve the CHANGELOG.** `dev/release/cut-dev-tag.sh` handles
-  dev, rc and pre-release tags. `dev/release/cut-ga-tag.sh` folds every
-  pre-release section since the last GA into one cumulative entry, hoists
-  BREAKING bullets, and leaves a `<HEADLINE — ...>` placeholder for you to
-  replace.
-- **What the scripts do.** Both assume `[Unreleased]` is current (backfill
-  from `git log` if it isn't), run preflight guards such as pricing freshness,
-  edit `CHANGELOG.md`, and print the commands to finish. They do not commit,
-  tag or push.
+- **Never hand-carve the CHANGELOG.** `dev/release/cut-dev-tag.sh` folds
+  `changelog.d/*.md` into a pre-release section. `dev/release/cut-ga-tag.sh`
+  folds every pre-release section since the last GA plus any remaining
+  `changelog.d/*.md` fragments into one cumulative entry, hoists BREAKING
+  bullets, and leaves a `<HEADLINE — ...>` placeholder for you to replace.
+- **What the scripts do.** Both validate and fold `changelog.d/*.md` (backfill
+  missing fragments from `git log` if any PR skipped one), run preflight guards
+  such as pricing freshness, update `CHANGELOG.md` while keeping
+  `## [Unreleased]` static, delete folded fragments, and print the commands to
+  finish. They do not commit, tag or push.
 - **After a GA, bump `internal/version.Version` to `v<next-minor>.0-dev`**
   (release-process step 4). Until that lands, `verify-version-fallback`
   fails every PR. It was missed after v3.0.0 (#1351).

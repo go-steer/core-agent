@@ -1,4 +1,17 @@
 #!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 #
 # Compose release notes for a tagged release.
 #
@@ -7,10 +20,11 @@
 #
 # Pre-release tags (vX.Y.Z-dev.N, -rc.N, -alpha.N, -beta.N): if a
 # matching `## [X.Y.Z-…]` section exists in CHANGELOG.md use it as-is;
-# otherwise use `## [Unreleased]` as the narrative and auto-append a
-# PR list from `git log LAST_STABLE..TAG` grouped by conventional-
-# commit type. Never hard-fail on missing section — dev tags are cut
-# frequently and shouldn't require a per-tag CHANGELOG edit.
+# otherwise render any fragments in `changelog.d/` (falling back to
+# `## [Unreleased]` on pre-fragment checkouts) as the narrative and
+# auto-append a PR list from `git log LAST_STABLE..TAG` grouped by
+# conventional-commit type. Never hard-fail on missing section — dev
+# tags are cut frequently and shouldn't require a per-tag CHANGELOG edit.
 #
 # Both paths append the install/verify footer template with @TAG@ /
 # @VERSION@ placeholders substituted.
@@ -35,7 +49,9 @@ TAG="${1:?TAG required (vX.Y.Z or vX.Y.Z-pre)}"
 NOTES="${2:?NOTES_PATH required}"
 CHANGELOG="${3:-CHANGELOG.md}"
 FOOTER="${4:-dev/release/install-verify-footer.md.tmpl}"
+CHANGELOG_DIR="${CHANGELOG_DIR:-$(dirname "$CHANGELOG")/changelog.d}"
 REPO_URL="${REPO_URL:-https://github.com/go-steer/core-agent}"
+FOLD_HELPER="$(cd "$(dirname "$0")" && pwd)/fold-fragments.py"
 
 # Reject malformed tags (this also catches e.g. `vfoo.bar.baz`).
 if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
@@ -79,6 +95,51 @@ extract_subsection() {
     in_sub && !fence && /^#+ / { exit }
     in_sub                     { print }
   '
+}
+
+# Extract breaking changes from a single CHANGELOG section on stdin.
+# Combines any explicit `### Breaking Changes` subsection (preserving
+# fenced blocks verbatim) with any top-level `- **BREAKING:**` bullets
+# outside that subsection (for example under `#### Changed` in a
+# promoted pre-release section cut by `cut-dev-tag.sh`, where the
+# markers remain in CHANGELOG.md for `verify-apidiff` and `cut-ga-tag.sh`).
+extract_breaking_section() {
+  local section explicit marked
+  section="$(cat)"
+  explicit="$(printf '%s\n' "$section" | extract_subsection 'Breaking Changes' || true)"
+  marked="$(printf '%s\n' "$section" | awk '
+    /^[[:space:]]*```/ {
+      fence = !fence
+      if (in_bullet) print
+      next
+    }
+    !fence && $0 == "### Breaking Changes" { in_brk=1; in_bullet=0; next }
+    !fence && in_brk && /^#+ /             { in_brk=0 }
+    in_brk                                 { next }
+    !fence && /^-[[:space:]]+\*\*BREAKING:\*\*/ {
+      in_bullet = 1
+      print
+      next
+    }
+    in_bullet {
+      if (!fence && /^[^[:space:]]/) {
+        in_bullet = 0
+      } else if (fence || /^[[:space:]]+[^[:space:]]/) {
+        print
+        next
+      } else {
+        in_bullet = 0
+      }
+    }
+  ' || true)"
+
+  if [[ -n "$explicit" && -n "$marked" ]]; then
+    printf '%s\n%s\n' "$explicit" "$marked"
+  elif [[ -n "$explicit" ]]; then
+    printf '%s\n' "$explicit"
+  elif [[ -n "$marked" ]]; then
+    printf '### Breaking Changes\n\n%s\n' "$marked"
+  fi
 }
 
 # Extract a section's lead narrative from a single CHANGELOG section on
@@ -201,11 +262,13 @@ render_contributors() {
   echo
 }
 
-# Which CHANGELOG section actually supplied the narrative — `$VERSION`
-# normally, `Unreleased` when a dev tag is cut without promoting first.
-# The overflow guard below re-reads the same section, and reading the
-# wrong one would silently drop Breaking Changes from the compact body.
+# Which source actually supplied the narrative — `$VERSION` section in
+# CHANGELOG.md normally, `fragments` when rendering `changelog.d/*.md`,
+# `unreleased` on legacy checkouts with bullets in `## [Unreleased]`, or
+# `none` when no narrative exists. The overflow guard below re-reads the
+# same source so it never silently drops Breaking Changes.
 SECTION_NAME="$VERSION"
+NARRATIVE_SOURCE="section"
 
 # ────────── stable path ──────────
 if [[ "$IS_PRERELEASE" -eq 0 ]]; then
@@ -217,24 +280,41 @@ if [[ "$IS_PRERELEASE" -eq 0 ]]; then
 
 # ────────── pre-release path ──────────
 else
-  # Prefer an explicit `## [X.Y.Z-pre]` section if the operator wrote
-  # one; otherwise use `## [Unreleased]` as the narrative and follow
-  # it with an auto-generated PR list produced by git-cliff.
+  # Prefer an explicit `## [X.Y.Z-pre]` section if the operator promoted
+  # one; otherwise render any `changelog.d/*.md` fragments (or fall back
+  # to legacy `## [Unreleased]` prose) and follow with an auto-generated
+  # PR list produced by git-cliff.
   extract_section "$VERSION" < "$CHANGELOG" > "$NOTES"
   if [[ ! -s "$NOTES" ]]; then
-    SECTION_NAME="Unreleased"
-    UNRELEASED="$(extract_section "Unreleased" < "$CHANGELOG" || true)"
+    FRAGMENT_NARRATIVE=""
+    if [[ -d "$CHANGELOG_DIR" ]]; then
+      FRAGMENT_NARRATIVE="$(python3 "$FOLD_HELPER" render --changelog-dir "$CHANGELOG_DIR")"
+    fi
+    if [[ -n "$FRAGMENT_NARRATIVE" ]]; then
+      NARRATIVE_SOURCE="fragments"
+      NARRATIVE_BODY="$FRAGMENT_NARRATIVE"
+    else
+      SECTION_NAME="Unreleased"
+      UNRELEASED="$(extract_section "Unreleased" < "$CHANGELOG" || true)"
+      UNRELEASED_BODY="$(printf '%s\n' "$UNRELEASED" | sed -E '1,2d')"
+      UNRELEASED_REAL="$(printf '%s\n' "$UNRELEASED_BODY" \
+        | grep -v '^[[:space:]]*$' \
+        | grep -v '^_Unreleased entries live in ' \
+        | grep -v '^_No unreleased changes' \
+        || true)"
+      if [[ -n "$UNRELEASED_REAL" ]]; then
+        NARRATIVE_SOURCE="unreleased"
+        NARRATIVE_BODY="$UNRELEASED_BODY"
+      else
+        NARRATIVE_SOURCE="none"
+        NARRATIVE_BODY="Pre-release build of ${BASE_VERSION}."
+      fi
+    fi
+
     LAST_STABLE="$(last_stable_before "$TAG" || true)"
     {
       printf '## Pre-release [%s]\n\n' "$VERSION"
-      if [[ -n "$UNRELEASED" ]]; then
-        # Drop the leading `## [Unreleased]` header and the blank
-        # line right after it — we've already emitted our own
-        # pre-release header above.
-        printf '%s\n\n' "$UNRELEASED" | sed -E '1,2d'
-      else
-        printf 'Pre-release build of %s.\n\n' "$BASE_VERSION"
-      fi
+      printf '%s\n\n' "$NARRATIVE_BODY"
 
       # Auto-generated PR list from git log range (git-cliff-driven).
       # Section header differs by whether we found a stable ancestor
@@ -329,15 +409,23 @@ write_compact_notes() {
   local dest="$1" keep="${2:-with-breaking}"
   local section="" lead="" breaking=""
   if [[ "$keep" != "link-only" ]]; then
-    section="$(extract_section "$SECTION_NAME" < "$CHANGELOG" || true)"
-    lead="$(printf '%s\n' "$section" | extract_lead || true)"
-    if [[ "${#lead}" -gt "$MAX_LEAD" ]]; then
-      echo "::warning::${TAG}'s CHANGELOG lead is ${#lead} characters, over MAX_LEAD=${MAX_LEAD} — omitting it from the compact body" >&2
+    if [[ "$NARRATIVE_SOURCE" == "fragments" || "$NARRATIVE_SOURCE" == "none" ]]; then
       lead=""
+    else
+      section="$(extract_section "$SECTION_NAME" < "$CHANGELOG" || true)"
+      lead="$(printf '%s\n' "$section" | extract_lead || true)"
+      if [[ "${#lead}" -gt "$MAX_LEAD" ]]; then
+        echo "::warning::${TAG}'s CHANGELOG lead is ${#lead} characters, over MAX_LEAD=${MAX_LEAD} — omitting it from the compact body" >&2
+        lead=""
+      fi
     fi
   fi
   if [[ "$keep" == "with-breaking" ]]; then
-    breaking="$(printf '%s\n' "$section" | extract_subsection 'Breaking Changes' || true)"
+    if [[ "$NARRATIVE_SOURCE" == "fragments" ]]; then
+      breaking="$(python3 "$FOLD_HELPER" render --breaking-only --changelog-dir "$CHANGELOG_DIR" || true)"
+    elif [[ "$NARRATIVE_SOURCE" != "none" ]]; then
+      breaking="$(printf '%s\n' "$section" | extract_breaking_section || true)"
+    fi
   fi
 
   {

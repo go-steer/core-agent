@@ -61,13 +61,13 @@ The issue's proposed fix is a starting point, not a specification.
   scope for this task.
 - If the change alters what `spawn_agent` returns, update the published
   site page that documents that result, in the same PR.
-- A `CHANGELOG.md` bullet under the right subsection of
-  `## [Unreleased]`, citing issue #1002. Cite the issue, not the PR.
+- A changelog fragment under `changelog.d/` (`changelog.d/1002.bug.md`),
+  citing issue #1002. Cite the issue, not the PR.
 
 ## Constraints
 
 - Stay in scope. Change files under `pkg/agent/`, the published site
-  under `docs/`, and `CHANGELOG.md`. Nothing else: no scripts, no CI
+  under `docs/`, and `changelog.d/`. Nothing else: no scripts, no CI
   workflows, no `go.mod`, and not the recipe under `.agents/`.
 - Run the presubmit sweep before you push. Use the `presubmit-sweep`
   skill; this change is Go, so it is the full sweep, not the docs subset.

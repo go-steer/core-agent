@@ -31,7 +31,9 @@ set -euo pipefail
 
 COMPOSE="$(cd "$(dirname "$0")/../release" && pwd)/compose-release-notes.sh"
 FOOTER="$(cd "$(dirname "$0")/../release" && pwd)/install-verify-footer.md.tmpl"
+CUTDEV="$(cd "$(dirname "$0")/../release" && pwd)/cut-dev-tag.sh"
 CUTGA="$(cd "$(dirname "$0")/../release" && pwd)/cut-ga-tag.sh"
+FOLD_HELPER="$(cd "$(dirname "$0")/../release" && pwd)/fold-fragments.py"
 VERIFY_PROVENANCE="$(cd "$(dirname "$0")/../release" && pwd)/verify-provenance.sh"
 HARNESS_RATIO="$(cd "$(dirname "$0")" && pwd)/harness-ratio"
 
@@ -78,7 +80,9 @@ REPO2="$(mktemp -d)"
 # A third for cut-ga-tag.sh, which edits CHANGELOG.md in place and needs
 # it committed to have something to diff against — see case 11.
 REPO3="$(mktemp -d)"
-trap 'rm -rf "$REPO" "$REPO2" "$REPO3"' EXIT
+# A fourth temp dir for fragment validation and end-to-end fold cases.
+FRAG_WORK="$(mktemp -d)"
+trap 'rm -rf "$REPO" "$REPO2" "$REPO3" "$FRAG_WORK"' EXIT
 
 init_repo() {
   local dir="$1"
@@ -371,7 +375,7 @@ BULLET_PAD='A bullet whose body is a paragraph, because that is what this repo a
 start_case 'the GA fold exits 0 and still prints the next-steps block'
 init_repo "$REPO3"
 {
-  printf '# Changelog\n\n## [Unreleased]\n\n_No unreleased changes since [1.1.0-dev.2]._\n\n'
+  printf '# Changelog\n\n## [Unreleased]\n\n_Unreleased entries live in [`changelog.d/`](changelog.d/) and are folded here at release time._\n\n'
   for rel in 2 1; do
     printf '## [1.1.0-dev.%d]\n\n### Changes by Kind\n\n#### Feature\n\n' "$rel"
     for ((i = 0; i < 80; i++)); do
@@ -452,88 +456,365 @@ assert_contains "$FAKE_GH_DIR/calls.log" 'attestation verify core-agent_1.1.0_li
 assert_contains "$FAKE_GH_DIR/calls.log" 'attestation verify core-agent-tui_1.1.0_linux_amd64.tar.gz'
 rm -rf "$FAKE_GH_DIR"
 
-# ── 13. [Unreleased] bullet cap (<= 300 chars + trailing issue/PR link) ─
-# See #1387: multi-paragraph CHANGELOG bullets bloated [3.0.0] to 391 KB
-# (over GitHub's 125 KB release body limit). Every bullet under
-# `## [Unreleased]` must be a single line <= 300 characters ending with a
-# `([#NNN](...))` link.
+# ── 13. changelog.d/ fragment schema + static [Unreleased] (#1619, #1387) ─
+# Every user-visible PR adds a single-line fragment under changelog.d/
+# (`<issue>[-<slug>].<kind>.md`), <= 300 chars, ending with an issue link
+# matching the filename's issue number. `## [Unreleased]` in CHANGELOG.md
+# stays static between releases.
 MAX_BULLET_CHARS="${MAX_BULLET_CHARS:-300}"
-REAL_CHANGELOG="$(cd "$(dirname "$0")/../.." && pwd)/CHANGELOG.md"
+REAL_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+REAL_CHANGELOG="${REAL_ROOT}/CHANGELOG.md"
+REAL_CHANGELOG_DIR="${REAL_ROOT}/changelog.d"
+STATIC_POINTER='_Unreleased entries live in [`changelog.d/`](changelog.d/) and are folded here at release time._'
 
-check_unreleased_bullets() {
-  local cl="$1"
-  python3 - "$cl" "$MAX_BULLET_CHARS" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-limit = int(sys.argv[2])
-text = path.read_text(encoding="utf-8")
-
-m = re.search(r"^## \[Unreleased\]\s*$", text, re.MULTILINE)
-if not m:
-    print(f"{path}: missing '## [Unreleased]' section", file=sys.stderr)
-    sys.exit(1)
-
-rest = text[m.end():]
-next_sec = re.search(r"^## \[", rest, re.MULTILINE)
-unreleased = rest[:next_sec.start()] if next_sec else rest
-
-link_re = re.compile(r"\(\[#[0-9]+\]\(https://github\.com/[^)]+\)(?:,\s*\[#[0-9]+\]\(https://github\.com/[^)]+\))*\)\s*$")
-
-errors = []
-for lineno, raw in enumerate(unreleased.splitlines(), start=1):
-    if not raw.strip():
-        continue
-    if raw.startswith(" ") or raw.startswith("\t"):
-        if raw.lstrip().startswith("- "):
-            errors.append(f"line {lineno}: nested sub-bullet under [Unreleased] is forbidden (write one single-line bullet <= {limit} chars)")
-        else:
-            errors.append(f"line {lineno}: multi-line continuation under [Unreleased] is forbidden (write one single-line bullet <= {limit} chars)")
-        continue
-    if raw.startswith("### ") or raw.startswith("#### ") or raw.strip() == "---" or raw.startswith("_No unreleased changes"):
-        continue
-    if raw.startswith("- "):
-        if len(raw) > limit:
-            errors.append(f"line {lineno}: bullet is {len(raw)} chars (max {limit}): {raw[:80]}...")
-        if not link_re.search(raw):
-            errors.append(f"line {lineno}: bullet must end with a ([#NNN](https://github.com/...)) link: {raw[:80]}...")
-        continue
-    errors.append(f"line {lineno}: unexpected line under [Unreleased] (expected single-line '- ' bullet or '#### ' heading): {raw[:80]}...")
-
-if errors:
-    for e in errors:
-        print(f"  {e}", file=sys.stderr)
-    sys.exit(1)
-PY
+validate_fragments() {
+  local cl="$1" frag_dir="$2"
+  python3 "$FOLD_HELPER" validate \
+    --changelog "$cl" \
+    --changelog-dir "$frag_dir" \
+    --max-chars "$MAX_BULLET_CHARS"
 }
 
-start_case 'CHANGELOG.md [Unreleased] bullets are single-line, <= 300 chars, and end with an issue link (#1387)'
-if ! check_unreleased_bullets "$REAL_CHANGELOG"; then
-  fail "CHANGELOG.md [Unreleased] failed the ${MAX_BULLET_CHARS}-char bullet check"
+start_case 'repo CHANGELOG.md [Unreleased] is static and changelog.d/ fragments satisfy #1619 / #1387'
+if ! validate_fragments "$REAL_CHANGELOG" "$REAL_CHANGELOG_DIR"; then
+  fail "repo CHANGELOG.md / changelog.d/ failed fragment validation"
 fi
 
-# Verify the check rejects an overlong or unlinked bullet on a fixture.
-BAD_CL="$REPO/cl-overlong-bullet.md"
-{
-  printf '# Changelog\n\n## [Unreleased]\n\n#### Bug or Regression\n\n'
-  printf -- '- **Too long.** %0310d ([#1](https://github.com/go-steer/core-agent/issues/1))\n' 0
-  printf '\n## [1.0.0] — 2026-01-01\n'
-} > "$BAD_CL"
-if check_unreleased_bullets "$BAD_CL" 2>/dev/null; then
-  fail "expected check_unreleased_bullets to reject a >300-char bullet"
+# Helper: build a valid static CHANGELOG + changelog.d/README.md in $1.
+make_valid_frag_fixture() {
+  local dir="$1"
+  rm -rf "$dir"
+  mkdir -p "$dir/changelog.d"
+  cat > "$dir/CHANGELOG.md" <<EOF
+# Changelog
+
+## [Unreleased]
+
+${STATIC_POINTER}
+
+## [1.0.0] — 2026-01-01
+
+- the first thing
+EOF
+  printf '# Changelog fragments\n' > "$dir/changelog.d/README.md"
+}
+
+expect_validate_fail() {
+  local label="$1" dir="$2" needle="$3" err_out
+  if err_out="$(validate_fragments "$dir/CHANGELOG.md" "$dir/changelog.d" 2>&1)"; then
+    fail "${label}: expected validation to fail, but it passed"
+  elif ! grep -qF -- "$needle" <<<"$err_out"; then
+    fail "${label}: expected error containing '${needle}', got: ${err_out}"
+  fi
+}
+
+start_case 'fragment validator rejects invalid filenames, kinds, links, breaking prefix, length, and stray [Unreleased] bullets'
+FX="$FRAG_WORK/val"
+
+# 13a. Valid fragments (all 6 kinds + optional slug + multiple links) pass.
+make_valid_frag_fixture "$FX"
+printf -- '- **Add thing.** Short feat. ([#101](https://github.com/go-steer/core-agent/issues/101))\n' > "$FX/changelog.d/101.feat.md"
+printf -- '- **Add second thing.** Slug feat. ([#101](https://github.com/go-steer/core-agent/issues/101), [#102](https://github.com/go-steer/core-agent/issues/102))\n' > "$FX/changelog.d/101-second.feat.md"
+printf -- '- **Fix thing.** Short bug. ([#103](https://github.com/go-steer/core-agent/issues/103))\n' > "$FX/changelog.d/103.bug.md"
+printf -- '- **Doc thing.** Short docs. ([#104](https://github.com/go-steer/core-agent/issues/104))\n' > "$FX/changelog.d/104.docs.md"
+printf -- '- **Clean thing.** Short cleanup. ([#105](https://github.com/go-steer/core-agent/issues/105))\n' > "$FX/changelog.d/105.cleanup.md"
+printf -- '- **Harden thing.** Short security. ([#106](https://github.com/go-steer/core-agent/issues/106))\n' > "$FX/changelog.d/106.security.md"
+printf -- '- **BREAKING:** **Drop `pkg/foo` `Bar`.** Removed deprecated symbol. ([#107](https://github.com/go-steer/core-agent/issues/107))\n' > "$FX/changelog.d/107.breaking.md"
+if ! validate_fragments "$FX/CHANGELOG.md" "$FX/changelog.d"; then
+  fail "expected valid 6-kind fragment fixture to pass"
 fi
 
-BAD_LINK_CL="$REPO/cl-missing-link.md"
-{
-  printf '# Changelog\n\n## [Unreleased]\n\n#### Bug or Regression\n\n'
-  printf -- '- **Missing trailing link.** Short enough but no issue reference at the end.\n'
-  printf '\n## [1.0.0] — 2026-01-01\n'
-} > "$BAD_LINK_CL"
-if check_unreleased_bullets "$BAD_LINK_CL" 2>/dev/null; then
-  fail "expected check_unreleased_bullets to reject a bullet without a trailing ([#NNN](url)) link"
+# 13b. Bad filename (no leading issue number, leading zero, uppercase slug, unknown kind, subdir).
+make_valid_frag_fixture "$FX"
+printf -- '- **Bad.** Text. ([#1](https://github.com/go-steer/core-agent/issues/1))\n' > "$FX/changelog.d/no-issue.feat.md"
+expect_validate_fail "bad filename" "$FX" "invalid fragment filename"
+
+make_valid_frag_fixture "$FX"
+printf -- '- **Bad.** Text. ([#1](https://github.com/go-steer/core-agent/issues/1))\n' > "$FX/changelog.d/012.feat.md"
+expect_validate_fail "leading-zero issue" "$FX" "invalid fragment filename"
+
+make_valid_frag_fixture "$FX"
+printf -- '- **Bad.** Text. ([#12](https://github.com/go-steer/core-agent/issues/12))\n' > "$FX/changelog.d/12.unknown.md"
+expect_validate_fail "unknown kind" "$FX" "invalid fragment filename"
+
+make_valid_frag_fixture "$FX"
+mkdir -p "$FX/changelog.d/nested"
+expect_validate_fail "nested subdirectory" "$FX" "unexpected directory"
+
+# 13c. Mismatched issue number between filename and trailing link.
+make_valid_frag_fixture "$FX"
+printf -- '- **Wrong issue.** Text. ([#999](https://github.com/go-steer/core-agent/issues/999))\n' > "$FX/changelog.d/123.bug.md"
+expect_validate_fail "mismatched issue number" "$FX" "matching filename"
+
+make_valid_frag_fixture "$FX"
+printf -- '- **Wrong URL.** Text. ([#123](https://github.com/go-steer/core-agent/issues/999))\n' > "$FX/changelog.d/123.bug.md"
+expect_validate_fail "mismatched URL number" "$FX" "matching filename"
+
+# 13d. Missing trailing link.
+make_valid_frag_fixture "$FX"
+printf -- '- **No link.** Short enough but no issue link at the end.\n' > "$FX/changelog.d/123.bug.md"
+expect_validate_fail "missing trailing link" "$FX" "must end with"
+
+# 13e. Missing **BREAKING:** prefix on .breaking.md, and **BREAKING:** on non-.breaking.md.
+make_valid_frag_fixture "$FX"
+printf -- '- **Drop `pkg/foo` `Bar`.** Forgot breaking prefix. ([#123](https://github.com/go-steer/core-agent/issues/123))\n' > "$FX/changelog.d/123.breaking.md"
+expect_validate_fail "missing BREAKING prefix" "$FX" "must start with '- **BREAKING:** '"
+
+make_valid_frag_fixture "$FX"
+printf -- '- **BREAKING:** **Drop `pkg/foo` `Bar`.** Wrong suffix. ([#123](https://github.com/go-steer/core-agent/issues/123))\n' > "$FX/changelog.d/123.feat.md"
+expect_validate_fail "BREAKING on non-breaking suffix" "$FX" ".breaking.md"
+
+make_valid_frag_fixture "$FX"
+printf -- '-  **BREAKING:** **Drop `pkg/foo` `Bar`.** Double space after dash. ([#123](https://github.com/go-steer/core-agent/issues/123))\n' > "$FX/changelog.d/123.feat.md"
+expect_validate_fail "double space before BREAKING" "$FX" "exactly one space after '-'"
+
+# 13f. Overlong bullet (> 300 chars) and multi-line fragment.
+make_valid_frag_fixture "$FX"
+printf -- '- **Too long.** %0310d ([#123](https://github.com/go-steer/core-agent/issues/123))\n' 0 > "$FX/changelog.d/123.bug.md"
+expect_validate_fail "overlong fragment" "$FX" "max ${MAX_BULLET_CHARS}"
+
+make_valid_frag_fixture "$FX"
+printf -- '- **Line one.** Text. ([#123](https://github.com/go-steer/core-agent/issues/123))\n  - nested sub-bullet\n' > "$FX/changelog.d/123.bug.md"
+expect_validate_fail "multi-line fragment" "$FX" "exactly one non-empty line"
+
+# 13g. Stray bullet or subsection directly under ## [Unreleased] in CHANGELOG.md.
+make_valid_frag_fixture "$FX"
+cat > "$FX/CHANGELOG.md" <<'EOF'
+# Changelog
+
+## [Unreleased]
+
+### Changes by Kind
+
+#### Bug or Regression
+- **Stray bullet.** Edited CHANGELOG directly. ([#123](https://github.com/go-steer/core-agent/issues/123))
+
+## [1.0.0] — 2026-01-01
+
+- the first thing
+EOF
+expect_validate_fail "stray bullet in CHANGELOG.md" "$FX" "forbidden"
+
+# Non-first and duplicate ## [Unreleased] headings must fail validation.
+make_valid_frag_fixture "$FX"
+cat > "$FX/CHANGELOG.md" <<EOF
+# Changelog
+
+## [1.0.0] — 2026-01-01
+
+- the first thing
+
+## [Unreleased]
+
+${STATIC_POINTER}
+EOF
+expect_validate_fail "non-first [Unreleased]" "$FX" "expected '## [Unreleased]' as first section"
+
+make_valid_frag_fixture "$FX"
+cat > "$FX/CHANGELOG.md" <<EOF
+# Changelog
+
+## [Unreleased]
+
+${STATIC_POINTER}
+
+## [Unreleased]
+
+${STATIC_POINTER}
+
+## [1.0.0] — 2026-01-01
+
+- the first thing
+EOF
+expect_validate_fail "duplicate [Unreleased]" "$FX" "duplicate '## [Unreleased]' section"
+
+# ── 13h. End-to-end cut-dev-tag.sh, cut-ga-tag.sh, and compose fallback ─
+start_case 'cut-dev-tag.sh folds changelog.d/ deterministically, removes fragments, and keeps [Unreleased] static'
+DEV_REPO="$FRAG_WORK/dev-repo"
+init_repo "$DEV_REPO"
+mkdir -p "$DEV_REPO/changelog.d"
+cat > "$DEV_REPO/CHANGELOG.md" <<EOF
+# Changelog
+
+## [Unreleased]
+
+${STATIC_POINTER}
+
+## [1.0.0] — 2026-01-01
+
+- the first thing
+EOF
+printf '# Readme\n' > "$DEV_REPO/changelog.d/README.md"
+git -C "$DEV_REPO" add CHANGELOG.md changelog.d/README.md
+git -C "$DEV_REPO" commit -qm 'chore: initial changelog'
+git -C "$DEV_REPO" tag v1.0.0
+
+# Empty changelog.d/ must fail cleanly.
+if ( cd "$DEV_REPO" && "$CUTDEV" v1.1.0-dev.1 ) >/dev/null 2>&1; then
+  fail "expected cut-dev-tag.sh to fail when changelog.d/ has no fragments"
 fi
+
+# Add fragments across kinds and issue numbers (including duplicate issue + slugs).
+printf -- '- **Lower issue feat.** Lower. ([#100](https://github.com/go-steer/core-agent/issues/100))\n' > "$DEV_REPO/changelog.d/100.feat.md"
+printf -- '- **Zebra slug feat.** Zebra. ([#200](https://github.com/go-steer/core-agent/issues/200))\n' > "$DEV_REPO/changelog.d/200-zebra.feat.md"
+printf -- '- **Alpha slug feat.** Alpha. ([#200](https://github.com/go-steer/core-agent/issues/200))\n' > "$DEV_REPO/changelog.d/200-alpha.feat.md"
+printf -- '- **Bug fix.** Fix. ([#150](https://github.com/go-steer/core-agent/issues/150))\n' > "$DEV_REPO/changelog.d/150.bug.md"
+printf -- '- **Security fix.** Sec. ([#160](https://github.com/go-steer/core-agent/issues/160))\n' > "$DEV_REPO/changelog.d/160.security.md"
+git -C "$DEV_REPO" add changelog.d/
+git -C "$DEV_REPO" commit -qm 'feat: add fragments'
+
+DEV_OUT="$FRAG_WORK/dev.out"
+if ! ( cd "$DEV_REPO" && "$CUTDEV" v1.1.0-dev.1 ) >"$DEV_OUT" 2>"${DEV_OUT}.err"; then
+  fail "cut-dev-tag.sh failed: $(cat "${DEV_OUT}.err")"
+fi
+assert_contains "$DEV_REPO/CHANGELOG.md" '## [1.1.0-dev.1]'
+assert_contains "$DEV_REPO/CHANGELOG.md" "$STATIC_POINTER"
+assert_contains "$DEV_OUT" 'git add CHANGELOG.md changelog.d'
+if [[ ! -f "$DEV_REPO/changelog.d/README.md" ]]; then
+  fail "cut-dev-tag.sh removed changelog.d/README.md"
+fi
+if [[ -f "$DEV_REPO/changelog.d/100.feat.md" || -f "$DEV_REPO/changelog.d/200-alpha.feat.md" ]]; then
+  fail "cut-dev-tag.sh left folded fragment files behind"
+fi
+# Verify deterministic ordering: 200-alpha before 200-zebra before 100, and Feature before Bug before Security.
+python3 - "$DEV_REPO/CHANGELOG.md" <<'PY' || fail "cut-dev-tag.sh section or fragment order mismatch"
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+order = [
+    "#### Feature",
+    "Alpha slug feat.",
+    "Zebra slug feat.",
+    "Lower issue feat.",
+    "#### Bug or Regression",
+    "Bug fix.",
+    "#### Security",
+    "Security fix.",
+]
+pos = [text.index(item) for item in order]
+assert pos == sorted(pos), f"out of order: {list(zip(order, pos))}"
+PY
+
+start_case 'cut-ga-tag.sh merges pre-release sections + changelog.d/ fragments and hoists .breaking.md'
+GA_REPO="$FRAG_WORK/ga-repo"
+cp -R "$DEV_REPO" "$GA_REPO"
+git -C "$GA_REPO" add -A
+git -C "$GA_REPO" commit -qm 'chore(changelog): promote v1.1.0-dev.1'
+git -C "$GA_REPO" tag v1.1.0-dev.1
+
+# Add post-dev.1 fragments including a .breaking.md to verify minor GA rejects it without mutating state.
+printf -- '- **Post-dev feat.** Newest feat. ([#250](https://github.com/go-steer/core-agent/issues/250))\n' > "$GA_REPO/changelog.d/250.feat.md"
+printf -- '- **BREAKING:** **Remove `pkg/foo` `Bar`.** Gone in v2. ([#260](https://github.com/go-steer/core-agent/issues/260))\n' > "$GA_REPO/changelog.d/260.breaking.md"
+git -C "$GA_REPO" add changelog.d/
+git -C "$GA_REPO" commit -qm 'feat: post-dev fragments'
+
+if ( cd "$GA_REPO" && "$CUTGA" v1.1.0 ) >/dev/null 2>&1; then
+  fail "expected cut-ga-tag.sh to refuse non-major GA v1.1.0 when .breaking.md is present"
+fi
+if [[ ! -f "$GA_REPO/changelog.d/260.breaking.md" || ! -f "$GA_REPO/changelog.d/250.feat.md" ]]; then
+  fail "failed cut-ga-tag.sh deleted fragment files before aborting"
+fi
+
+# Major GA v2.0.0 succeeds, hoists .breaking.md to ### Breaking Changes, and merges dev.1 + 250.feat.md.
+GA_OUT="$FRAG_WORK/ga.out"
+if ! ( cd "$GA_REPO" && "$CUTGA" v2.0.0 ) >"$GA_OUT" 2>"${GA_OUT}.err"; then
+  fail "cut-ga-tag.sh v2.0.0 failed: $(cat "${GA_OUT}.err")"
+fi
+assert_contains "$GA_REPO/CHANGELOG.md" '## [2.0.0]'
+assert_contains "$GA_REPO/CHANGELOG.md" '### Breaking Changes'
+assert_contains "$GA_REPO/CHANGELOG.md" '- **Remove `pkg/foo` `Bar`.** Gone in v2.'
+assert_absent "$GA_REPO/CHANGELOG.md" '**BREAKING:**'
+assert_contains "$GA_REPO/CHANGELOG.md" 'Post-dev feat.'
+assert_contains "$GA_REPO/CHANGELOG.md" 'Alpha slug feat.'
+assert_contains "$GA_REPO/CHANGELOG.md" '_Pre-release history: cut incrementally as `v1.1.0-dev.1`'
+assert_contains "$GA_REPO/CHANGELOG.md" "$STATIC_POINTER"
+assert_absent "$GA_REPO/CHANGELOG.md" '## [1.1.0-dev.1]'
+if [[ -f "$GA_REPO/changelog.d/250.feat.md" || -f "$GA_REPO/changelog.d/260.breaking.md" ]]; then
+  fail "cut-ga-tag.sh left folded fragments behind"
+fi
+if [[ ! -f "$GA_REPO/changelog.d/README.md" ]]; then
+  fail "cut-ga-tag.sh removed changelog.d/README.md"
+fi
+if ! validate_fragments "$GA_REPO/CHANGELOG.md" "$GA_REPO/changelog.d"; then
+  fail "CHANGELOG.md / changelog.d/ failed validation after cut-ga-tag.sh"
+fi
+
+start_case 'compose-release-notes.sh unpromoted pre-release fallback renders changelog.d/ and preserves breaking on overflow'
+COMP_REPO="$FRAG_WORK/comp-repo"
+init_repo "$COMP_REPO"
+mkdir -p "$COMP_REPO/changelog.d"
+cat > "$COMP_REPO/CHANGELOG.md" <<EOF
+# Changelog
+
+## [Unreleased]
+
+${STATIC_POINTER}
+
+## [1.0.0] — 2026-01-01
+
+- the first thing
+EOF
+printf '# Readme\n' > "$COMP_REPO/changelog.d/README.md"
+git -C "$COMP_REPO" add .
+git -C "$COMP_REPO" commit -qm 'feat: initial'
+git -C "$COMP_REPO" tag v1.0.0
+printf -- '- **Unpromoted feat.** Rendered from fragment. ([#301](https://github.com/go-steer/core-agent/issues/301))\n' > "$COMP_REPO/changelog.d/301.feat.md"
+printf -- '- **BREAKING:** **Drop `pkg/foo` `Old`.** Removed. ([#302](https://github.com/go-steer/core-agent/issues/302))\n' > "$COMP_REPO/changelog.d/302.breaking.md"
+git -C "$COMP_REPO" add changelog.d/
+git -C "$COMP_REPO" commit -qm 'feat: fragment changes'
+git -C "$COMP_REPO" tag v1.1.0-dev.1
+
+COMP_NOTES="$FRAG_WORK/comp-notes.md"
+( cd "$COMP_REPO" && "$COMPOSE" v1.1.0-dev.1 "$COMP_NOTES" "$COMP_REPO/CHANGELOG.md" "$FOOTER" ) 2>"${COMP_NOTES}.err"
+assert_contains "$COMP_NOTES" '### Changes by Kind'
+assert_contains "$COMP_NOTES" 'Unpromoted feat.'
+assert_contains "$COMP_NOTES" 'Drop `pkg/foo` `Old`.'
+assert_absent "$COMP_NOTES" 'Unreleased entries live in'
+assert_contains "$COMP_NOTES" '## Commits since v1.0.0'
+assert_contains "$COMP_NOTES" "$INSTALL"
+
+# Overflow on unpromoted fragment fallback still preserves Breaking Changes.
+for ((i = 1; i <= 25; i++)); do
+  printf -- '- **Filler feat %02d.** Padding text so the composed pre-release notes exceed MAX_BODY and degrade to the compact tier while preserving breaking notes. ([#%d](https://github.com/go-steer/core-agent/issues/%d))\n' \
+    "$i" "$((400 + i))" "$((400 + i))" > "$COMP_REPO/changelog.d/$((400 + i)).feat.md"
+done
+COMP_OVERFLOW="$FRAG_WORK/comp-overflow.md"
+( cd "$COMP_REPO" && MAX_BODY=5500 "$COMPOSE" v1.1.0-dev.1 "$COMP_OVERFLOW" "$COMP_REPO/CHANGELOG.md" "$FOOTER" ) 2>"${COMP_OVERFLOW}.err"
+assert_within "$COMP_OVERFLOW" 5500
+assert_contains "$COMP_OVERFLOW" "$LINKOUT"
+assert_contains "$COMP_OVERFLOW" '### Breaking Changes'
+assert_contains "$COMP_OVERFLOW" 'Drop `pkg/foo` `Old`.'
+assert_absent "$COMP_OVERFLOW" 'Unpromoted feat.'
+
+# Overflow on a PROMOTED pre-release (cut-dev-tag.sh puts .breaking.md under
+# `#### Changed` with `**BREAKING:**` intact for apidiff and cut-ga-tag.sh)
+# must still preserve marked breaking bullets in the compact body.
+PROMO_REPO="$FRAG_WORK/promo-repo"
+cp -R "$COMP_REPO" "$PROMO_REPO"
+git -C "$PROMO_REPO" add changelog.d/
+git -C "$PROMO_REPO" commit -qm 'feat: add filler and breaking fragments'
+if ! ( cd "$PROMO_REPO" && "$CUTDEV" v1.1.0-dev.2 ) >/dev/null 2>"${FRAG_WORK}/promo-cut.err"; then
+  fail "cut-dev-tag.sh failed on promoted overflow fixture: $(cat "${FRAG_WORK}/promo-cut.err")"
+fi
+git -C "$PROMO_REPO" add CHANGELOG.md changelog.d/
+git -C "$PROMO_REPO" commit -qm 'chore(changelog): promote v1.1.0-dev.2'
+git -C "$PROMO_REPO" tag v1.1.0-dev.2
+PROMO_OVERFLOW="$FRAG_WORK/promo-overflow.md"
+( cd "$PROMO_REPO" && MAX_BODY=5500 "$COMPOSE" v1.1.0-dev.2 "$PROMO_OVERFLOW" "$PROMO_REPO/CHANGELOG.md" "$FOOTER" ) 2>"${PROMO_OVERFLOW}.err"
+assert_within "$PROMO_OVERFLOW" 5500
+assert_contains "$PROMO_OVERFLOW" "$LINKOUT"
+assert_contains "$PROMO_OVERFLOW" '### Breaking Changes'
+assert_contains "$PROMO_OVERFLOW" '- **BREAKING:** **Drop `pkg/foo` `Old`.** Removed.'
+assert_absent "$PROMO_OVERFLOW" 'Filler feat 01.'
+# Ensure CHANGELOG.md itself kept the marker under #### Changed for apidiff/GA fold.
+assert_contains "$PROMO_REPO/CHANGELOG.md" '#### Changed'
+assert_contains "$PROMO_REPO/CHANGELOG.md" '- **BREAKING:** **Drop `pkg/foo` `Old`.** Removed.'
+
+# Empty changelog.d/ + static [Unreleased] falls back cleanly without leaking the pointer.
+find "$COMP_REPO/changelog.d" -maxdepth 1 -type f -name '*.md' ! -name 'README.md' -delete
+COMP_EMPTY="$FRAG_WORK/comp-empty.md"
+( cd "$COMP_REPO" && "$COMPOSE" v1.1.0-dev.1 "$COMP_EMPTY" "$COMP_REPO/CHANGELOG.md" "$FOOTER" ) 2>"${COMP_EMPTY}.err"
+assert_contains "$COMP_EMPTY" 'Pre-release build of 1.1.0.'
+assert_absent "$COMP_EMPTY" 'Unreleased entries live in'
 
 # ── 14. harness-to-product LOC ratio report and budget (#1383) ───────
 start_case 'compose-release-notes.sh emits ### Harness vs Product LOC and harness-ratio enforces the budget (#1383)'

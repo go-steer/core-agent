@@ -71,7 +71,7 @@ jobs:
       - name: Action and base-image pins
         run: dev/ci/presubmits/verify-action-pins
       - uses: ./.github/actions/go-toolchain
-        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true'
+        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true' || steps.classify.outputs.breaking_fragment_changed == 'true'
         with:
           # setup-go@v5 caches ~/go/pkg/mod + ~/.cache/go-build using a
           # key derived from go.sum. Letting it own those paths avoids
@@ -110,11 +110,11 @@ jobs:
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-slim-deps
       # Promised packages in dev/api-surface.txt remain SemVer-compatible
-      # with the latest release tag (#1368, #1398). Also runs on
-      # CHANGELOG.md-only PRs so **BREAKING:** acknowledgements stay
-      # validated (#1427).
+      # with the latest release tag (#1368, #1398). Also runs when
+      # CHANGELOG.md or changelog.d/*.breaking.md changes on non-Go PRs so
+      # **BREAKING:** acknowledgements stay validated (#1427, #1619).
       - name: API compatibility (apidiff)
-        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true'
+        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true' || steps.classify.outputs.breaking_fragment_changed == 'true'
         run: dev/ci/presubmits/verify-apidiff
       # Stability-promise sync (internal/testutil) and recipe overlay-pin
       # checks (examples/internal/recipecheck) parse CHANGELOG.md directly;
@@ -157,10 +157,10 @@ jobs:
         run: dev/ci/presubmits/verify-terraform
       # The release-notes composer degrades an over-long body instead of
       # handing GitHub one it will 422 into an empty release (#894), and
-      # validates [Unreleased] bullet caps (#1387). Also runs on
-      # CHANGELOG.md-only PRs.
+      # validates changelog.d/ fragments + static [Unreleased] (#1387, #1619).
+      # Also runs on non-Go PRs touching changelog.d/ or CHANGELOG.md.
       - name: Release notes
-        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true'
+        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.release_notes_changed == 'true'
         run: dev/ci/presubmits/verify-release-notes
       - name: Coverage summary
         if: steps.classify.outputs.go_required != 'false'

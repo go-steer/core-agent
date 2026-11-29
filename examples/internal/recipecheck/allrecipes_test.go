@@ -198,9 +198,9 @@ func TestOverlayPinsSatisfyRecipeConfig(t *testing.T) {
 // were all folded exactly this way.
 //
 // Rather than assert against a hand-written fixture that could drift
-// from what the script does, this runs the script's own fold — the
-// python3 heredoc, lifted out and fed the real CHANGELOG — and then runs
-// the whole gate against the result.
+// from what the script does, this runs the script's own fold helper
+// (`dev/release/fold-fragments.py fold-ga`) against the real CHANGELOG —
+// and then runs the whole gate against the result.
 func TestOverlayPinsSurviveTheGAFold(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
@@ -209,9 +209,11 @@ func TestOverlayPinsSurviveTheGAFold(t *testing.T) {
 		// runs and still catches the trailer wording drifting.
 		t.Skipf("python3 not available: %v", err)
 	}
-	fold := foldScript(t)
+	helper := foldHelperPath(t)
 
-	folded := filepath.Join(t.TempDir(), "CHANGELOG.md")
+	tmpDir := t.TempDir()
+	folded := filepath.Join(tmpDir, "CHANGELOG.md")
+	emptyFragDir := filepath.Join(tmpDir, "changelog.d")
 	original, err := os.ReadFile(changelogPath)
 	if err != nil {
 		t.Fatalf("read %s: %v", changelogPath, err)
@@ -225,8 +227,12 @@ func TestOverlayPinsSurviveTheGAFold(t *testing.T) {
 	if err := os.WriteFile(folded, original, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(python, "-", folded, tag, "2026-09-01")
-	cmd.Stdin = strings.NewReader(fold)
+	cmd := exec.Command(python, helper, "fold-ga",
+		"--changelog", folded,
+		"--changelog-dir", emptyFragDir,
+		"--tag", tag,
+		"--date", "2026-09-01",
+	)
 	if out, runErr := cmd.CombinedOutput(); runErr != nil {
 		t.Fatalf("running cut-ga-tag.sh's fold to %s: %v\n%s", tag, runErr, out)
 	}
@@ -286,27 +292,26 @@ func pendingGAFold(changelog string) (tag, devSection string, ok bool) {
 	return "v" + m[1], m[0], true
 }
 
-// foldScript lifts the python3 heredoc out of cut-ga-tag.sh. The
-// surrounding bash is preflight — a pricing-drift check and git tag
-// sequencing — that has nothing to do with the changelog and everything
-// to do with the network and the git history.
-func foldScript(t *testing.T) string {
+// foldHelperPath verifies that cut-ga-tag.sh delegates its GA fold to
+// dev/release/fold-fragments.py and returns that helper's path. The
+// surrounding bash in cut-ga-tag.sh is preflight — pricing-drift and git
+// tag sequencing — that has nothing to do with the changelog and
+// everything to do with the network and git history.
+func foldHelperPath(t *testing.T) string {
 	t.Helper()
-	path := filepath.Join(examplesDir, "..", "dev", "release", "cut-ga-tag.sh")
-	body, err := os.ReadFile(path)
+	scriptPath := filepath.Join(examplesDir, "..", "dev", "release", "cut-ga-tag.sh")
+	body, err := os.ReadFile(scriptPath)
 	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
+		t.Fatalf("read %s: %v", scriptPath, err)
 	}
-	const open = "python3 - \"$CHANGELOG\" \"$TAG\" \"$TODAY\" <<'PY'\n"
-	_, rest, ok := strings.Cut(string(body), open)
-	if !ok {
-		t.Fatalf("%s no longer invokes its fold as %q, so this test cannot run it. "+
+	if !strings.Contains(string(body), "fold-fragments.py") || !strings.Contains(string(body), "fold-ga") {
+		t.Fatalf("%s no longer invokes fold-fragments.py fold-ga, so this test cannot run it. "+
 			"Re-point it at however the fold is invoked now — the property under test "+
-			"(a folded changelog must still satisfy the pin gate) has not changed.", path, open)
+			"(a folded changelog must still satisfy the pin gate) has not changed.", scriptPath)
 	}
-	script, _, ok := strings.Cut(rest, "\nPY\n")
-	if !ok {
-		t.Fatalf("%s: unterminated python heredoc", path)
+	helperPath := filepath.Join(examplesDir, "..", "dev", "release", "fold-fragments.py")
+	if _, err := os.Stat(helperPath); err != nil {
+		t.Fatalf("stat %s: %v", helperPath, err)
 	}
-	return script
+	return helperPath
 }

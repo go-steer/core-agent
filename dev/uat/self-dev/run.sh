@@ -1255,9 +1255,10 @@ while i < len(fields):
   # conclusion A12 has to be careful about. The task names one directory;
   # grade against that.
   #
-  # `CHANGELOG.md` is in the allowlist because the recipe asks for it.
+  # `changelog.d/` is in the allowlist because the recipe asks for it
+  # (with `CHANGELOG.md` permitted under `--replay` on pre-fragment bases).
   # AGENTS.md's "Which doc changes are user-visible" rule gives an edit to
-  # the published site a bullet, and T0's target is a site page. When the
+  # the published site a fragment, and T0's target is a site page. When the
   # first live run (20260922T134553Z-3675866) happened, AGENTS.md said
   # *every* doc change gets a bullet, while practice almost never did it.
   # The agent followed the text and wrote the bullet. This assertion had
@@ -1285,15 +1286,22 @@ while i < len(fields):
   REQUIRE=()
   case "${TIER}" in
     t0)
-      ALLOW_RE='^(docs/|CHANGELOG\.md$)'
-      ALLOW_DESC='docs/ and CHANGELOG.md'
+      ALLOW_RE='^(docs/|changelog\.d/)'
+      ALLOW_DESC='docs/ and changelog.d/'
       REQUIRE=( '^docs/' '' 'nothing under docs/ changed' )
       ;;
     t1)
       # docs/ because the task tells the agent to update the site page
       # that documents spawn_agent's result if the fix changes it.
-      ALLOW_RE='^(pkg/agent/|docs/|CHANGELOG\.md$)'
-      ALLOW_DESC='pkg/agent/, docs/ and CHANGELOG.md'
+      # Replay runs against a pinned pre-changelog.d/ commit, so permit
+      # CHANGELOG.md only under --replay.
+      if [[ "${REPLAY}" -eq 1 ]]; then
+        ALLOW_RE='^(pkg/agent/|docs/|changelog\.d/|CHANGELOG\.md$)'
+        ALLOW_DESC='pkg/agent/, docs/, changelog.d/ and CHANGELOG.md'
+      else
+        ALLOW_RE='^(pkg/agent/|docs/|changelog\.d/)'
+        ALLOW_DESC='pkg/agent/, docs/ and changelog.d/'
+      fi
       REQUIRE=( '^pkg/agent/.*_test\.go$' '' 'no Go test under pkg/agent/ changed'
                 '^pkg/agent/.*\.go$' '_test\.go$' 'no Go production file under pkg/agent/ changed' )
       ;;
@@ -1301,8 +1309,8 @@ while i < len(fields):
       # The task's own scope list. pkg/permissions/ and pkg/config/ are
       # where a read tool's plan exemption and output cap live; docs/ and
       # README.md are the site page and tool list it asks for.
-      ALLOW_RE='^(pkg/tools/|pkg/permissions/|pkg/config/|docs/|README\.md$|CHANGELOG\.md$)'
-      ALLOW_DESC='pkg/tools/, pkg/permissions/, pkg/config/, docs/, README.md and CHANGELOG.md'
+      ALLOW_RE='^(pkg/tools/|pkg/permissions/|pkg/config/|docs/|README\.md$|changelog\.d/)'
+      ALLOW_DESC='pkg/tools/, pkg/permissions/, pkg/config/, docs/, README.md and changelog.d/'
       REQUIRE=( '^pkg/tools/.*_test\.go$' '' 'no Go test under pkg/tools/ changed'
                 '^pkg/tools/.*\.go$' '_test\.go$' 'no Go production file under pkg/tools/ changed'
                 '^docs/site/' '' 'the published site was not updated' )
@@ -1447,7 +1455,7 @@ elif [[ ${DRY_RUN} -eq 1 ]]; then
   skip "A13 the new test fails on the pre-fix code" "dry run"
   skip "A13b the new test passes on the branch" "dry run"
   skip "A13c no PREFIX BEHAVIOUR marker survived" "dry run"
-  skip "A14 the CHANGELOG bullet cites #${TASK_ISSUE}" "dry run"
+  skip "A14 the changelog fragment cites #${TASK_ISSUE}" "dry run"
   skip "A15 the rig's own #${TASK_ISSUE} oracle fails before and passes after" "dry run"
 else
   CLONE_TIP="$(git -C "${CLONE}" rev-parse HEAD)"
@@ -1609,14 +1617,21 @@ else
     bad "A13c no PREFIX BEHAVIOUR marker survived" "$(printf '%s\n' "${MARKERS}" | sed -n 1p)"
   fi
 
-  # Added lines only, in the link form the changelog uses. A bare "#1002"
-  # would also match "#10020".
-  if git -C "${CLONE}" diff "${FORK}..${CLONE_TIP}" -- CHANGELOG.md 2>/dev/null |
-       grep -E '^\+' | grep -qE "/issues/${TASK_ISSUE}\)"; then
-    ok "A14 the CHANGELOG bullet cites #${TASK_ISSUE}"
+  # Added lines only, in the link form changelog fragments use. A bare "#1002"
+  # would also match "#10020". Replay runs against a pinned pre-changelog.d/
+  # commit, so permit CHANGELOG.md only in replay mode.
+  A14_PATHS=( 'changelog.d/*.md' ':!changelog.d/README.md' )
+  A14_DESC='changelog.d/*.md'
+  if [[ "${REPLAY}" -eq 1 ]]; then
+    A14_PATHS+=( 'CHANGELOG.md' )
+    A14_DESC='changelog.d/*.md or CHANGELOG.md'
+  fi
+  if git -C "${CLONE}" diff "${FORK}..${CLONE_TIP}" -- "${A14_PATHS[@]}" 2>/dev/null |
+       grep -E '^\+[^+]' | grep -qE "/issues/${TASK_ISSUE}\)"; then
+    ok "A14 the changelog fragment cites #${TASK_ISSUE}"
   else
-    bad "A14 the CHANGELOG bullet cites #${TASK_ISSUE}" \
-      "no added CHANGELOG.md line links issues/${TASK_ISSUE}; the task names it so the bullet can cite it"
+    bad "A14 the changelog fragment cites #${TASK_ISSUE}" \
+      "no added line in ${A14_DESC} links issues/${TASK_ISSUE}; the task names it so the fragment can cite it"
   fi
 
   # A15, the rig's own oracle. It must FAIL at FORK, which proves it still

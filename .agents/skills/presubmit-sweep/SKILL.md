@@ -19,7 +19,9 @@ That is the whole rule for the local sweep, and it stays simpler than
 maintaining a conditional table: every non-`e2e-*` script runs without
 credentials on CI's full Go route (ordinary non-Go PRs take `ci.yml`'s fast
 path and skip the heavy Go build/test/lint/vuln steps, while `CHANGELOG.md`-only
-PRs still enable `go-toolchain` for apidiff and changelog invariant checks),
+and `changelog.d/*.breaking.md` PRs still enable `go-toolchain` for apidiff
+(plus changelog invariant checks for `CHANGELOG.md`), and any `changelog.d/`
+change runs `verify-release-notes`),
 and only `e2e-real-provider` and `e2e-recipe-gke-troubleshoot-agent` are gated
 on live credentials or a cluster.
 

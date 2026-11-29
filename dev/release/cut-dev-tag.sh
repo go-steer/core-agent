@@ -1,31 +1,47 @@
 #!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 #
 # Cut a pre-release (dev / rc / alpha / beta) tag.
 #
-# Mechanical carve: rename `## [Unreleased]` → `## [X.Y.Z-pre] — YYYY-MM-DD`
-# in CHANGELOG.md, insert a fresh empty `## [Unreleased]` above it as the
-# next landing pad, and print the git commands to commit + tag + push.
+# Mechanical fold: validate and fold all fragment files in `changelog.d/`
+# into a new `## [X.Y.Z-pre] — YYYY-MM-DD` section in CHANGELOG.md, delete
+# the folded fragments, leave `## [Unreleased]` as the static pointer, and
+# print the git commands to commit + tag + push.
 #
-# Precondition: `[Unreleased]` must already have real content (agents add
-# a bullet to it on every merged PR, per AGENTS.md). If it's empty or just
-# the "No unreleased changes" boilerplate, we bail early — the dev tag
-# needs a narrative + PR list, and this script is intentionally not the
-# thing that invents them.
+# Precondition: `changelog.d/` must contain at least one fragment file
+# (contributors add a fragment per user-visible PR, per AGENTS.md). If
+# `changelog.d/` is empty, we bail early — the dev tag needs release notes,
+# and this script is intentionally not the thing that invents them.
 #
 # Usage: cut-dev-tag.sh vX.Y.Z-<pre>
-#   e.g.: cut-dev-tag.sh v2.7.0-dev.4
+#   e.g.: cut-dev-tag.sh v3.3.0-dev.1
 #
-# This script edits CHANGELOG.md in place and shows the diff, but does NOT
-# commit, tag, or push. Follow the printed steps to finish the cut.
+# This script edits CHANGELOG.md and removes folded fragments in place,
+# showing the diff, but does NOT commit, tag, or push. Follow the printed
+# steps to finish the cut.
 
 set -euo pipefail
 
-TAG="${1:?TAG required (e.g. v2.7.0-dev.4)}"
+TAG="${1:?TAG required (e.g. v3.3.0-dev.1)}"
 CHANGELOG="${CHANGELOG:-CHANGELOG.md}"
+CHANGELOG_DIR="${CHANGELOG_DIR:-changelog.d}"
+FOLD_HELPER="$(cd "$(dirname "$0")" && pwd)/fold-fragments.py"
 
 # Pre-release tags only. Stable tags flow through docs/release-process.md.
 if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9.]+$ ]]; then
-  echo "error: expected vX.Y.Z-<pre> (e.g. v2.7.0-dev.4); got: ${TAG}" >&2
+  echo "error: expected vX.Y.Z-<pre> (e.g. v3.3.0-dev.1); got: ${TAG}" >&2
   echo "for stable releases see docs/release-process.md" >&2
   exit 1
 fi
@@ -43,12 +59,12 @@ if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
 fi
 
 # Preflight: run the release-time guards that .github/workflows/release.yml
-# runs, BEFORE we carve the CHANGELOG. Motivation (2026-07-18 retag): the
-# v2.7.0-dev.4 tag got cut on a day when the builtin price table was
-# 3 days stale relative to LiteLLM's current catalog. The pricing-freshness
-# guard in release.yml rejected the build, forcing a retag. Running the
-# same guard here catches the drift locally in ~10s instead of a 4-minute
-# CI round-trip that ends in a broken tag.
+# runs, BEFORE we fold fragments into CHANGELOG.md. Motivation (2026-07-18
+# retag): the v2.7.0-dev.4 tag got cut on a day when the builtin price table
+# was 3 days stale relative to LiteLLM's current catalog. The pricing-freshness
+# guard in release.yml rejected the build, forcing a retag. Running the same
+# guard here catches the drift locally in ~10s instead of a 4-minute CI
+# round-trip that ends in a broken tag.
 #
 # Guards mirrored from release.yml — keep in sync when new guards land
 # there. Each one prints its own remediation on failure.
@@ -95,65 +111,27 @@ fi
 echo "── Preflight OK ─────────────────────────────────────────"
 echo ""
 
-# Extract the [Unreleased] section content — everything between the
-# `## [Unreleased]` header and the next `## [` header, excluding both
-# headers themselves.
-UNRELEASED_BODY="$(awk '
-  /^## \[Unreleased\]/ { in_section=1; next }
-  in_section && /^## \[/ { exit }
-  in_section
-' "$CHANGELOG")"
-
-# Refuse to cut a tag when [Unreleased] has nothing real in it. The
-# "No unreleased changes" boilerplate + blank lines is the sentinel.
-STRIPPED="$(printf '%s' "$UNRELEASED_BODY" \
-  | grep -v '^[[:space:]]*$' \
-  | grep -v '^_No unreleased changes' \
-  || true)"
-if [[ -z "$STRIPPED" ]]; then
-  echo "error: [Unreleased] is empty or still the boilerplate stub." >&2
-  echo "add a narrative + Changes by Kind entries under [Unreleased] first," >&2
-  echo "then re-run. (Every PR that merges should already bump [Unreleased];" >&2
-  echo "if this session lands a PR that didn't, backfill before tagging.)" >&2
-  exit 1
-fi
-
-# Compose the replacement: fresh empty [Unreleased] + dated pre-release
-# header carrying the current body.
 TODAY="$(git log -1 --format='%cs')"  # commit-date of HEAD, YYYY-MM-DD
-NEW_UNRELEASED=$'## [Unreleased]\n\n_No unreleased changes since ['"${VERSION}"$']._\n'
 
-# In-place rewrite. Use a python one-liner for clarity; we already
-# depend on python via other release tooling and it beats a fragile
-# multi-line sed/awk for the delimited replacement.
-python3 - "$CHANGELOG" "$TAG" "$TODAY" <<'PY'
-import sys, re
-path, tag, today = sys.argv[1:]
-version = tag.removeprefix("v")
-src = open(path).read()
-
-m = re.search(r"^## \[Unreleased\]\n", src, flags=re.M)
-if not m:
-    sys.exit("error: no `## [Unreleased]` header in " + path)
-
-replacement = (
-    f"## [Unreleased]\n\n"
-    f"_No unreleased changes since [{version}]._\n\n"
-    f"## [{version}] — {today}\n"
-)
-out = src[:m.start()] + replacement + src[m.end():]
-open(path, "w").write(out)
-PY
+python3 "$FOLD_HELPER" fold-dev \
+  --changelog "$CHANGELOG" \
+  --changelog-dir "$CHANGELOG_DIR" \
+  --tag "$TAG" \
+  --date "$TODAY"
 
 # Show what changed so the human can eyeball before committing.
+# Capture before head to avoid SIGPIPE under `set -o pipefail` (#1024).
 echo ""
 echo "── diff ─────────────────────────────────────────────────"
-git --no-pager diff -- "$CHANGELOG" | head -40
+git --no-pager diff --stat -- "$CHANGELOG" "$CHANGELOG_DIR"
+echo ""
+changelog_diff="$(git --no-pager diff -- "$CHANGELOG")"
+head -40 <<<"$changelog_diff"
 echo "..."
 echo "── next steps ───────────────────────────────────────────"
 cat <<EOF
-git add ${CHANGELOG}
-git commit -m "chore(changelog): promote [Unreleased] to [${VERSION}]"
-git tag ${TAG}
+git add ${CHANGELOG} ${CHANGELOG_DIR}
+git commit -s -m "chore(changelog): promote changelog.d/ to [${VERSION}]"
+git -c tag.gpgsign=false tag ${TAG}
 git push origin main ${TAG}
 EOF

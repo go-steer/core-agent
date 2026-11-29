@@ -24,6 +24,12 @@ outputs:
   changelog_changed:
     description: "'true' if CHANGELOG.md changed, 'false' otherwise."
     value: ${{ steps.classify.outputs.changelog_changed }}
+  release_notes_changed:
+    description: "'true' if CHANGELOG.md or changelog.d/ changed, 'false' otherwise."
+    value: ${{ steps.classify.outputs.release_notes_changed }}
+  breaking_fragment_changed:
+    description: "'true' if any changelog.d/*.breaking.md fragment changed, 'false' otherwise."
+    value: ${{ steps.classify.outputs.breaking_fragment_changed }}
 
 runs:
   using: composite

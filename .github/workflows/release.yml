@@ -165,8 +165,9 @@ jobs:
       #
       # Pre-release tags (vX.Y.Z-dev.N / -rc.N / -alpha.N / -beta.N)
       # fall through cleanly: dev tags are cut frequently and shouldn't
-      # each require a per-tag CHANGELOG edit. The helper uses the
-      # [Unreleased] section as the narrative and auto-appends a PR
+      # each require a per-tag CHANGELOG edit. The helper renders any
+      # `changelog.d/` fragments (falling back to `[Unreleased]` on
+      # pre-fragment checkouts) as the narrative and auto-appends a PR
       # list synthesized from `git log vLAST_STABLE..vTAG`.
       #
       # Both paths append the static install/verify footer template.

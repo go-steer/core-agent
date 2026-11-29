@@ -1,6 +1,6 @@
 # Per-PR changelog fragments (`changelog.d/`)
 
-**Status:** proposed, 2026-11-28. Tracking issue: [#1619](https://github.com/go-steer/core-agent/issues/1619).
+**Status:** shipped, 2026-11-28. Tracking issue: [#1619](https://github.com/go-steer/core-agent/issues/1619).
 
 ## TL;DR
 
@@ -100,6 +100,11 @@ Folding must depend only on repository contents (never filesystem `mtime` or git
 - **`compose-release-notes.sh`:** For stable tags, unchanged (extracts `## [X.Y.Z]` from `CHANGELOG.md`). For unpromoted pre-release tags where `CHANGELOG.md` has no matching `## [X.Y.Z-pre]` section, renders any present `changelog.d/*.md` fragments into `### Changes by Kind` as the narrative before appending the `git-cliff` commit list and install footer.
 
 ### D6: CI path routing stays fast and closes the docs-only validation gap
+
+> **Implementation note:** PR #1629 (#1271) unified `ci-docs.yml` into `ci.yml`
+> via `./.github/actions/classify-changes` (`dev/tools/verify-ci-routing`)
+> before #1619 landed, so D6's routing rules are implemented inside `ci.yml`
+> and `dev/tools/verify-ci-routing` rather than the deleted `ci-docs.yml`.
 
 Because `changelog.d/*.md` matches `**/*.md`, `ci.yml` (`paths-ignore`) and `ci-docs.yml` (`paths`) need no new path globs:
 - A Go PR + `changelog.d/<n>.<kind>.md` runs `ci.yml` as today.

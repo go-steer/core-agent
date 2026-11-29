@@ -196,6 +196,8 @@ func allReadOnlyCalls(names []string) bool {
 //
 // Additional terminal shapes (never continued): an operator
 // interrupt-audit row anywhere after the tail (deliberate kill), a
+// watchdog turn-scoped cut row anywhere after the tail (#1300 — the
+// runtime deliberately ended the turn for a loop), a
 // TERMINAL ErrorCode final (see the ErrorCode arm and
 // transientTurnError), an empty-parts agent-authored final (Gemini
 // streaming can close a completed turn with an empty aggregate), a turn
@@ -224,7 +226,7 @@ func ClassifyInterruptedTailWithCalls(events []*session.Event) (interruptedAt ti
 
 // TailVerdict is the full result of tail classification: what the two
 // narrower wrappers above return, plus the operator-facing reason for
-// the one decline that is a JUDGEMENT rather than a reading of shape
+// stand-downs that are not plain completed/interrupted shape checks
 // (see DeclineReason). Callers that log — pkg/compose's triggers — take
 // this form; callers that only branch can keep using the wrappers.
 type TailVerdict struct {
@@ -241,16 +243,14 @@ type TailVerdict struct {
 	InterruptedCalls []string
 
 	// DeclineReason names why a tail that WOULD have been re-driven was
-	// not, in a form fit for one stderr line. It is populated only for
-	// the transient-error budget (#969) — every other terminal shape is
-	// a completed or deliberately-killed turn, where declining is the
-	// unremarkable answer and a log line would be noise. Empty when
-	// Interrupted is true.
+	// not, in a form fit for one stderr line. It is populated for
+	// stand-downs an operator cannot infer purely from conversational
+	// tail shape — the transient-error budget (#969) and a watchdog
+	// turn-cut (#1300) — while completed or operator-interrupted turns
+	// leave it empty. Empty when Interrupted is true.
 	//
-	// It exists because the budget is the one stand-down an operator
-	// cannot infer from the transcript: the session simply goes quiet,
-	// which is indistinguishable from the agent having decided it was
-	// done.
+	// It exists so an operator reading daemon logs can distinguish an
+	// intentional stand-down from a session that simply finished.
 	DeclineReason string
 }
 
@@ -289,6 +289,16 @@ func classifyInterruptedTail(events []*session.Event) TailVerdict {
 		// that work — resurrecting it would be exactly wrong.
 		if ev.Author == interruptAuditAuthor {
 			return TailVerdict{}
+		}
+		// Watchdog turn-scoped cut (#1300): the runtime deliberately
+		// ended this turn because the model was stuck in a loop (such
+		// as plan-churn or no-op-streak). Re-driving it automatically
+		// hands the loop right back to the model — and across a
+		// restart, both the in-memory cut streak and queued feedback
+		// are gone. Leave the session unhalted for the next human
+		// message, but do not auto-continue the cut turn.
+		if isWatchdogTurnCutEvent(ev) {
+			return TailVerdict{DeclineReason: "turn was cut by the watchdog — not re-driving until a human message arrives"}
 		}
 		// In-band model error final: the turn ENDED and the error was
 		// already delivered. Whether there is anything to CONTINUE
@@ -415,6 +425,20 @@ func classifyInterruptedTail(events []*session.Event) TailVerdict {
 		}
 	}
 	return TailVerdict{}
+}
+
+// isWatchdogTurnCutEvent reports whether ev is a durable record of a
+// turn-scoped behavioral watchdog cut in flight (#1300).
+//
+// Matched specifically on GuardrailTurnTrip (guardrail=="watchdog" &&
+// halted_turn) rather than on turn-error's cut_by so a session-scoped
+// halt (agent/guardrail-trip) still reaches lockClassifyInject's
+// RestoreGuardrails + GuardrailHalted path (acSkippedGuardrailHalt),
+// and a per-turn cost-ceiling cut keeps its #1258 tail-verdict
+// invariance.
+func isWatchdogTurnCutEvent(ev *session.Event) bool {
+	gt, ok := wire.GuardrailTurnTrip(ev)
+	return ok && gt.Guardrail == wire.GuardrailWatchdog && gt.HaltedTurn
 }
 
 // isAutoContinueNoteText reports whether committed user text is a

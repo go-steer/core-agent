@@ -77,6 +77,18 @@ type ToolResult struct {
 	// the encoding is stable across calls within a process. The agent
 	// tap computes it in pkg/agent/watchdog.go.
 	Digest string
+
+	// UpdatedArtifact is the tool's own assertion that this invocation
+	// overwrote an existing artifact in place — the reserved
+	// "updated_artifact" key in the response, opted into per tool
+	// (#1300). Empty means the call was not an in-place rewrite. Read
+	// by PlanChurnSignal.
+	//
+	// Parallels NoOp: a single fact the tool knows about its own call,
+	// carrying the target artifact identifier so the detector can count
+	// consecutive rewrites of the SAME artifact without parsing any
+	// tool's private outcome vocabulary.
+	UpdatedArtifact string
 }
 
 // Failed reports whether the call errored.
@@ -119,9 +131,10 @@ type TurnObserver interface {
 
 // SignalTurnObserver is that extension one level down, for signals
 // inside DefaultWatchdog. A Signal that doesn't implement it keeps its
-// state across turns, which is right for every streak detector here:
-// a streak is already self-limiting, because the next call that breaks
-// it clears it whether or not a turn ended in between.
+// state across turns, which is right for most streak detectors here
+// (a streak is self-limiting when the next differing call breaks it);
+// turn-scoped signals such as NoNewStateSignal and PlanChurnSignal
+// implement it to reset at every turn boundary.
 type SignalTurnObserver interface {
 	ObserveTurnStart()
 }

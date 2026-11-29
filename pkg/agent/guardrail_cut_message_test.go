@@ -126,15 +126,21 @@ func TestTurnCutReasonStillReportsScopeAndStreak(t *testing.T) {
 	}
 }
 
-// The two guardrails say the shared half identically. They are mirror
-// images by intent and drifted here before; a const only holds that if
-// something reads it back off the emitted strings.
+// Both guardrails carry their exact no-next-turn clause verbatim (#1140,
+// #1300): cost_ceiling uses turnCutNoNextTurn (auto-continue may still
+// continue an expensive turn), while watchdog uses watchdogTurnCutNoNextTurn
+// (auto-continue deliberately stands down on a watchdog-cut loop).
 func TestBothGuardrailsShareTheNoNextTurnClause(t *testing.T) {
 	t.Parallel()
 
+	want := map[string]string{
+		"cost_ceiling": turnCutNoNextTurn,
+		"watchdog":     watchdogTurnCutNoNextTurn,
+	}
 	for guardrail, reason := range cutReasons(t) {
-		if !strings.Contains(reason, turnCutNoNextTurn) {
-			t.Errorf("%s cut reason does not carry the shared clause verbatim:\n want: %q\n got:  %q", guardrail, turnCutNoNextTurn, reason)
+		clause := want[guardrail]
+		if !strings.Contains(reason, clause) {
+			t.Errorf("%s cut reason does not carry its clause verbatim:\n want: %q\n got:  %q", guardrail, clause, reason)
 		}
 	}
 }

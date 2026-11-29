@@ -1214,3 +1214,69 @@ func TestAutoContinue_AmbiguousMutatingBeyondTailWindowAndNoBreakerInflation(t *
 		t.Errorf("breakerTripped() = true (bootsWithAttempts=%d); ambiguous-effect stand-downs must not inflate the boot breaker", guards.bootsWithAttempts)
 	}
 }
+
+// #1300: a turn cut in flight by a turn-scoped watchdog signal (plan-churn or
+// no-op-streak) leaves the session unhalted for the next operator prompt, but
+// auto-continue must stand down — both in-process and after a restart — rather
+// than re-driving the session back into the same revise loop.
+func TestAutoContinue_StandsDownAfterWatchdogTurnCutAcrossRestart(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	tripEv := attach.NewGuardrailTurnTripEvent(
+		attach.GuardrailWatchdog,
+		"watchdog cut the turn (plan-churn): record_plan updated the same artifact 12 times in a row",
+		true,
+	)
+	tripEv.Timestamp = now.Add(-30 * time.Second)
+	errEv := attach.NewTurnErrorEvent(
+		attach.TurnError{Kind: attach.TurnErrorCanceled, Message: "turn canceled"},
+		"p-1300",
+		attach.TurnErrorWatchdog,
+	)
+	errEv.Timestamp = now.Add(-29 * time.Second)
+
+	h := seedAC(t,
+		acUserEvent("fix the bug", now.Add(-5*time.Minute)),
+		acCallEvent("record_plan", now.Add(-time.Minute)),
+		tripEv,
+		errEv,
+	)
+
+	// Fresh agent simulating a post-restart daemon with zero in-memory
+	// watchdogTurnCutStreak and no queued feedback.
+	restarted := acAgent(t, h)
+	if halted, reason := restarted.GuardrailHalted(); halted {
+		t.Fatalf("precondition: turn-scoped cut must not restore as a session halt (%q)", reason)
+	}
+
+	// Lazy-resume path (maybeAutoContinue) must stand down without injecting.
+	if got := lockClassifyInject(ctx, AutoContinueConfig{EventLog: h, Freshness: time.Hour}, restarted, "core-agent", acUser, acSID); got != acSkippedNotInterrupted {
+		t.Fatalf("lockClassifyInject after watchdog turn cut = %v, want acSkippedNotInterrupted", got)
+	}
+	if msgs := restarted.DrainInbox(); len(msgs) != 0 {
+		t.Fatalf("auto-continue injected %v after a watchdog turn cut, want empty inbox", msgs)
+	}
+
+	// Startup-session path must also stand down without burning boot-log attempts.
+	AutoContinueStartupSession(ctx, h, restarted, time.Hour)
+	if msgs := restarted.DrainInbox(); len(msgs) != 0 {
+		t.Fatalf("AutoContinueStartupSession injected %v after a watchdog turn cut, want empty inbox", msgs)
+	}
+
+	// Boot-scan path must not even resume or enqueue the watchdog-cut session,
+	// nor burn an attempt in the boot log.
+	deps := scanDeps(t, h)
+	putACLRow(t, deps.ACLStore, acSID)
+	AutoContinueBootScan(deps, 10)
+	boots, err := h.RecentBoots(ctx, time.Now().Add(-time.Minute))
+	if err != nil {
+		t.Fatalf("RecentBoots: %v", err)
+	}
+	for _, b := range boots {
+		if len(b.Attempted) != 0 {
+			t.Fatalf("AutoContinueBootScan attempted %v after a watchdog turn cut, want none", b.Attempted)
+		}
+	}
+}

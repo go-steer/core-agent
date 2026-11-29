@@ -236,9 +236,9 @@ func lockClassifyInject(ctx context.Context, cfg AutoContinueConfig, ag *agent.A
 	if !verdict.Interrupted {
 		// Most declines are a completed or deliberately-killed turn and
 		// say nothing worth a line. The classifier populates a reason
-		// only for the stand-down an operator cannot see in the
-		// transcript — the transient-error budget (#969), where the
-		// session just goes quiet.
+		// for non-conversational stand-downs — the transient-error
+		// budget (#969) and a watchdog turn-cut (#1300) — so the daemon
+		// log explains why the session went quiet.
 		if verdict.DeclineReason != "" {
 			fmt.Fprintf(os.Stderr, "core-agent: session %s: auto-continue: standing down: %s\n", sid, verdict.DeclineReason)
 		}

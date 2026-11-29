@@ -64,7 +64,15 @@
 //     tool makes about its own result, so this one infers nothing
 //     and is Critical. See noop.go.
 //
-//   - A progress-stall detector (#655), the third consumer of that
+//   - A plan-churn detector (#1300), the third consumer of that
+//     outcome stream: twelve consecutive in-place updates to the same
+//     artifact within one turn with no other tool call in between.
+//     Opt-in via the tool's own `updated_artifact` claim, matching
+//     NoOpStreakSignal, and Critical at ScopeTurn so it cuts a
+//     record_plan revise loop without halting the session. See
+//     planchurn.go.
+//
+//   - A progress-stall detector (#655), the fourth consumer of that
 //     outcome stream and the first that reads the result's *payload*:
 //     six results in a row carrying data the turn has already seen. It
 //     is the answer to the deferred "these two calls ask the same
@@ -323,9 +331,14 @@ const DefaultRepeatThreshold = 5
 //     succeeding in between, i.e. an agent with no verified evidence
 //     about anything (#639).
 //   - NoOpStreak (3 in a row): three tool RESULTS each declaring the
-//     call changed nothing. The only signal that needs no inference —
-//     the tools said it themselves — and the one that reaches the
-//     free-text loop the four above structurally cannot (#907).
+//     call changed nothing. Needs no inference — the tools said it
+//     themselves — and reaches the free-text loop the four above
+//     structurally cannot (#907).
+//   - PlanChurn (12 in a row): twelve consecutive in-place updates to
+//     the same artifact within one turn with no other tool call in
+//     between, read from the tool's own `updated_artifact` claim
+//     (#1300). Turn-scoped Critical so a record_plan revise loop is cut
+//     without halting the session.
 //   - NoNewState (6 in a row): six results whose payloads this turn has
 //     already seen. Keys on the ANSWER rather than the call, which is
 //     how it catches "these two calls ask the same question
@@ -334,12 +347,13 @@ const DefaultRepeatThreshold = 5
 //     text between them. The only signal that compares nothing, so the
 //     only one with no evasion other than talking (#655).
 //
-// Four of the eight are Critical, so they halt under --watchdog=enforce.
+// Five of the nine are Critical, so they stop under --watchdog=enforce
+// (three session-scoped, and NoOpStreak + PlanChurn turn-scoped).
 // The three args-keyed loop detectors qualify because each can prove
 // the calls are identical, so the agent is provably learning nothing;
-// NoOpStreak qualifies for the opposite reason — it proves nothing and
-// infers nothing, because a no-op is a claim the tool made about its
-// own result. RepeatedToolName is Warn despite being a loop signal,
+// NoOpStreak and PlanChurn qualify for the opposite reason — they read
+// facts the tool reported about its own results rather than guessing
+// from arguments. RepeatedToolName is Warn despite being a loop signal,
 // because keying on the name alone cannot distinguish a loop from a
 // sweep and halting a working agent is worse than missing a slow one —
 // see RepeatedToolNameSignal. ToolFailureStreak is Warn for a related
@@ -365,6 +379,7 @@ func NewDefaultWatchdog() *DefaultWatchdog {
 			NewRepeatedToolNameSignal(DefaultToolNameRun, DefaultRepeatThreshold),
 			NewToolFailureStreakSignal(DefaultFailureStreak),
 			NewNoOpStreakSignal(DefaultNoOpStreak),
+			NewPlanChurnSignal(DefaultPlanChurnThreshold),
 			NewNoNewStateSignal(DefaultStallRun, DefaultStallMemory),
 			NewToolsWithoutTextSignal(DefaultToolsWithoutText),
 		},

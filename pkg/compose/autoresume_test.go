@@ -27,6 +27,7 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/internal/effects"
+	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 )
 
@@ -491,5 +492,162 @@ func TestAutoResume_RepairStampAndRetryAfterFailedResume(t *testing.T) {
 	}
 	if turn3Repair != nil {
 		t.Errorf("Turn 3 repair = %+v, want nil on user-tail turn", turn3Repair)
+	}
+}
+
+// #1300: boot-time AutoResumer must not re-drive a turn cut in flight by a
+// turn-scoped watchdog trip (or a durably halted session), while still resuming
+// a later turn initiated by a fresh human prompt if that turn crashes.
+func TestAutoResumeSkipsWatchdogTurnCutAndDurableHalt(t *testing.T) {
+	t.Parallel()
+	h := openSchedLeaseHandle(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	rpResp := adksession.NewEvent(ctx, "inv-call-rp")
+	rpResp.Author = "core_agent"
+	rpResp.Timestamp = now.Add(-50 * time.Second)
+	rpResp.Content = &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{
+				ID: "call-rp", Name: "read_tool", Response: map[string]any{"outcome": "updated"},
+			},
+		}},
+	}
+	cutEv := wire.NewGuardrailTurnTripEvent(wire.GuardrailWatchdog, "watchdog cut the turn (plan-churn)", true)
+	cutEv.Timestamp = now.Add(-30 * time.Second)
+	seedARSession(t, h, "alice", "s-wd-cut",
+		arUserText("fix the bug", now.Add(-2*time.Minute)),
+		arModelCall("call-rp", "read_tool", now.Add(-time.Minute)),
+		rpResp,
+		cutEv,
+	)
+
+	haltEv := wire.NewGuardrailHaltEvent(wire.GuardrailWatchdog, "watchdog halted the agent (plan-churn)", true)
+	haltEv.Timestamp = now.Add(-30 * time.Second)
+	seedARSession(t, h, "alice", "s-wd-halt",
+		arUserText("fix the bug", now.Add(-2*time.Minute)),
+		arModelCall("call-rp-2", "read_tool", now.Add(-time.Minute)),
+		haltEv,
+	)
+
+	var resumed []string
+	ar := NewAutoResumer(AutoResumeConfig{
+		Handle:          h,
+		AppName:         "core-agent",
+		IsReadOnly:      arPred(),
+		FreshnessWindow: time.Hour,
+		Resume: func(_ context.Context, _, sessionID string, _ *genai.Content) error {
+			resumed = append(resumed, sessionID)
+			return nil
+		},
+	})
+	if n := ar.Run(ctx); n != 0 {
+		t.Fatalf("Run() = %d (resumed=%v), want 0 for watchdog-cut and durably-halted sessions", n, resumed)
+	}
+
+	// After a human sends a fresh prompt on the turn-cut (unhalted) session and
+	// that turn crashes mid-tool, AutoResumer resumes normally again.
+	resp, err := h.Service.Get(ctx, &adksession.GetRequest{
+		AppName: "core-agent", UserID: "alice", SessionID: "s-wd-cut",
+	})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if err := h.Service.AppendEvent(ctx, resp.Session, arUserText("try again without revising", now.Add(-10*time.Second))); err != nil {
+		t.Fatalf("AppendEvent user: %v", err)
+	}
+	resp, err = h.Service.Get(ctx, &adksession.GetRequest{
+		AppName: "core-agent", UserID: "alice", SessionID: "s-wd-cut",
+	})
+	if err != nil {
+		t.Fatalf("Get 2: %v", err)
+	}
+	if err := h.Service.AppendEvent(ctx, resp.Session, arModelCall("call-after", "read_tool", now.Add(-5*time.Second))); err != nil {
+		t.Fatalf("AppendEvent call: %v", err)
+	}
+
+	if n := ar.Run(ctx); n != 1 || len(resumed) != 1 || resumed[0] != "s-wd-cut" {
+		t.Fatalf("after fresh human turn crashed: Run() = %d resumed=%v, want 1 [s-wd-cut]", n, resumed)
+	}
+}
+
+// #1300 adversarial-review regressions:
+//   - a trailing branched (subagent) event after a watchdog turn-cut must not
+//     clear the parent's watchdog stand-down;
+//   - a cost_ceiling turn-trip does not veto AutoResumer;
+//   - an operator guardrail-reset unblocks a previously halted session.
+func TestAutoResumeWatchdogGuardEdgeCases(t *testing.T) {
+	t.Parallel()
+	h := openSchedLeaseHandle(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// 1. Watchdog turn-cut followed by a branched subagent event: must stay skipped.
+	rpResp := adksession.NewEvent(ctx, "inv-rp")
+	rpResp.Author = "core_agent"
+	rpResp.Timestamp = now.Add(-50 * time.Second)
+	rpResp.Content = &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{ID: "c-rp", Name: "read_tool", Response: map[string]any{"ok": true}},
+		}},
+	}
+	wdCut := wire.NewGuardrailTurnTripEvent(wire.GuardrailWatchdog, "watchdog cut (plan-churn)", true)
+	wdCut.Timestamp = now.Add(-40 * time.Second)
+	branchedUser := arUserText("subagent prompt", now.Add(-30*time.Second))
+	branchedUser.Branch = "sub.worker"
+	seedARSession(t, h, "alice", "s-wd-branch",
+		arUserText("fix bug", now.Add(-2*time.Minute)),
+		arModelCall("c-rp", "read_tool", now.Add(-time.Minute)),
+		rpResp,
+		wdCut,
+		branchedUser,
+	)
+
+	// 2. Cost-ceiling turn-trip: AutoResumer does NOT treat cost cuts as watchdog cuts.
+	costCut := wire.NewGuardrailTurnTripEvent(wire.GuardrailCostCeiling, "per-turn cost ceiling exceeded", true)
+	costCut.Timestamp = now.Add(-40 * time.Second)
+	seedARSession(t, h, "alice", "s-cost-cut",
+		arUserText("big task", now.Add(-2*time.Minute)),
+		arModelCall("c-cost", "read_tool", now.Add(-time.Minute)),
+		costCut,
+	)
+
+	// 3. Durable halt cleared by guardrail-reset: unblocked and resumed.
+	haltEv := wire.NewGuardrailHaltEvent(wire.GuardrailWatchdog, "halted", true)
+	haltEv.Timestamp = now.Add(-45 * time.Second)
+	resetEv := wire.NewGuardrailResetAuditEvent("alice", []string{wire.GuardrailWatchdog}, 0)
+	resetEv.Timestamp = now.Add(-35 * time.Second)
+	seedARSession(t, h, "alice", "s-reset",
+		arUserText("retry after reset", now.Add(-2*time.Minute)),
+		arModelCall("c-reset", "read_tool", now.Add(-time.Minute)),
+		haltEv,
+		resetEv,
+	)
+
+	got := map[string]bool{}
+	ar := NewAutoResumer(AutoResumeConfig{
+		Handle:          h,
+		AppName:         "core-agent",
+		IsReadOnly:      arPred(),
+		FreshnessWindow: time.Hour,
+		Resume: func(_ context.Context, _, sessionID string, _ *genai.Content) error {
+			got[sessionID] = true
+			return nil
+		},
+	})
+	if n := ar.Run(ctx); n != 2 {
+		t.Fatalf("Run() = %d (resumed=%v), want 2 (s-cost-cut and s-reset)", n, got)
+	}
+	if got["s-wd-branch"] {
+		t.Error("branched event after watchdog turn-cut defeated AutoResumer stand-down")
+	}
+	if !got["s-cost-cut"] {
+		t.Error("cost_ceiling turn-trip unexpectedly blocked AutoResumer")
+	}
+	if !got["s-reset"] {
+		t.Error("reset guardrail halt still blocked AutoResumer")
 	}
 }

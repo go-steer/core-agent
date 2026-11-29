@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -561,7 +562,15 @@ func runSubagentInvocation(
 	childCtx, served := buildSubagentChildContext(toolCtx, name, args.Request)
 	childCtx, reqText, finishTurn := opts.Inner.prepareSubagentTurn(childCtx, wrapped, fullBranch, innerAppName, innerUserID, subagentSessionID, args.Request, opts.Gate)
 
-	msg := buildSubagentTurnMessage(childCtx, toolCtx, parentService, innerAppName, innerUserID, subagentSessionID, reqText)
+	msg, staleRefusal, msgErr := buildSubagentTurnMessage(childCtx, toolCtx, parentService, innerAppName, innerUserID, subagentSessionID, name, reqText)
+	if msgErr != nil {
+		finishTurn(msgErr)
+		return "", nil, "", calls, "", msgErr
+	}
+	if staleRefusal != "" {
+		finishTurn(nil)
+		return "", nil, "", calls, staleRefusal, nil
+	}
 	runFn := resolveSubagentRunFn(r, opts, parentSessionID, name)
 	var sb strings.Builder
 	// gen_ai.agent.invocation.duration (#338): the sync subagent
@@ -805,9 +814,12 @@ func attachSubagentCostPreflight(
 }
 
 type childConfirmationPark struct {
-	hint    string
-	payload any
+	interruptID string
+	hint        string
+	payload     any
 }
+
+const bubbledChildInterruptKey = "child_interrupt_id"
 
 func resolveSubagentPlugins(opts SubagentOptions) []*plugin.Plugin {
 	if opts.PluginConfig != nil && len(opts.PluginConfig.Plugins) > 0 {
@@ -837,47 +849,106 @@ func buildSubagentTurnMessage(
 	ctx context.Context,
 	toolCtx adkagent.Context,
 	parentService session.Service,
-	appName, userID, subagentSessionID, reqText string,
-) *genai.Content {
+	appName, userID, subagentSessionID, name, reqText string,
+) (*genai.Content, string, error) {
 	if toolCtx != nil {
 		if c := toolCtx.ToolConfirmation(); c != nil {
-			if msg := buildChildConfirmationResumeMessage(ctx, parentService, appName, userID, subagentSessionID, c); msg != nil {
-				return msg
-			}
+			return buildChildConfirmationResumeMessage(ctx, toolCtx, parentService, appName, userID, subagentSessionID, name, c)
 		}
 	}
-	return genai.NewContentFromText(reqText, genai.RoleUser)
+	return genai.NewContentFromText(reqText, genai.RoleUser), "", nil
 }
 
 func buildChildConfirmationResumeMessage(
 	ctx context.Context,
+	toolCtx adkagent.Context,
 	svc session.Service,
-	appName, userID, subagentSessionID string,
+	appName, userID, subagentSessionID, name string,
 	c *toolconfirmation.ToolConfirmation,
-) *genai.Content {
-	if svc == nil || c == nil {
-		return nil
+) (*genai.Content, string, error) {
+	if svc == nil {
+		return nil, "", fmt.Errorf("subagent %q: cannot resume confirmation without session service", name)
 	}
 	resp, err := svc.Get(ctx, &session.GetRequest{
 		AppName:   appName,
 		UserID:    userID,
 		SessionID: subagentSessionID,
 	})
-	if err != nil || resp == nil || resp.Session == nil {
-		return nil
+	if err != nil {
+		return nil, "", fmt.Errorf("subagent %q: load child session %s for confirmation resume: %w", name, subagentSessionID, err)
 	}
+	if resp == nil || resp.Session == nil {
+		return nil, "", fmt.Errorf("subagent %q: child session %s not found for confirmation resume", name, subagentSessionID)
+	}
+	expectedID := bubbledChildInterruptID(toolCtx)
+	var approvalParks []eventlog.ParkedCall
 	for _, park := range eventlog.ScanPendingParks(resp.Session.Events()) {
 		if park.Awaiting != eventlog.AwaitingApproval || park.InterruptID == "" {
 			continue
 		}
-		fr := genai.NewPartFromFunctionResponse(toolconfirmation.FunctionCallName, map[string]any{
-			"confirmed": c.Confirmed,
-			"payload":   c.Payload,
-		})
-		fr.FunctionResponse.ID = park.InterruptID
-		return &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{fr}}
+		approvalParks = append(approvalParks, park)
+		if expectedID == "" || park.InterruptID == expectedID {
+			fr := genai.NewPartFromFunctionResponse(toolconfirmation.FunctionCallName, map[string]any{
+				"confirmed": c.Confirmed,
+				"payload":   c.Payload,
+			})
+			fr.FunctionResponse.ID = park.InterruptID
+			return &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{fr}}, "", nil
+		}
 	}
-	return nil
+	if len(approvalParks) > 0 {
+		hints := make([]string, 0, len(approvalParks))
+		for _, p := range approvalParks {
+			hints = append(hints, p.Message)
+		}
+		return nil, fmt.Sprintf("subagent %q refused stale approval verdict for interrupt %s (already resolved or changed); open child approval park(s) in session %s require fresh review: %s",
+			name, expectedID, subagentSessionID, strings.Join(hints, "; ")), nil
+	}
+	return nil, fmt.Sprintf("subagent %q confirmation for session %s has no open approval park (verdict is stale and was not replayed)", name, subagentSessionID), nil
+}
+
+func bubbledChildInterruptID(toolCtx adkagent.Context) string {
+	if toolCtx == nil || toolCtx.Session() == nil || toolCtx.FunctionCallID() == "" {
+		return ""
+	}
+	parentCallID := toolCtx.FunctionCallID()
+	var matched string
+	for ev := range toolCtx.Session().Events().All() {
+		if ev == nil || ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p == nil || p.FunctionCall == nil || p.FunctionCall.Name != toolconfirmation.FunctionCallName {
+				continue
+			}
+			d := approval.DescribeConfirmation(p.FunctionCall.Args)
+			if d.CallID != parentCallID {
+				continue
+			}
+			if cid, _ := d.Request[bubbledChildInterruptKey].(string); cid != "" {
+				matched = cid
+			}
+		}
+	}
+	return matched
+}
+
+func attachChildInterruptID(payload any, childInterruptID string) any {
+	if childInterruptID == "" {
+		return payload
+	}
+	if m, ok := payload.(map[string]any); ok {
+		cloned := maps.Clone(m)
+		if cloned == nil {
+			cloned = make(map[string]any, 1)
+		}
+		cloned[bubbledChildInterruptKey] = childInterruptID
+		return cloned
+	}
+	return map[string]any{
+		bubbledChildInterruptKey: childInterruptID,
+		"request":                payload,
+	}
 }
 
 func extractChildConfirmationPark(ev *session.Event) *childConfirmationPark {
@@ -906,7 +977,7 @@ func extractChildConfirmationPark(ev *session.Event) *childConfirmationPark {
 		} else {
 			payload = p.FunctionCall.Args
 		}
-		return &childConfirmationPark{hint: hint, payload: payload}
+		return &childConfirmationPark{interruptID: p.FunctionCall.ID, hint: hint, payload: payload}
 	}
 	return nil
 }
@@ -942,7 +1013,8 @@ func handleChildConfirmationParks(
 	if len(parks) > 1 {
 		hint = fmt.Sprintf("%s (+%d additional parked call(s) in subagent session %s)", hint, len(parks)-1, subagentSessionID)
 	}
-	if err := toolCtx.RequestConfirmation(hint, primary.payload); err != nil {
+	payload := attachChildInterruptID(primary.payload, primary.interruptID)
+	if err := toolCtx.RequestConfirmation(hint, payload); err != nil {
 		return "", fmt.Errorf("subagent %q: bubble confirmation park: %w", name, err), true
 	}
 	return fmt.Sprintf("subagent %q parked awaiting operator approval: %s (the mutating call has NOT been made; finish read-only work and wait for operator decision)", name, hint), nil, true
@@ -969,7 +1041,7 @@ func collectChildApprovalParks(
 				if hint == "" {
 					hint = approval.CallKey(p.ProposedTool, p.ProposedArgs)
 				}
-				out = append(out, childConfirmationPark{hint: hint, payload: p.Payload})
+				out = append(out, childConfirmationPark{interruptID: p.InterruptID, hint: hint, payload: p.Payload})
 			}
 			if len(out) > 0 {
 				return out

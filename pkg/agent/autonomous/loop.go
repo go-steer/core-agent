@@ -204,13 +204,13 @@ func (l *turnLoop) handleTurnError(turnRes turnResult, turnErr error, prompt *st
 }
 
 func (l *turnLoop) checkStopAfterTurn(turnRes turnResult) bool {
+	if turnRes.awaitingApproval {
+		l.result.Reason = StopReasonDeferred
+		return true
+	}
 	if turnRes.doneSignaled {
 		l.result.Reason = StopReasonCompleted
 		bankReturn(&l.result, turnRes)
-		return true
-	}
-	if turnRes.awaitingApproval {
-		l.result.Reason = StopReasonDeferred
 		return true
 	}
 	if turnRes.costCapped {

@@ -79,6 +79,7 @@ func SubSessionScannerFor(svc session.Service, appName, userID string, pred Pred
 			})
 			if err == nil && listResp != nil {
 				var matched bool
+				var partial bool
 				var out []DanglingIntent
 				for _, s := range listResp.Sessions {
 					if s == nil || !strings.HasPrefix(s.ID(), bgPrefix) {
@@ -90,13 +91,14 @@ func SubSessionScannerFor(svc session.Service, appName, userID string, pred Pred
 						SessionID: s.ID(),
 					})
 					if getErr != nil || getResp == nil || getResp.Session == nil {
+						partial = true
 						continue
 					}
 					matched = true
 					scan := ScanDangling(getResp.Session.Events(), pred, subAgents)
 					out = append(out, scan.Mutating...)
 				}
-				if matched {
+				if matched && !partial {
 					sortByTimestamp(out)
 					return out, true
 				}
@@ -290,8 +292,11 @@ func findApprovedSubRunIntents(events session.Events, approvedIDs map[string]boo
 				ToolName:     toolName,
 				CallID:       callID,
 				InvocationID: ev.InvocationID,
-				Timestamp:    ev.Timestamp,
-				EventIndex:   -1,
+				// Stamp execution-resume time rather than the earlier park
+				// timestamp so an AckEffects recorded before operator approval
+				// cannot clear an intent that only begins executing now.
+				Timestamp:  time.Now().UTC(),
+				EventIndex: -1,
 			})
 		}
 	}

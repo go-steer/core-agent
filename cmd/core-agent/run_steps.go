@@ -1449,6 +1449,14 @@ func (s *runState) openSessionEventlogAndAutoContinue(opts []agent.Option) int {
 }
 
 func (s *runState) appendDurableGateOpts() int {
+	if s.approvalNotifier.Load() == nil {
+		approvalNotifier, err := approvalnotify.New(s.cfg, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "core-agent: %v\n", err)
+			return runner.ExitConfigError
+		}
+		s.approvalNotifier.Store(approvalNotifier)
+	}
 	durableOpts, err := compose.BuildDurableGateOptions(compose.DurableGateDeps{
 		Cfg:       s.cfg,
 		Gate:      s.gate,
@@ -1661,12 +1669,16 @@ func (s *runState) startAttachServer() int {
 	s.adapterOpts = append(s.adapterOpts, attachadapter.WithPromptBroker(promptBroker))
 	s.gate.SetPrompter(promptBroker)
 
-	approvalNotifier, err := approvalnotify.New(s.cfg, nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "core-agent: %v\n", err)
-		return runner.ExitConfigError
+	approvalNotifier := s.approvalNotifier.Load()
+	if approvalNotifier == nil {
+		var err error
+		approvalNotifier, err = approvalnotify.New(s.cfg, nil)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "core-agent: %v\n", err)
+			return runner.ExitConfigError
+		}
+		s.approvalNotifier.Store(approvalNotifier)
 	}
-	s.approvalNotifier.Store(approvalNotifier)
 	approvalNotifier.Attach(promptBroker, primarySessionID(&s.agentRef))
 	if t := approvalNotifier.Target(); t != "" {
 		fmt.Fprintf(os.Stderr, "core-agent: unanswered permission prompts will be announced on alert target %q\n", t)
@@ -1686,11 +1698,12 @@ func (s *runState) startAttachServer() int {
 	}
 	if s.opts.attach.PeerHub {
 		if s.opts.attach.PeerStateFile != "" {
-			s.peerReg, err = attach.NewPeerRegistryWithState(s.opts.attach.PeerStateFile)
+			peerReg, err := attach.NewPeerRegistryWithState(s.opts.attach.PeerStateFile)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "core-agent: peer state: %v\n", err)
 				return runner.ExitConfigError
 			}
+			s.peerReg = peerReg
 		} else {
 			s.peerReg = attach.NewPeerRegistry()
 		}

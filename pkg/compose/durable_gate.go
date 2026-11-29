@@ -260,16 +260,20 @@ func resolveComposeEffectPredicate(deps DurableGateDeps) effects.Predicate {
 		return base
 	}
 	return func(name string) effects.Class {
-		if subSet[name] && !effects.IsBuiltinOrControl(name) {
+		if _, explicit := overrides[name]; explicit || effects.IsBuiltinOrControl(name) {
+			return base(name)
+		}
+		if subSet[name] {
 			return effects.ClassSpawning
 		}
 		cls := base(name)
-		if cls == effects.ClassMutating && hint != nil && !effects.IsBuiltinOrControl(name) {
-			if _, explicit := overrides[name]; !explicit {
-				if _, sufExplicit := matchSuffixOverride(overrides, name); !sufExplicit {
-					if ro, known := hint(name); known && ro {
+		if hint != nil {
+			if _, sufExplicit := matchSuffixOverride(overrides, name); !sufExplicit {
+				if ro, known := hint(name); known {
+					if ro {
 						return effects.ClassReadOnly
 					}
+					return effects.ClassMutating
 				}
 			}
 		}
@@ -317,10 +321,12 @@ func buildToolsetReadOnlyHint(toolsets []adktool.Toolset) effects.ReadOnlyHint {
 	var (
 		hintOnce    sync.Once
 		readOnlyMap map[string]bool
+		mutatingMap map[string]bool
 	)
 	return func(toolName string) (bool, bool) {
 		hintOnce.Do(func() {
 			readOnlyMap = make(map[string]bool)
+			mutatingMap = make(map[string]bool)
 			for _, ts := range toolsets {
 				if ts == nil {
 					continue
@@ -330,12 +336,20 @@ func buildToolsetReadOnlyHint(toolsets []adktool.Toolset) effects.ReadOnlyHint {
 					continue
 				}
 				for _, t := range list {
-					if t != nil && tools.IsReadOnlyTool(t) {
+					if t == nil {
+						continue
+					}
+					if tools.IsReadOnlyTool(t) {
 						readOnlyMap[t.Name()] = true
+					} else {
+						mutatingMap[t.Name()] = true
 					}
 				}
 			}
 		})
+		if mutatingMap[toolName] {
+			return false, true
+		}
 		if readOnlyMap[toolName] {
 			return true, true
 		}

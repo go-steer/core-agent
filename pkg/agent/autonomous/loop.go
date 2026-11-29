@@ -209,6 +209,10 @@ func (l *turnLoop) checkStopAfterTurn(turnRes turnResult) bool {
 		bankReturn(&l.result, turnRes)
 		return true
 	}
+	if turnRes.awaitingApproval {
+		l.result.Reason = StopReasonDeferred
+		return true
+	}
 	if turnRes.costCapped {
 		l.result.Reason = StopReasonMaxCost
 		return true

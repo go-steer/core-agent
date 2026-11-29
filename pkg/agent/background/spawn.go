@@ -30,6 +30,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/agent/autonomous"
 	"github.com/go-steer/core-agent/v3/pkg/agent/internal/subsession"
+	"github.com/go-steer/core-agent/v3/pkg/approval"
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/memory"
@@ -470,6 +471,9 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		}
 		if m.gate != nil {
 			opts = append(opts, autonomous.WithPermissionsGate(m.gate))
+			if parentHasWriteGate(parent) {
+				opts = append(opts, autonomous.WithDurableWriteGate())
+			}
 		}
 		if sched != nil {
 			opts = append(opts, autonomous.WithScheduler(sched), autonomous.WithScheduleHook(handle.setWake))
@@ -880,8 +884,26 @@ func (m *Manager) newSpawnAgentBuilder(parent *agent.Agent, subModel adkmodel.LL
 		if maxDepth > 0 {
 			opts = append(opts, agent.WithSubagentMaxDepth(maxDepth))
 		}
+		if plugins := parent.Plugins(); len(plugins) > 0 {
+			opts = append(opts, agent.WithPlugins(plugins...))
+		}
+		if wrap := parent.SubRunWrapper(); wrap != nil {
+			opts = append(opts, agent.WithSubRunWrapper(wrap))
+		}
 		return agent.New(subModel, opts...)
 	}
+}
+
+func parentHasWriteGate(parent *agent.Agent) bool {
+	if parent == nil {
+		return false
+	}
+	for _, p := range parent.Plugins() {
+		if p != nil && p.Name() == approval.PluginName {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveSpawnMemory(parent *agent.Agent, rs resolvedSpawn) (*memory.Router, agent.MemorySettings, error) {

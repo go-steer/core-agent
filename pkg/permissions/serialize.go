@@ -66,3 +66,13 @@ func (p *serializingPrompter) AskApprovalAttributed(ctx context.Context, req Pro
 	defer p.mu.Unlock()
 	return askApproval(ctx, p.inner, req)
 }
+
+// HasLiveSubscribers forwards the optional live-subscriber check to inner
+// when supported, or reports true for always-interactive prompters (such as
+// stdin or in-process TUI bridges).
+func (p *serializingPrompter) HasLiveSubscribers() bool {
+	if lp, ok := p.inner.(livePrompter); ok {
+		return lp.HasLiveSubscribers()
+	}
+	return p.inner != nil
+}

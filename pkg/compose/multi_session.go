@@ -30,6 +30,7 @@ import (
 
 	"github.com/go-steer/core-agent/v3/internal/effects"
 	"github.com/go-steer/core-agent/v3/pkg/agent"
+	"github.com/go-steer/core-agent/v3/pkg/approval"
 	"github.com/go-steer/core-agent/v3/pkg/attach"
 	"github.com/go-steer/core-agent/v3/pkg/attachadapter"
 	"github.com/go-steer/core-agent/v3/pkg/auth"
@@ -397,6 +398,10 @@ type SessionFactoryDeps struct {
 	//
 	// Leave nil for no escalation, which is the default.
 	AttachApprovalNotifier func(broker *attach.PromptBroker, sessionID string)
+
+	// NotifyPark, when non-nil, is called out of band when the durable write
+	// gate parks a mutating tool call awaiting operator approval (#1593).
+	NotifyPark func(context.Context, approval.ParkNotice)
 }
 
 // SessionBackgroundFactory is SessionFactoryDeps.SessionBackground — it
@@ -767,6 +772,16 @@ func ReproduceAgent(deps SessionFactoryDeps, caller auth.Caller, sid string, ori
 			opts = append(opts, agent.WithWatchdogEnforce())
 		}
 	}
+
+	durableOpts, err := buildSessionDurableGateOpts(deps, sessionGate, cust.Toolsets, caller.Identity)
+	if err != nil {
+		broker.Close()
+		if bgClose != nil {
+			bgClose()
+		}
+		return nil, nil, err
+	}
+	opts = append(opts, durableOpts...)
 
 	ag, err := agent.New(cust.Model, opts...)
 	if err != nil {

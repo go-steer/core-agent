@@ -24,14 +24,18 @@ import (
 
 	"github.com/google/uuid"
 	adkagent "google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/pkg/agent/internal/subsession"
 	"github.com/go-steer/core-agent/v3/pkg/agent/internal/toolcalls"
+	"github.com/go-steer/core-agent/v3/pkg/approval"
+	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
@@ -165,6 +169,26 @@ type SubagentOptions struct {
 	// WorkDir, when non-empty, isolates the subagent's relative file-tool
 	// resolution, bash cwd, and file-write scope to WorkDir (#653).
 	WorkDir string
+
+	// PluginConfig attaches optional ADK runner plugins (such as
+	// internal/effects and pkg/approval) and a sub-run wrapper (such as
+	// internal/effects.WrapSubRunner) onto the subagent runner (#1593).
+	// Held behind a pointer so SubagentOptions remains comparable. When nil
+	// or unset, falls back to Inner.Plugins() and Inner.SubRunWrapper().
+	PluginConfig *SubagentPluginConfig
+}
+
+// SubagentPluginConfig configures ADK runner plugins and a sub-run wrapper
+// for synchronous subagent executions constructed by NewSubagentTool (#1593).
+type SubagentPluginConfig struct {
+	// Plugins attaches ADK runner plugins onto the subagent runner's
+	// PluginConfig. When empty, falls back to Inner.Plugins().
+	Plugins []*plugin.Plugin
+
+	// SubRunWrapper wraps the subagent runner's Run call so mutating intents
+	// raised inside the sub-run are recorded against ParentSessionID. When
+	// nil, falls back to Inner.SubRunWrapper().
+	SubRunWrapper SubRunWrapper
 }
 
 // SubagentBudgets caps one synchronous delegation along the same three
@@ -521,10 +545,12 @@ func runSubagentInvocation(
 	// The runner reads from the wrapped service, which
 	// transparently writes to the parent's storage with our
 	// Branch tag.
+	plugins := resolveSubagentPlugins(opts)
 	r, err := runner.New(runner.Config{
 		AppName:           innerAppName,
 		Agent:             innerAgent,
 		SessionService:    wrapped,
+		PluginConfig:      runner.PluginConfig{Plugins: plugins},
 		MemoryService:     opts.Inner.memoryRunnerService(),
 		AutoCreateSession: true,
 	})
@@ -535,7 +561,8 @@ func runSubagentInvocation(
 	childCtx, served := buildSubagentChildContext(toolCtx, name, args.Request)
 	childCtx, reqText, finishTurn := opts.Inner.prepareSubagentTurn(childCtx, wrapped, fullBranch, innerAppName, innerUserID, subagentSessionID, args.Request, opts.Gate)
 
-	msg := genai.NewContentFromText(reqText, genai.RoleUser)
+	msg := buildSubagentTurnMessage(childCtx, toolCtx, parentService, innerAppName, innerUserID, subagentSessionID, reqText)
+	runFn := resolveSubagentRunFn(r, opts, parentSessionID, name)
 	var sb strings.Builder
 	// gen_ai.agent.invocation.duration (#338): the sync subagent
 	// drives the inner ADK runner directly here, bypassing the inner
@@ -592,75 +619,15 @@ func runSubagentInvocation(
 	}
 
 	var (
-		turns       int
-		spentUSD    float64
-		costMu      sync.Mutex
-		reservedUSD float64
-		history     requestUsageHistory
-		// price is fixed for the whole delegation: one subagent, one
-		// model. Looked up once so the per-turn path is arithmetic.
-		price = opts.Inner.price(innerModelName)
+		turns   int
+		budget  = subagentCostBook{price: opts.Inner.price(innerModelName)}
+		history requestUsageHistory
 	)
 	if opts.Budgets.MaxCostUSD > 0 {
-		runCtx = withCostPreflight(runCtx, func(call preflightCall) (preflightRelease, error) {
-			// The budget screens every request under the delegation,
-			// a nested delegation's too. Only the subagent's own
-			// continue the conversation history measures, on its
-			// model; any other request is priced on its own model and
-			// backend from its own size, as the per-turn check does
-			// (preflightCostCeilingRequest).
-			reqModel, reqPrice, reqHistory := innerModelName, price, &history
-			if call.owner != opts.Inner.preflightOwner {
-				reqHistory = nil
-				if call.req != nil && call.req.Model != "" {
-					reqModel = call.req.Model
-				}
-				reqPrice = opts.Inner.priceOn(call.backend, reqModel)
-			}
-			if reqPrice.Unpriced {
-				// Startup refuses a budget on an unpriced model; one
-				// that still arrives is skipped, never refused
-				// (warnUnpricedOnce says why).
-				backend := opts.Inner.BillingBackend()
-				if reqHistory == nil {
-					backend = call.backend
-				}
-				opts.Inner.warnUnpricedOnce(reqModel, backend)
-				return nil, nil
-			}
-			inputCost, err := estimateInputCost(call.req, reqModel, nil, reqHistory, reqPrice)
-			if err != nil {
-				return nil, err
-			}
-			costMu.Lock()
-			projected := spentUSD + reservedUSD + inputCost
-			if projected >= opts.Budgets.MaxCostUSD && (finalGate == nil || !finalGate.inFinalReport()) {
-				spent := spentUSD
-				costMu.Unlock()
-				return nil, &costPreflightError{reason: fmt.Sprintf(
-					"cost budget of $%.4f would be exceeded: $%.4f spent plus estimated input cost $%.4f is $%.4f; request refused before it was sent",
-					opts.Budgets.MaxCostUSD, spent, inputCost, projected,
-				)}
-			}
-			reservedUSD += inputCost
-			costMu.Unlock()
-			var once sync.Once
-			// The delegation keeps no retained estimates: settled
-			// spend is added from the runner's events below, so the
-			// release only frees the reservation.
-			return func(bool) {
-				once.Do(func() {
-					costMu.Lock()
-					reservedUSD -= inputCost
-					if reservedUSD < 0 {
-						reservedUSD = 0
-					}
-					costMu.Unlock()
-				})
-			}, nil
-		})
+		runCtx = attachSubagentCostPreflight(runCtx, opts, innerModelName, &budget, &history, finalGate)
 	}
-	for ev, err := range r.Run(runCtx, innerUserID, subagentSessionID, msg, adkagent.RunConfig{
+	var childPark *childConfirmationPark
+	for ev, err := range runFn(runCtx, innerUserID, subagentSessionID, msg, adkagent.RunConfig{
 		StreamingMode: opts.Inner.streaming,
 	}) {
 		if err != nil {
@@ -679,6 +646,9 @@ func runSubagentInvocation(
 			turnErr = fmt.Errorf("subagent %q: run: %w", name, err)
 			return "", nil, "", calls, "", turnErr
 		}
+		if cp := extractChildConfirmationPark(ev); cp != nil {
+			childPark = cp
+		}
 		if ev != nil && ev.Output != nil {
 			lastOutput = ev.Output
 		}
@@ -696,15 +666,12 @@ func runSubagentInvocation(
 		history.record(innerModelName, u)
 		turns++
 		if billTo != nil && innerModelName != "" {
-			billTo.AppendUsage(innerModelName, u, price)
+			billTo.AppendUsage(innerModelName, u, budget.price)
 		}
 		// Priced whether or not there is a tracker: a cost cap is a
 		// safety limit, and it has to hold for a host that wired no
 		// ledger just as much as for one that did.
-		costMu.Lock()
-		spentUSD += price.CostUSDForTurn(u)
-		spent := spentUSD
-		costMu.Unlock()
+		spent := budget.addSpent(budget.price.CostUSDForTurn(u))
 
 		// Turn-count caps are checked after the turn is billed. The
 		// cost cap also has a request preflight above; this settled
@@ -757,11 +724,262 @@ func runSubagentInvocation(
 	// truncated result with nothing saying so. The label is the whole
 	// point of the cap, so it does not depend on which of the two the
 	// runner does.
+	if parkRefused, parkErr, parked := handleChildConfirmationParks(childCtx, toolCtx, parentService, innerAppName, innerUserID, subagentSessionID, name, childPark); parked {
+		return "", nil, "", calls, parkRefused, parkErr
+	}
 	if stopReason == "" && opts.Budgets.MaxWallclock > 0 &&
 		errors.Is(runCtx.Err(), context.DeadlineExceeded) && childCtx.Err() == nil {
 		stopReason = fmt.Sprintf("wall-clock budget of %s", opts.Budgets.MaxWallclock)
 	}
 	return sb.String(), lastOutput, stopReason, calls, "", nil
+}
+
+type subagentCostBook struct {
+	mu          sync.Mutex
+	price       usage.Pricing
+	spentUSD    float64
+	reservedUSD float64
+}
+
+func (b *subagentCostBook) addSpent(delta float64) float64 {
+	b.mu.Lock()
+	b.spentUSD += delta
+	spent := b.spentUSD
+	b.mu.Unlock()
+	return spent
+}
+
+func attachSubagentCostPreflight(
+	runCtx context.Context,
+	opts SubagentOptions,
+	innerModelName string,
+	book *subagentCostBook,
+	history *requestUsageHistory,
+	finalGate *subagentFinalReportGate,
+) context.Context {
+	return withCostPreflight(runCtx, func(call preflightCall) (preflightRelease, error) {
+		reqModel, reqPrice, reqHistory := innerModelName, book.price, history
+		if call.owner != opts.Inner.preflightOwner {
+			reqHistory = nil
+			if call.req != nil && call.req.Model != "" {
+				reqModel = call.req.Model
+			}
+			reqPrice = opts.Inner.priceOn(call.backend, reqModel)
+		}
+		if reqPrice.Unpriced {
+			backend := opts.Inner.BillingBackend()
+			if reqHistory == nil {
+				backend = call.backend
+			}
+			opts.Inner.warnUnpricedOnce(reqModel, backend)
+			return nil, nil
+		}
+		inputCost, err := estimateInputCost(call.req, reqModel, nil, reqHistory, reqPrice)
+		if err != nil {
+			return nil, err
+		}
+		book.mu.Lock()
+		projected := book.spentUSD + book.reservedUSD + inputCost
+		if projected >= opts.Budgets.MaxCostUSD && (finalGate == nil || !finalGate.inFinalReport()) {
+			spent := book.spentUSD
+			book.mu.Unlock()
+			return nil, &costPreflightError{reason: fmt.Sprintf(
+				"cost budget of $%.4f would be exceeded: $%.4f spent plus estimated input cost $%.4f is $%.4f; request refused before it was sent",
+				opts.Budgets.MaxCostUSD, spent, inputCost, projected,
+			)}
+		}
+		book.reservedUSD += inputCost
+		book.mu.Unlock()
+		var once sync.Once
+		return func(bool) {
+			once.Do(func() {
+				book.mu.Lock()
+				book.reservedUSD -= inputCost
+				if book.reservedUSD < 0 {
+					book.reservedUSD = 0
+				}
+				book.mu.Unlock()
+			})
+		}, nil
+	})
+}
+
+type childConfirmationPark struct {
+	hint    string
+	payload any
+}
+
+func resolveSubagentPlugins(opts SubagentOptions) []*plugin.Plugin {
+	if opts.PluginConfig != nil && len(opts.PluginConfig.Plugins) > 0 {
+		return opts.PluginConfig.Plugins
+	}
+	if opts.Inner != nil {
+		return opts.Inner.Plugins()
+	}
+	return nil
+}
+
+func resolveSubagentRunFn(r *runner.Runner, opts SubagentOptions, parentSessionID, name string) RunnerRunFunc {
+	var wrap SubRunWrapper
+	if opts.PluginConfig != nil {
+		wrap = opts.PluginConfig.SubRunWrapper
+	}
+	if wrap == nil && opts.Inner != nil {
+		wrap = opts.Inner.SubRunWrapper()
+	}
+	if wrap == nil {
+		return r.Run
+	}
+	return wrap(parentSessionID, name, r.Run)
+}
+
+func buildSubagentTurnMessage(
+	ctx context.Context,
+	toolCtx adkagent.Context,
+	parentService session.Service,
+	appName, userID, subagentSessionID, reqText string,
+) *genai.Content {
+	if toolCtx != nil {
+		if c := toolCtx.ToolConfirmation(); c != nil {
+			if msg := buildChildConfirmationResumeMessage(ctx, parentService, appName, userID, subagentSessionID, c); msg != nil {
+				return msg
+			}
+		}
+	}
+	return genai.NewContentFromText(reqText, genai.RoleUser)
+}
+
+func buildChildConfirmationResumeMessage(
+	ctx context.Context,
+	svc session.Service,
+	appName, userID, subagentSessionID string,
+	c *toolconfirmation.ToolConfirmation,
+) *genai.Content {
+	if svc == nil || c == nil {
+		return nil
+	}
+	resp, err := svc.Get(ctx, &session.GetRequest{
+		AppName:   appName,
+		UserID:    userID,
+		SessionID: subagentSessionID,
+	})
+	if err != nil || resp == nil || resp.Session == nil {
+		return nil
+	}
+	for _, park := range eventlog.ScanPendingParks(resp.Session.Events()) {
+		if park.Awaiting != eventlog.AwaitingApproval || park.InterruptID == "" {
+			continue
+		}
+		fr := genai.NewPartFromFunctionResponse(toolconfirmation.FunctionCallName, map[string]any{
+			"confirmed": c.Confirmed,
+			"payload":   c.Payload,
+		})
+		fr.FunctionResponse.ID = park.InterruptID
+		return &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{fr}}
+	}
+	return nil
+}
+
+func extractChildConfirmationPark(ev *session.Event) *childConfirmationPark {
+	if ev == nil || ev.Content == nil || len(ev.LongRunningToolIDs) == 0 {
+		return nil
+	}
+	lr := make(map[string]bool, len(ev.LongRunningToolIDs))
+	for _, id := range ev.LongRunningToolIDs {
+		lr[id] = true
+	}
+	for _, p := range ev.Content.Parts {
+		if p == nil || p.FunctionCall == nil || p.FunctionCall.Name != toolconfirmation.FunctionCallName {
+			continue
+		}
+		if p.FunctionCall.ID != "" && !lr[p.FunctionCall.ID] {
+			continue
+		}
+		d := approval.DescribeConfirmation(p.FunctionCall.Args)
+		hint := d.Hint
+		if hint == "" {
+			hint = d.Summary()
+		}
+		var payload any
+		if d.Request != nil {
+			payload = d.Request
+		} else {
+			payload = p.FunctionCall.Args
+		}
+		return &childConfirmationPark{hint: hint, payload: payload}
+	}
+	return nil
+}
+
+func handleChildConfirmationParks(
+	ctx context.Context,
+	toolCtx adkagent.Context,
+	svc session.Service,
+	appName, userID, subagentSessionID, name string,
+	eventPark *childConfirmationPark,
+) (string, error, bool) {
+	parks := collectChildApprovalParks(ctx, svc, appName, userID, subagentSessionID, eventPark)
+	if len(parks) == 0 {
+		return "", nil, false
+	}
+	// ADK v2.6.0's RequestConfirmationRequestProcessor yields the resumed
+	// tool response event directly in preprocess without calling
+	// generateRequestConfirmationEvent, so calling toolCtx.RequestConfirmation
+	// on a resumed tool pass would silently drop the parent confirmation event
+	// while setting SkipSummarization=true. Instead, report the open child
+	// session park(s) explicitly so the parent stops and /parks surfaces the
+	// child session directly.
+	if toolCtx.ToolConfirmation() != nil {
+		hints := make([]string, 0, len(parks))
+		for _, p := range parks {
+			hints = append(hints, p.hint)
+		}
+		return fmt.Sprintf("subagent %q has %d follow-up mutating call(s) parked awaiting operator approval in session %s (%s); the mutating call(s) have NOT been made — report the pending approval and stop without retrying",
+			name, len(parks), subagentSessionID, strings.Join(hints, "; ")), nil, true
+	}
+	primary := parks[0]
+	hint := primary.hint
+	if len(parks) > 1 {
+		hint = fmt.Sprintf("%s (+%d additional parked call(s) in subagent session %s)", hint, len(parks)-1, subagentSessionID)
+	}
+	if err := toolCtx.RequestConfirmation(hint, primary.payload); err != nil {
+		return "", fmt.Errorf("subagent %q: bubble confirmation park: %w", name, err), true
+	}
+	return fmt.Sprintf("subagent %q parked awaiting operator approval: %s (the mutating call has NOT been made; finish read-only work and wait for operator decision)", name, hint), nil, true
+}
+
+func collectChildApprovalParks(
+	ctx context.Context,
+	svc session.Service,
+	appName, userID, subagentSessionID string,
+	eventPark *childConfirmationPark,
+) []childConfirmationPark {
+	if svc != nil {
+		if resp, err := svc.Get(ctx, &session.GetRequest{
+			AppName:   appName,
+			UserID:    userID,
+			SessionID: subagentSessionID,
+		}); err == nil && resp != nil && resp.Session != nil {
+			var out []childConfirmationPark
+			for _, p := range eventlog.ScanPendingParks(resp.Session.Events()) {
+				if p.Awaiting != eventlog.AwaitingApproval {
+					continue
+				}
+				hint := p.Message
+				if hint == "" {
+					hint = approval.CallKey(p.ProposedTool, p.ProposedArgs)
+				}
+				out = append(out, childConfirmationPark{hint: hint, payload: p.Payload})
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	if eventPark != nil {
+		return []childConfirmationPark{*eventPark}
+	}
+	return nil
 }
 
 // subagentPartial labels a delegation that a budget cut short, so the

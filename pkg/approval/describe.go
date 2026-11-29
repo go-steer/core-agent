@@ -60,6 +60,17 @@ func DescribeConfirmation(args map[string]any) Parked {
 			}
 		}
 	}
+	// When a synchronous subagent bubbles a child approval.Request onto the
+	// parent's delegation tool call, originalFunctionCall names the wrapper
+	// subagent tool while toolConfirmation.payload carries the actual proposed
+	// child mutating tool and arguments. Surface the real child mutation so
+	// operators reviewing /parks see what will actually execute.
+	if reqTool, ok := p.Request["tool"].(string); ok && reqTool != "" && reqTool != p.Tool {
+		p.Tool = reqTool
+		if reqArgs, ok := p.Request["args"].(map[string]any); ok {
+			p.Args = reqArgs
+		}
+	}
 	return p
 }
 

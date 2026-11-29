@@ -728,6 +728,9 @@ func (g *Gate) SetMode(m Mode) {
 	}
 	g.mu.Lock()
 	g.mode = m
+	if m != ModeYolo && g.mutatingMode == MutatingModeApply {
+		g.mutatingMode = MutatingModeRequireApproval
+	}
 	g.mu.Unlock()
 }
 
@@ -743,6 +746,9 @@ func (g *Gate) SwapMode(m Mode) (previous Mode) {
 	previous = g.mode
 	if valid {
 		g.mode = m
+		if m != ModeYolo && g.mutatingMode == MutatingModeApply {
+			g.mutatingMode = MutatingModeRequireApproval
+		}
 	}
 	return previous
 }
@@ -1018,11 +1024,51 @@ func (g *Gate) planFirstDenial(toolName string, readOnly bool) error {
 	return fmt.Errorf("%s denied: plan-first mode requires record_plan to be called before any mutating tool. Call record_plan(plan: <your-markdown-plan>) first, then retry", toolName)
 }
 
+// livePrompter is optionally implemented by Prompters whose interactive
+// channel is only live when an operator client is currently attached (for
+// example attach.PromptBroker with at least one active /perms/stream
+// subscriber).
+type livePrompter interface {
+	HasLiveSubscribers() bool
+}
+
+func (g *Gate) currentPrompter() Prompter {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	p := g.prompter
+	g.mu.Unlock()
+	return p
+}
+
 // HasPrompter reports whether an interactive Prompter is wired. False
 // means an ask-mode call would fail with ErrNoPrompter rather than
 // reach a human — useful for callers (e.g. autonomous drivers) that
 // want to fail fast at startup instead of on the first tool call.
-func (g *Gate) HasPrompter() bool { return g.prompter != nil }
+func (g *Gate) HasPrompter() bool { return g.currentPrompter() != nil }
+
+// HasLiveInteractivePrompter reports whether a live interactive prompter
+// can answer a permission prompt right now (e.g., a local TUI/stdin prompter,
+// or an attach.PromptBroker with at least one active /perms/stream
+// subscriber). Returns false when no prompter is configured or when a remote
+// broker has no attached subscribers.
+func (g *Gate) HasLiveInteractivePrompter() bool {
+	p := g.currentPrompter()
+	if p == nil {
+		return false
+	}
+	if lp, ok := p.(livePrompter); ok {
+		return lp.HasLiveSubscribers()
+	}
+	return true
+}
+
+// ResolveSessionGate returns the per-session sub-gate attached to ctx via
+// WithSessionGate, falling back to g when none is present.
+func (g *Gate) ResolveSessionGate(ctx context.Context) *Gate {
+	return g.resolveSessionGate(ctx)
+}
 
 // SetPrompter swaps the gate's interactive prompter. Used when the
 // process changes UI mode mid-startup — e.g. core-agent's main.go
@@ -1030,7 +1076,14 @@ func (g *Gate) HasPrompter() bool { return g.prompter != nil }
 // then the TUI replaces it with one that sends messages into the
 // bubble-tea program. Set to nil to disable interactive prompting
 // (ask-mode calls then fail with ErrNoPrompter).
-func (g *Gate) SetPrompter(p Prompter) { g.prompter = p }
+func (g *Gate) SetPrompter(p Prompter) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.prompter = p
+	g.mu.Unlock()
+}
 
 // SetGrantStore swaps the gate's grant persistence backend. Mirrors
 // SetPrompter for hosts that construct the gate before the store's
@@ -1507,7 +1560,16 @@ func (g *Gate) checkControlPlaneWrite(ctx context.Context, toolName, path string
 	if g.matchPolicy(toolName, path) == OutcomeDeny {
 		return fmt.Errorf("%s denied by config policy: %q", toolName, path)
 	}
-	if g.prompter == nil {
+	// An explicit operator approval carried through the durable write gate
+	// (RecordMutationVerdict; never policy-apply) authorizes this single
+	// control-plane write without re-prompting or blocking on an unwatched
+	// PromptBroker.
+	if g.consumeMutationAuth(ctx, true) {
+		g.recordApproval(toolName, path, DecisionAllowOnce, "")
+		return nil
+	}
+	prompter := g.currentPrompter()
+	if prompter == nil {
 		return fmt.Errorf("%s denied: %q is a privilege-bearing control-plane file (%w); it can only be modified with an explicit interactive approval, which is unavailable in this session. Edit it directly outside the agent if the change is intended", toolName, path, ErrControlPlaneWrite)
 	}
 	detail := fmt.Sprintf("modify control-plane file %s", path)
@@ -1532,7 +1594,7 @@ func (g *Gate) checkControlPlaneWrite(ctx context.Context, toolName, path string
 		g.rememberTurnRefusal(req, refusedNoPersonAsked)
 		return refusedEscalation(req)
 	}
-	approval, err := askApproval(ctx, g.prompter, PromptRequest{
+	approval, err := askApproval(ctx, prompter, PromptRequest{
 		Kind:        PromptKindControlPlaneWrite,
 		ToolName:    toolName,
 		Detail:      detail,
@@ -1719,14 +1781,14 @@ func opLabel(a Access) string {
 // their approval channel is unwatched when in fact they are watching it
 // closely enough to have pressed stop. The parent is checked first for
 // that reason, not for tidiness.
-func (g *Gate) askWithTimeout(ctx context.Context, req PromptRequest) (Approval, error) {
+func (g *Gate) askWithTimeout(ctx context.Context, prompter Prompter, req PromptRequest) (Approval, error) {
 	if g.approvalTimeout <= 0 {
-		return askApproval(ctx, g.prompter, req)
+		return askApproval(ctx, prompter, req)
 	}
 	pctx, cancel := context.WithTimeoutCause(ctx, g.approvalTimeout, ErrPromptExpired)
 	defer cancel()
 
-	approval, err := askApproval(pctx, g.prompter, req)
+	approval, err := askApproval(pctx, prompter, req)
 	if err == nil {
 		return approval, nil
 	}
@@ -1777,7 +1839,8 @@ func (g *Gate) prompt(ctx context.Context, mode Mode, req PromptRequest) error {
 			return refusedEscalation(req)
 		}
 	}
-	if g.prompter == nil {
+	prompter := g.currentPrompter()
+	if prompter == nil {
 		if mode == ModeAuto {
 			// Armed like an expiry: nothing in this turn can change the
 			// answer, and unlike ask mode a retry is not free — an
@@ -1791,7 +1854,7 @@ func (g *Gate) prompt(ctx context.Context, mode Mode, req PromptRequest) error {
 		}
 		return fmt.Errorf("%w (tool=%s detail=%q); run with --yolo to bypass the gate, set permissions.mode=\"allow\" with an explicit allowlist for headless use, or attach an interactive stdin", ErrNoPrompter, req.ToolName, req.Detail)
 	}
-	approval, err := g.askWithTimeout(ctx, req)
+	approval, err := g.askWithTimeout(ctx, prompter, req)
 	if err != nil {
 		// ErrPromptExpired names the package itself: it is a sentinel
 		// callers match on and it travels as a context cause, where no

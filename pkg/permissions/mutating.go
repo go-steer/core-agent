@@ -16,6 +16,7 @@ package permissions
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -358,57 +359,9 @@ func (g *Gate) CheckMutatingToolCallWithArgs(ctx context.Context, toolName, key 
 func (g *Gate) checkMutatingToolSpecific(ctx context.Context, toolName, key string, args map[string]any) error {
 	switch toolName {
 	case "bash":
-		cmd := strings.TrimSpace(firstStringFromMap(args, "command"))
-		if cmd == "" {
-			cmd = strings.TrimSpace(key)
-		}
-		if cmd == "" {
-			return nil
-		}
-		if err := g.credentialBashDenial(cmd); err != nil {
-			return err
-		}
-		if denied, reason := IsBashDenied(cmd); denied {
-			return fmt.Errorf("bash refused: %s", reason)
-		}
-		if g.bashSearchGate == config.BashSearchGateEnforce {
-			if binary, native, hit := SearchShapedCommand(cmd); hit && g.nativeRegistered(native) {
-				return fmt.Errorf("bash refused: %s", SearchGateMessage(binary, native))
-			}
-		}
-		if g.matchPolicy("bash", cmd) == OutcomeDeny {
-			return fmt.Errorf("bash denied by config policy: %q", cmd)
-		}
+		return g.checkMutatingBash(ctx, key, args)
 	case "write_file", "edit_file", "delete_file":
-		path := firstStringFromMap(args, "path", "file_path")
-		if path == "" && args == nil {
-			path = key
-		}
-		if path == "" {
-			return nil
-		}
-		if err := g.credentialFileDenial(toolName, path); err != nil {
-			return err
-		}
-		if resolved, err := ResolvePath(path); err == nil && (isControlPlanePath(resolved) || g.isApproverInstructions(resolved)) {
-			if g.prompter == nil {
-				return fmt.Errorf("%s denied: %q is a privilege-bearing control-plane file (%w); it can only be modified with an explicit interactive approval, which is unavailable in this session", toolName, path, ErrControlPlaneWrite)
-			}
-		}
-		for _, candidate := range mutatingPathCandidates(path) {
-			if g.matchPolicy(toolName, candidate) == OutcomeDeny || g.matchPolicy("path_scope", candidate) == OutcomeDeny {
-				return fmt.Errorf("%s denied by config policy: %q", toolName, path)
-			}
-		}
-		if g.scope != nil {
-			access, err := g.scope.AccessFor(path)
-			if err != nil {
-				return err
-			}
-			if !access.Allows(AccessWrite) && (g.Mode() == ModeAllow || g.MutatingMode() == MutatingModeApply || g.isPolicyApplyAuth(ctx)) {
-				return fmt.Errorf("%s denied: path %q is outside scope and current mode does not prompt", toolName, path)
-			}
-		}
+		return g.checkMutatingFileWrite(ctx, toolName, key, args)
 	case "fetch_url":
 		rawURL := firstStringFromMap(args, "url")
 		if rawURL == "" && args == nil {
@@ -419,6 +372,274 @@ func (g *Gate) checkMutatingToolSpecific(ctx context.Context, toolName, key stri
 		}
 	}
 	return nil
+}
+
+func (g *Gate) checkMutatingBash(ctx context.Context, key string, args map[string]any) error {
+	cmd := strings.TrimSpace(firstStringFromMap(args, "command"))
+	if cmd == "" {
+		cmd = strings.TrimSpace(key)
+	}
+	if cmd == "" {
+		return nil
+	}
+	if err := g.credentialBashDenial(cmd); err != nil {
+		return err
+	}
+	if denied, reason := IsBashDenied(cmd); denied {
+		return fmt.Errorf("bash refused: %s", reason)
+	}
+	if err := g.checkSandboxBash(ctx, cmd); err != nil {
+		return err
+	}
+	if g.bashSearchGate == config.BashSearchGateEnforce {
+		if binary, native, hit := SearchShapedCommand(cmd); hit && g.nativeRegistered(native) {
+			return fmt.Errorf("bash refused: %s", SearchGateMessage(binary, native))
+		}
+	}
+	if g.matchPolicy("bash", cmd) == OutcomeDeny {
+		return fmt.Errorf("bash denied by config policy: %q", cmd)
+	}
+	return nil
+}
+
+func (g *Gate) checkMutatingFileWrite(ctx context.Context, toolName, key string, args map[string]any) error {
+	path := firstStringFromMap(args, "path", "file_path")
+	if path == "" && args == nil {
+		path = key
+	}
+	if path == "" {
+		return nil
+	}
+	path = resolveAgainstWorkDir(ctx, path)
+	if err := g.credentialFileDenial(toolName, path); err != nil {
+		return err
+	}
+	if err := g.checkSandboxProtectedWrite(toolName, path); err != nil {
+		return err
+	}
+	if resolved, err := ResolvePath(path); err == nil && (isControlPlanePath(resolved) || g.isApproverInstructions(resolved)) {
+		if !g.HasLiveInteractivePrompter() {
+			return fmt.Errorf("%s denied: %q is a privilege-bearing control-plane file (%w); it can only be modified with an explicit interactive approval, which is unavailable in this session", toolName, path, ErrControlPlaneWrite)
+		}
+	}
+	for _, candidate := range mutatingPathCandidates(path) {
+		if g.matchPolicy(toolName, candidate) == OutcomeDeny || g.matchPolicy("path_scope", candidate) == OutcomeDeny {
+			return fmt.Errorf("%s denied by config policy: %q", toolName, path)
+		}
+	}
+	return g.checkMutatingFileScope(ctx, toolName, path)
+}
+
+func (g *Gate) checkMutatingFileScope(ctx context.Context, toolName, path string) error {
+	mode := g.Mode()
+	if mode == ModeYolo || mode == ModeAcceptEdits {
+		return g.checkSandboxWorkspaceWrite(ctx, toolName, path)
+	}
+	if wt := IsolatedWorktreeFromContext(ctx); wt != "" {
+		if abs, err := ResolvePath(path); err == nil {
+			if isInsideWorktree(abs, wt) {
+				return nil
+			}
+			if g.scope != nil && g.scope.matchesProjectRootOnly(abs) {
+				return fmt.Errorf("%s refused: subagent is isolated in worktree %q and cannot write to shared parent tree path %q; write to a relative path or inside %q", toolName, wt, path, wt)
+			}
+		}
+	}
+	if g.scope == nil {
+		return nil
+	}
+	access, err := g.scope.AccessFor(path)
+	if err != nil {
+		return err
+	}
+	if !access.Allows(AccessWrite) && (mode == ModeAllow || g.MutatingMode() == MutatingModeApply || g.isPolicyApplyAuth(ctx)) {
+		return fmt.Errorf("%s denied: path %q is outside scope and current mode does not prompt", toolName, path)
+	}
+	return nil
+}
+
+// IsPreAllowedMutatingCall reports whether a mutating tool call is already
+// pre-authorized by configured allowlists or in-session grants without
+// triggering any deny rule, plan-first gate, credential/control-plane guard,
+// or out-of-scope write boundary. Used by the durable write gate's runtime
+// policy resolver to avoid parking calls an operator explicitly allowlisted
+// (for example read-only bash commands in use_builtin_allow or allowlisted
+// MCP tools in config.json) while still failing closed on everything else.
+func (g *Gate) IsPreAllowedMutatingCall(ctx context.Context, toolName string, args map[string]any) bool {
+	if g == nil {
+		return false
+	}
+	g = g.resolveSessionGate(ctx)
+	if g.planFirstDenial(toolName, false) != nil {
+		return false
+	}
+	switch toolName {
+	case "bash":
+		return g.isPreAllowedBash(ctx, args)
+	case "write_file", "edit_file", "delete_file":
+		return g.isPreAllowedFileWrite(ctx, toolName, args)
+	case "fetch_url":
+		return g.isPreAllowedFetchURL(ctx, args)
+	default:
+		return g.isPreAllowedGeneric(ctx, toolName, args)
+	}
+}
+
+func (g *Gate) isPreAllowedBash(ctx context.Context, args map[string]any) bool {
+	cmd := strings.TrimSpace(firstStringFromMap(args, "command"))
+	if cmd == "" {
+		return false
+	}
+	if g.credentialBashDenial(cmd) != nil {
+		return false
+	}
+	if denied, _ := IsBashDenied(cmd); denied {
+		return false
+	}
+	if g.checkSandboxBash(ctx, cmd) != nil {
+		return false
+	}
+	switch g.matchPolicyInCtx(ctx, "bash", cmd) {
+	case OutcomeDeny:
+		return false
+	case OutcomeAllow:
+		return true
+	}
+	if g.sessionToolAllowed("bash") || g.sessionAllowed("bash", cmd) {
+		return true
+	}
+	if hasOnlySafeEnvAssigns(cmd) {
+		if verb := extractBashVerb(cmd); verb != "" && g.sessionVerbAllowed("bash", verb) && bashSafeForAutoAllow(cmd) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Gate) isPreAllowedFileWrite(ctx context.Context, toolName string, args map[string]any) bool {
+	path := firstStringFromMap(args, "path", "file_path")
+	if path == "" {
+		return false
+	}
+	path = resolveAgainstWorkDir(ctx, path)
+	if g.credentialFileDenial(toolName, path) != nil || g.checkSandboxProtectedWrite(toolName, path) != nil {
+		return false
+	}
+	if resolved, err := ResolvePath(path); err == nil && (isControlPlanePath(resolved) || g.isApproverInstructions(resolved)) {
+		return false
+	}
+	for _, candidate := range mutatingPathCandidates(path) {
+		if g.matchPolicyInCtx(ctx, toolName, candidate) == OutcomeDeny || g.matchPolicyInCtx(ctx, "path_scope", candidate) == OutcomeDeny {
+			return false
+		}
+	}
+	var access Access
+	if wt := IsolatedWorktreeFromContext(ctx); wt != "" {
+		if abs, rerr := ResolvePath(path); rerr == nil {
+			if isInsideWorktree(abs, wt) {
+				access = AccessReadWrite
+			} else if g.scope != nil && g.scope.matchesProjectRootOnly(abs) {
+				return false
+			}
+		} else if lexAbs, lerr := filepath.Abs(expandUser(strings.TrimSpace(path))); lerr == nil {
+			lexAbs = filepath.Clean(lexAbs)
+			if !isInsideWorktree(lexAbs, wt) && g.scope != nil && g.scope.matchesProjectRootOnly(lexAbs) {
+				return false
+			}
+		}
+	}
+	if access == AccessNone && g.scope != nil {
+		var err error
+		access, err = g.scope.AccessFor(path)
+		if err != nil || !access.Allows(AccessWrite) {
+			return false
+		}
+	}
+	if g.sessionToolAllowed(toolName) || g.sessionAllowed(toolName, path) {
+		return true
+	}
+	return g.matchPolicyInCtx(ctx, toolName, path) == OutcomeAllow
+}
+
+func (g *Gate) isPreAllowedFetchURL(ctx context.Context, args map[string]any) bool {
+	rawURL := firstStringFromMap(args, "url")
+	if rawURL == "" {
+		return false
+	}
+	switch g.matchPolicyInCtx(ctx, "fetch_url", rawURL) {
+	case OutcomeDeny:
+		return false
+	case OutcomeAllow:
+		return true
+	}
+	return g.sessionToolAllowed("fetch_url") || g.sessionAllowed("fetch_url", rawURL)
+}
+
+func (g *Gate) isPreAllowedGeneric(ctx context.Context, toolName string, args map[string]any) bool {
+	if !IsBuiltinTool(toolName) {
+		// Mirror pkg/tools/gate.go::summarizeRequest so MCP policy allowlists
+		// match identically to Gate.CheckToolCallWithArgs and never defer a
+		// call that Gate would subsequently fail with ErrNoPrompter.
+		summary := summarizeGenericToolKey(toolName, args)
+		if g.matchPolicyInCtx(ctx, "mcp", summary) == OutcomeDeny || g.matchPolicyInCtx(ctx, toolName, summary) == OutcomeDeny {
+			return false
+		}
+		if g.matchPolicyInCtx(ctx, "mcp", summary) == OutcomeAllow {
+			return true
+		}
+		return g.sessionToolAllowed(sessionToolKey("mcp", toolName)) || g.sessionAllowed("mcp", summary)
+	}
+	key, ok := builtinGenericPolicyKey(toolName, args)
+	if !ok {
+		return false
+	}
+	switch g.matchPolicyInCtx(ctx, toolName, key) {
+	case OutcomeDeny:
+		return false
+	case OutcomeAllow:
+		return true
+	}
+	return g.sessionToolAllowed(toolName) || g.sessionAllowed(toolName, key)
+}
+
+func summarizeGenericToolKey(name string, args map[string]any) string {
+	if args == nil {
+		return name
+	}
+	body, err := json.Marshal(args)
+	if err != nil {
+		return name
+	}
+	const maxLen = 200
+	if len(body) > maxLen {
+		body = append(body[:maxLen], []byte("...")...)
+	}
+	return name + " " + string(body)
+}
+
+func builtinGenericPolicyKey(toolName string, args map[string]any) (string, bool) {
+	switch toolName {
+	case "alert":
+		if target := firstStringFromMap(args, "target"); target != "" {
+			return target, true
+		}
+		return "", false
+	case "call_peer":
+		if target := firstStringFromMap(args, "target", "peer"); target != "" {
+			return target, true
+		}
+		return "", false
+	case "stop_agent", "stop_subagent", "send_message":
+		if target := firstStringFromMap(args, "agent", "name", "to"); target != "" {
+			return target, true
+		}
+		return "", false
+	default:
+		// Built-in mutating tools whose Gate key is computed from repo/mount
+		// internals (vcs_*, persist_memory, forget_memory, etc.) fail closed
+		// to durable approval rather than risking a false-positive defer.
+		return "", false
+	}
 }
 
 func firstStringFromMap(m map[string]any, keys ...string) string {

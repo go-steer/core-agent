@@ -28,6 +28,7 @@ import (
 	adktool "google.golang.org/adk/v2/tool"
 
 	"github.com/go-steer/core-agent/v3/pkg/agent"
+	"github.com/go-steer/core-agent/v3/pkg/approval"
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 	"github.com/go-steer/core-agent/v3/pkg/instruction"
@@ -76,6 +77,7 @@ func Run(ctx context.Context, cfg RunConfig, prompt string) (*Result, error) {
 			if err != nil {
 				return nil, err
 			}
+			gate.SetMutatingMode(approval.MutatingModeForConfig(effectiveCfg))
 			cfg.Gate = gate
 		} else if cfg.Prompter != nil {
 			gate.SetPrompter(cfg.Prompter)
@@ -191,6 +193,7 @@ func Run(ctx context.Context, cfg RunConfig, prompt string) (*Result, error) {
 			if err != nil {
 				return nil, err
 			}
+			gate.SetMutatingMode(approval.MutatingModeForConfig(cfg.Config))
 			cfg.Gate = gate
 		} else if cfg.Prompter != nil {
 			gate.SetPrompter(cfg.Prompter)

@@ -528,6 +528,18 @@ func TestIsTerminal_FalseForPipe(t *testing.T) {
 	}
 }
 
+func TestIsTerminal_FalseForDevNull(t *testing.T) {
+	t.Parallel()
+	f, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatalf("open %s: %v", os.DevNull, err)
+	}
+	defer f.Close()
+	if IsTerminal(f) {
+		t.Errorf("%s is a character device, not a terminal", os.DevNull)
+	}
+}
+
 func TestWithMessageCollector_RecordsAssistantAndToolTraffic(t *testing.T) {
 	t.Parallel()
 	type msg struct{ role, text string }

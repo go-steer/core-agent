@@ -512,6 +512,20 @@ func (b *PromptBroker) escalationCap(id string, d permissions.Decision) (permiss
 	return d, false
 }
 
+// HasLiveSubscribers reports whether at least one /perms/stream subscriber
+// is currently attached to this broker. The durable write gate uses this to
+// distinguish an interactive remote TUI/SSE session (which answers prompts
+// live via /perms/respond) from an unattended/A2A/headless session (which
+// parks durably via adk_request_confirmation).
+func (b *PromptBroker) HasLiveSubscribers() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return !b.closed && len(b.subs) > 0
+}
+
 // Pending returns a snapshot of currently-pending prompts. Useful
 // for tests and for clients that want a poll-style fallback if SSE
 // isn't available.

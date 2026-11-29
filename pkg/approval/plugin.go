@@ -53,6 +53,14 @@ const (
 	// OnMutationDryRun never executes a mutating call and reports the
 	// call it would have made.
 	OnMutationDryRun OnMutation = "dry_run"
+
+	// OnMutationDefer delegates authorization of this mutating call to the
+	// inner permissions.Gate without parking and without stamping
+	// AuthorizeMutationCall. Returned only by Config.PolicyResolver for
+	// live interactive sessions (TTY/TUI/active /perms/stream subscriber),
+	// ModeAllow allowlist enforcement, ModeAcceptEdits file writes, and
+	// ModeAuto model-backed approver evaluation.
+	OnMutationDefer OnMutation = "defer"
 )
 
 // Valid reports whether p is a policy this package implements.
@@ -95,10 +103,28 @@ func WithDecisionLookup(lookup DecisionLookup) Option {
 	}
 }
 
+// PolicyResolver dynamically chooses the write-gate policy for a mutating
+// tool call (OnMutationRequireApproval, OnMutationApply, OnMutationDryRun,
+// or OnMutationDefer).
+type PolicyResolver func(ctx agent.Context, toolName string, args map[string]any) OnMutation
+
+// WithPolicyResolver attaches a dynamic per-call policy resolver (#1593).
+func WithPolicyResolver(fn PolicyResolver) Option {
+	return func(cfg *Config) {
+		cfg.PolicyResolver = fn
+	}
+}
+
 // Config wires the write gate.
 type Config struct {
 	// Policy is the workload's hitl_policy.on_mutation. Required.
 	Policy OnMutation
+
+	// PolicyResolver, when non-nil, dynamically resolves the effective
+	// policy per mutating tool call so the write gate follows runtime
+	// permissions.Gate mode transitions (e.g. Shift+Tab / /perms/mode) and
+	// live interactive prompters. Optional; nil uses Policy statically.
+	PolicyResolver PolicyResolver
 
 	// Mutating classifies a tool by name. Required.
 	Mutating func(toolName string) bool
@@ -223,7 +249,17 @@ func (g *writeGate) beforeTool(ctx agent.Context, t tool.Tool, args map[string]a
 		return g.honorVerdict(ctx, t, key, args, c)
 	}
 
-	switch g.cfg.Policy {
+	policy := g.cfg.Policy
+	if g.cfg.PolicyResolver != nil {
+		if resolved := g.cfg.PolicyResolver(ctx, t.Name(), args); resolved != "" {
+			policy = resolved
+		}
+	}
+
+	switch policy {
+	case OnMutationDefer:
+		return nil, nil
+
 	case OnMutationApply:
 		if g.cfg.Gate != nil {
 			g.cfg.Gate.AuthorizeMutationCall(ctx)

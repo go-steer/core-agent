@@ -635,10 +635,59 @@ func (h *Handle) ListParks(ctx context.Context, appName, userID, sessionID strin
 			Pending:   pending,
 		})
 	}
+	out = filterBubbledChildParks(out)
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].SessionID < out[j].SessionID
 	})
 	return out, nil
+}
+
+// filterBubbledChildParks drops deterministic child sessions
+// ("<parent>:sub:<subName>:<callID>") from an all-sessions ListParks result
+// when <parent> already holds an open approval park for <callID>, avoiding
+// duplicate park rows for a single bubbled mutation. Unbubbled follow-up child
+// parks and background subagents remain visible.
+func filterBubbledChildParks(sessions []SessionParkedCalls) []SessionParkedCalls {
+	if len(sessions) <= 1 {
+		return sessions
+	}
+	parentCalls := make(map[string]map[string]bool)
+	for _, s := range sessions {
+		for _, p := range s.Pending {
+			if p.Awaiting == AwaitingApproval && p.CallID != "" {
+				if parentCalls[s.SessionID] == nil {
+					parentCalls[s.SessionID] = make(map[string]bool)
+				}
+				parentCalls[s.SessionID][p.CallID] = true
+			}
+		}
+	}
+	filtered := make([]SessionParkedCalls, 0, len(sessions))
+	for _, s := range sessions {
+		if isCoveredChildSession(s.SessionID, parentCalls) {
+			continue
+		}
+		filtered = append(filtered, s)
+	}
+	return filtered
+}
+
+func isCoveredChildSession(sid string, parentCalls map[string]map[string]bool) bool {
+	idx := strings.Index(sid, ":sub:")
+	if idx <= 0 {
+		return false
+	}
+	parentID := sid[:idx]
+	calls := parentCalls[parentID]
+	if len(calls) == 0 {
+		return false
+	}
+	rest := sid[idx+len(":sub:"):]
+	lastColon := strings.LastIndexByte(rest, ':')
+	if lastColon <= 0 || lastColon+1 >= len(rest) {
+		return false
+	}
+	return calls[rest[lastColon+1:]]
 }
 
 // ScanPendingParks walks a session's event log in order and returns any

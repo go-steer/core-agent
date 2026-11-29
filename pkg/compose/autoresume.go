@@ -220,6 +220,7 @@ func (a *AutoResumer) inspectSession(ctx context.Context, userID, sessionID stri
 		return autoResumeCandidate{}, false
 	}
 	scan := effects.ScanDangling(events, a.cfg.IsReadOnly, a.cfg.SubAgentNames)
+	scan = ResolveDanglingScan(ctx, a.cfg.Handle.Service, a.cfg.AppName, userID, sessionID, a.cfg.IsReadOnly, a.cfg.SubAgentNames, scan, nil)
 	if len(scan.Mutating) > 0 {
 		ackedAt, ok := a.cfg.Handle.EffectsAckedAt(ctx, a.cfg.AppName, userID, sessionID)
 		if !ok || len(scan.Unacked(ackedAt)) > 0 {

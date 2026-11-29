@@ -1125,3 +1125,274 @@ func TestSpawnRemoteAgent_SpawnerCannotReleaseParentMutationLock(t *testing.T) {
 		t.Fatal("RemoteAgentHandle.Status unlocked parent's mutation lock")
 	}
 }
+
+// TestSpawnAgentWait_OrchestratorChildPreventsGrandchildOverlapWithParent
+// pins that a child granted only read-only tools plus spawn_agent (not
+// itself a direct writer) still retains the parent's mutation lock
+// across wait: true under "refuse" so the parent's own same-response
+// mutations cannot overlap a writer grandchild spawned by that child,
+// while still keeping writesFS=false so the orchestrator can spawn a
+// writer grandchild under "refuse" without self-refusing (#1563).
+func TestSpawnAgentWait_OrchestratorChildPreventsGrandchildOverlapWithParent(t *testing.T) {
+	t.Parallel()
+	gauge := &dwellGauge{dwell: 150 * time.Millisecond}
+	var grandchildRan, parentMutRan atomic.Int32
+	var orchRespErr atomic.Value
+
+	// orch calls spawn_agent {agent: "writer", wait: true} once, then finishes.
+	orchLLM := &multiCallParentLLM{
+		calls: []*genai.FunctionCall{
+			{ID: "gc-1", Name: SpawnAgentToolName, Args: map[string]any{"agent": "writer", "goal": "edit", "wait": true}},
+		},
+	}
+	writerProv := &dwellProvider{
+		g: gauge,
+		onEnter: func(context.Context) {
+			grandchildRan.Add(1)
+		},
+	}
+
+	mgr, err := NewManager(
+		WithProvider(writerProv, "writer"),
+		WithMaxConcurrent(8),
+		WithMaxDepth(2),
+		WithAlertBuffer(16),
+		WithParallelWritePolicy("refuse"),
+		WithSyncWaitTimeout(15*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	if err := mgr.SetSubagentTemplates([]SubagentTemplate{
+		{
+			Name:        "orch",
+			Instruction: "delegate to writer",
+			Tools:       []tool.Tool{newNamedStubTool(t, "grep"), NewSpawnAgentTool(mgr)},
+			ModelFactory: func(context.Context) (adkmodel.LLM, error) {
+				return orchLLM, nil
+			},
+		},
+		{
+			Name:        "writer",
+			Instruction: "write files",
+			Tools:       []tool.Tool{newNamedStubTool(t, "write_file")},
+			ModelFactory: func(ctx context.Context) (adkmodel.LLM, error) {
+				return writerProv.Model(ctx, "writer")
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SetSubagentTemplates: %v", err)
+	}
+
+	type empty struct{}
+	parentMut, err := functiontool.New(
+		functiontool.Config{Name: "mutate_tree", Description: "mutating parent tool"},
+		func(ctx adkagent.Context, _ empty) (empty, error) {
+			parentMutRan.Add(1)
+			gauge.visit(ctx)
+			return empty{}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	parentLLM := &multiCallParentLLM{
+		calls: []*genai.FunctionCall{
+			{ID: "call-orch", Name: SpawnAgentToolName, Args: map[string]any{"agent": "orch", "goal": "orchestrate", "wait": true}},
+			{ID: "call-mut", Name: "mutate_tree", Args: map[string]any{}},
+		},
+	}
+	parent, err := agent.New(parentLLM,
+		agent.WithTools(append(NewSpawnTools(mgr), parentMut)),
+		agent.WithBackgroundManager(mgr),
+	)
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	runParentTurn(t, parent)
+
+	for _, fr := range orchLLM.functionResponses() {
+		if e, _ := fr.Response["error"].(string); e != "" {
+			orchRespErr.Store(e)
+		}
+	}
+	if e, _ := orchRespErr.Load().(string); e != "" {
+		t.Fatalf("orchestrator failed to spawn writer grandchild under refuse: %s", e)
+	}
+	if grandchildRan.Load() != 1 || parentMutRan.Load() != 1 {
+		t.Fatalf("expected grandchildRan=1 parentMutRan=1, got %d and %d", grandchildRan.Load(), parentMutRan.Load())
+	}
+	if max := gauge.maxInFlight.Load(); max != 1 {
+		t.Fatalf("maxInFlight = %d, want 1 — parent mutation overlapped writer grandchild spawned by read-only orchestrator", max)
+	}
+}
+
+// TestSpawnAgentWait_OrchestratorChildHoldsParentLockUnderRefuse
+// deterministically verifies that a spawner-capable read-only child
+// keeps the parent's mutation lock held while waiting under "refuse"
+// while leaving h.writesFS == false (#1563).
+func TestSpawnAgentWait_OrchestratorChildHoldsParentLockUnderRefuse(t *testing.T) {
+	t.Parallel()
+	childEntered := make(chan struct{})
+	allowChildFinish := make(chan struct{})
+	var enterOnce, finishOnce sync.Once
+	finishChild := func() { finishOnce.Do(func() { close(allowChildFinish) }) }
+	defer finishChild()
+
+	prov := &dwellProvider{
+		g: &dwellGauge{dwell: 0},
+		onEnter: func(ctx context.Context) {
+			enterOnce.Do(func() { close(childEntered) })
+			select {
+			case <-allowChildFinish:
+			case <-ctx.Done():
+			}
+		},
+	}
+	mgr, err := NewManager(
+		WithProvider(prov, "controlled"),
+		WithMaxConcurrent(8),
+		WithAlertBuffer(16),
+		WithParallelWritePolicy("refuse"),
+		WithSyncWaitTimeout(15*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.SetSubagentTemplates([]SubagentTemplate{{
+		Name:        "orch",
+		Instruction: "orchestrate",
+		Tools:       []tool.Tool{newNamedStubTool(t, "grep"), NewSpawnAgentTool(mgr)},
+		ModelFactory: func(ctx context.Context) (adkmodel.LLM, error) {
+			return prov.Model(ctx, "controlled")
+		},
+	}}); err != nil {
+		t.Fatalf("SetSubagentTemplates: %v", err)
+	}
+	newTestParent(t, mgr)
+	defer mgr.Close()
+
+	var mu coretools.MutationSerializer
+	wrapped := coretools.SerializeMutating([]tool.Tool{NewSpawnAgentTool(mgr)}, &mu)
+	spawnRN := wrapped[0].(interface {
+		Run(adkagent.Context, any) (map[string]any, error)
+	})
+
+	spawnDone := make(chan error, 1)
+	go func() {
+		_, runErr := spawnRN.Run(&refusalToolCtx{StrictContextMock: adkagent.NewStrictContextMock(context.Background())}, map[string]any{
+			"agent": "orch",
+			"goal":  "orchestrate",
+			"wait":  true,
+		})
+		spawnDone <- runErr
+	}()
+
+	select {
+	case <-childEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("orchestrator child never started")
+	}
+
+	claimDeadline := time.Now().Add(5 * time.Second)
+	for {
+		h, ok := mgr.Get("orch-1")
+		if ok && h != nil {
+			h.mu.Lock()
+			claimed := h.sync == syncClaimed
+			h.mu.Unlock()
+			if claimed {
+				if h.writesFS {
+					t.Fatal("orchestrator writesFS = true, want false so it can spawn a writer grandchild under refuse")
+				}
+				break
+			}
+		}
+		if time.Now().After(claimDeadline) {
+			t.Fatal("spawn_agent never reached awaitResult sync claim")
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+
+	probeUntil := time.Now().Add(20 * time.Millisecond)
+	for time.Now().Before(probeUntil) {
+		if mu.TryLock() {
+			mu.Unlock()
+			t.Fatal("parent mutation lock released while spawner-capable orchestrator child is waiting under refuse")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	finishChild()
+	if err := <-spawnDone; err != nil {
+		t.Fatalf("spawn_agent Run: %v", err)
+	}
+}
+
+// TestSpawnAgentWait_OrchestratorChildReleasesLockUnderWorktreePolicy
+// verifies that under safety.parallel_subagent_writes="worktree",
+// spawner-capable read-only children release the parent's mutation lock
+// and overlap concurrently because any writer grandchild they spawn
+// receives its own isolated git worktree (#1563).
+func TestSpawnAgentWait_OrchestratorChildReleasesLockUnderWorktreePolicy(t *testing.T) {
+	t.Parallel()
+	barrier := newOverlapBarrier(3 * time.Second)
+	prov := &barrierProvider{b: barrier}
+	mgr, err := NewManager(
+		WithProvider(prov, "barrier"),
+		WithMaxConcurrent(8),
+		WithAlertBuffer(16),
+		WithParallelWritePolicy("worktree"),
+		WithSyncWaitTimeout(15*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	if err := mgr.SetSubagentTemplates([]SubagentTemplate{
+		{
+			Name:        "orch_a",
+			Instruction: "orchestrate A",
+			Tools:       []tool.Tool{newNamedStubTool(t, "grep"), NewSpawnAgentTool(mgr)},
+			ModelFactory: func(ctx context.Context) (adkmodel.LLM, error) {
+				return prov.Model(ctx, "barrier")
+			},
+		},
+		{
+			Name:        "orch_b",
+			Instruction: "orchestrate B",
+			Tools:       []tool.Tool{newNamedStubTool(t, "grep"), NewSpawnAgentTool(mgr)},
+			ModelFactory: func(ctx context.Context) (adkmodel.LLM, error) {
+				return prov.Model(ctx, "barrier")
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SetSubagentTemplates: %v", err)
+	}
+
+	parentLLM := &multiCallParentLLM{
+		calls: []*genai.FunctionCall{
+			{ID: "call-a", Name: SpawnAgentToolName, Args: map[string]any{"agent": "orch_a", "goal": "A", "wait": true}},
+			{ID: "call-b", Name: SpawnAgentToolName, Args: map[string]any{"agent": "orch_b", "goal": "B", "wait": true}},
+		},
+	}
+	parent, err := agent.New(parentLLM,
+		agent.WithTools(NewSpawnTools(mgr)),
+		agent.WithBackgroundManager(mgr),
+	)
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	runParentTurn(t, parent)
+
+	if ran := barrier.ran.Load(); ran != 2 {
+		t.Fatalf("orchestrators ran = %d, want 2", ran)
+	}
+	if barrier.timedOut.Load() || barrier.maxInFlight.Load() < 2 {
+		t.Fatalf("worktree-policy orchestrator wait:true fan-out did not overlap: maxInFlight=%d timedOut=%v",
+			barrier.maxInFlight.Load(), barrier.timedOut.Load())
+	}
+}

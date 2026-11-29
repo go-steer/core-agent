@@ -319,9 +319,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 	// by #460's mutation serializer — each launch builds its own (#653).
 	// Checked here, under the same lock as the caps, so a burst of
 	// concurrent launches cannot all observe "no writer running".
-	writesFS := spawnWritesSharedFilesystem(rs)
-	useWorktree := writesFS && m.parallelWrites == policyWorktree
-	writesSharedFS := writesFS && !useWorktree
+	useWorktree, writesSharedFS, holdsParentLock := m.classifySpawnWriteExposure(rs)
 	warnHolder := ""
 	if writesSharedFS && m.parallelWrites != policyAllow {
 		if holder := m.runningWriterLocked(); holder != "" {
@@ -354,13 +352,14 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 	goCtx = permissions.WithSubagentSource(goCtx, rs.name)
 	goCtx = agent.WithRunningAgent(goCtx, parent)
 	handle := &Handle{
-		Name:      rs.name,
-		Branch:    branch,
-		StartedAt: time.Now(),
-		status:    StatusRunning,
-		done:      make(chan struct{}),
-		cancel:    cancel,
-		writesFS:  writesSharedFS,
+		Name:            rs.name,
+		Branch:          branch,
+		StartedAt:       time.Now(),
+		status:          StatusRunning,
+		done:            make(chan struct{}),
+		cancel:          cancel,
+		writesFS:        writesSharedFS,
+		holdsParentLock: holdsParentLock,
 	}
 	m.agents[rs.name] = handle
 	m.mu.Unlock()

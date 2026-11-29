@@ -202,6 +202,38 @@ func spawnWritesSharedFilesystem(rs resolvedSpawn) bool {
 	return false
 }
 
+// spawnHasInProcessSpawner reports whether rs grants the in-process
+// spawn_agent tool. A child holding spawn_agent is not itself a
+// filesystem writer (so runningWriterLocked does not count it and it
+// may still spawn a writer grandchild under "refuse"), but under any
+// non-worktree policy a waiting parent must keep holding its mutation
+// lock because the child can launch a writer grandchild into the
+// parent's shared working tree (#1563).
+func spawnHasInProcessSpawner(rs resolvedSpawn) bool {
+	for _, t := range rs.tools {
+		if t != nil && t.Name() == SpawnAgentToolName {
+			return true
+		}
+	}
+	return false
+}
+
+// classifySpawnWriteExposure classifies a launch's filesystem exposure:
+//   - useWorktree: provision a detached git worktree for this child;
+//   - writesSharedFS: this child can directly write the shared tree
+//     (enforced by runningWriterLocked and holds the parent lock);
+//   - holdsParentLock: a waiting spawn_agent must retain the parent's
+//     mutation lock through awaitResult (writesSharedFS, or the child
+//     can spawn in-process writer grandchildren into the shared tree
+//     under non-worktree policies, #1563).
+func (m *Manager) classifySpawnWriteExposure(rs resolvedSpawn) (useWorktree, writesSharedFS, holdsParentLock bool) {
+	writesFS := spawnWritesSharedFilesystem(rs)
+	useWorktree = writesFS && m.parallelWrites == policyWorktree
+	writesSharedFS = writesFS && !useWorktree
+	holdsParentLock = writesSharedFS || (m.parallelWrites != policyWorktree && spawnHasInProcessSpawner(rs))
+	return useWorktree, writesSharedFS, holdsParentLock
+}
+
 // runningWriterLocked returns the name of a running write-capable
 // subagent, or "" if there is none. Caller holds m.mu.
 //

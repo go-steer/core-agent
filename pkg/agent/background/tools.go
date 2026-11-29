@@ -723,17 +723,19 @@ func NewSpawnAgentTool(mgr *Manager) tool.Tool {
 			return spawnResult(h, name, err)
 		}
 		// Release the parent's mutation lock after launch (and sync-claim)
-		// and before blocking when the child cannot write the parent's
-		// shared working tree — read-only children
-		// (!spawnWritesSharedFilesystem), worktree-isolated writers, and
-		// remote out-of-process children (#1563,
+		// and before blocking when the child can neither write the
+		// parent's shared working tree directly nor spawn an in-process
+		// writer grandchild into it — read-only non-spawning children,
+		// worktree-isolated writers (and orchestrators under worktree
+		// policy), and remote out-of-process children (#1563,
 		// docs/subagent-coordination-design.md D2). Writer children
-		// sharing the parent's tree keep holding the lock through
-		// awaitResult so concurrent writer spawns under `refuse` still
+		// sharing the parent's tree — and spawner-capable children under
+		// non-worktree policies — keep holding the lock through
+		// awaitResult so concurrent writers under `refuse` still
 		// serialize and the parent's own edits cannot overlap a waiting
-		// writer child.
+		// child or writer grandchild.
 		var releaseLock func()
-		if h != nil && !h.writesFS {
+		if h != nil && !h.holdsParentLock {
 			releaseLock = func() { coretools.ReleaseMutationLock(toolCtx) }
 		}
 		return mgr.awaitResultWithRelease(toolCtx, h, releaseLock), nil

@@ -187,6 +187,14 @@ type Handle struct {
 	// holding only m.mu.
 	writesFS bool
 
+	// holdsParentLock records whether a waiting spawn_agent must retain
+	// the parent's mutation lock through awaitResult (#1563). True when
+	// writesFS is true, OR when the child can spawn in-process writer
+	// grandchildren into the parent's shared tree (holds spawn_agent
+	// under a non-worktree parallel-write policy). Set at construction,
+	// never mutated.
+	holdsParentLock bool
+
 	// worktreeDir and worktreeCleanup hold the isolated git worktree
 	// provisioned for this subagent when safety.parallel_subagent_writes
 	// is "worktree" (#653). Empty/nil when the subagent shares the

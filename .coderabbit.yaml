@@ -3,7 +3,7 @@
 # so their comments can be compared on real changes. It never blocks a
 # merge. Kept quiet on purpose: important comments inline, nothing else.
 # It may comment, never commit: the finishing touches that push bot-authored
-# commits to a PR branch (Fix comments, Fix failing CI, unit tests) are off,
+# commits to a PR branch (Fix comments, Fix failing CI, unit tests, merge-conflict resolution, simplify) are off,
 # per go-steer's no-agent-attribution rule.
 # Schema: https://coderabbit.ai/integrations/schema.v2.json
 language: en-US
@@ -14,6 +14,10 @@ reviews:
     enabled: false
   finishing_touches:
     autofix:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+    simplify:
       enabled: false
     fix_ci:
       enabled: false

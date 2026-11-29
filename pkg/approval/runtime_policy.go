@@ -51,18 +51,11 @@ func MutatingModeForConfig(cfg *config.Config) permissions.MutatingMode {
 //   - ModeAsk: honors explicit MutatingModeDryRun / MutatingModeApply; defers
 //     when a live interactive prompter (TTY/TUI/active /perms/stream subscriber)
 //     is attached (Decision 7) or when the call is already pre-allowed by
-//     configured allowlists/session grants (unless a prior-state Capture rule
-//     requires capture); otherwise returns OnMutationRequireApproval to park
-//     durably via adk_request_confirmation.
-func RuntimePolicyResolver(gate *permissions.Gate, policies []config.ToolPolicyConfig) PolicyResolver {
-	var hasCapture func(string) bool
-	if len(policies) > 0 {
-		byName := indexToolPolicies(policies)
-		hasCapture = func(toolName string) bool {
-			p, _, ok := lookupToolPolicy(byName, toolName)
-			return ok && p.Capture != nil
-		}
-	}
+//     configured allowlists/session grants; otherwise returns
+//     OnMutationRequireApproval to park durably via adk_request_confirmation.
+//     Deferred calls still run prior-state capture after inner authorization
+//     and fall back to durable parking if no live operator can be reached.
+func RuntimePolicyResolver(gate *permissions.Gate, _ []config.ToolPolicyConfig) PolicyResolver {
 	return func(ctx agent.Context, toolName string, args map[string]any) OnMutation {
 		if gate == nil {
 			return OnMutationRequireApproval
@@ -92,7 +85,7 @@ func RuntimePolicyResolver(gate *permissions.Gate, policies []config.ToolPolicyC
 		if g.HasLiveInteractivePrompter() {
 			return OnMutationDefer
 		}
-		if (hasCapture == nil || !hasCapture(toolName)) && g.IsPreAllowedMutatingCall(ctx, toolName, args) {
+		if g.IsPreAllowedMutatingCall(ctx, toolName, args) {
 			return OnMutationDefer
 		}
 		return OnMutationRequireApproval

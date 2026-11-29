@@ -32,6 +32,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"iter"
+	"os"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -489,6 +490,11 @@ type Agent struct {
 	// effects.WrapSubRunner wrapping (#1593).
 	plugins       []*plugin.Plugin
 	subRunWrapper SubRunWrapper
+
+	// isolatedWorktree, when non-empty, binds every turn of this Agent to an
+	// isolated git worktree directory via permissions.WithIsolatedWorktree and
+	// fails closed if the worktree directory is unavailable on disk.
+	isolatedWorktree string
 }
 
 // RunnerRunFunc matches the execution signature of *runner.Runner.Run.
@@ -526,6 +532,7 @@ type options struct {
 	toolsets            []tool.Toolset
 	plugins             []*plugin.Plugin
 	subRunWrapper       SubRunWrapper
+	isolatedWorktree    string
 	sessionService      session.Service
 	eventLog            *eventlog.Handle
 	subagents           []*Agent
@@ -761,6 +768,24 @@ func WithMaxSteps(n int) Option {
 // 5.5) accept the turn's replayed thinking (#1623).
 func WithFinalReport(enabled bool) Option {
 	return func(o *options) { o.finalReport = enabled }
+}
+
+// IsolatedWorktreeStateKey is the durable session state key holding the
+// isolated git worktree directory provisioned for a background subagent
+// session. Session rebuild paths (such as compose.ReproduceAgent when an
+// operator approves a parked child write via A2A) read this key and pass
+// WithIsolatedWorktree so relative paths and worktree boundary checks stay
+// confined to the child worktree rather than falling back to process cwd.
+const IsolatedWorktreeStateKey = "core_agent_isolated_worktree"
+
+// WithIsolatedWorktree binds every turn executed on this Agent to dir via
+// permissions.WithIsolatedWorktree. If dir is missing or not a directory when
+// a turn begins, the turn fails closed with an error rather than falling back
+// to the process working directory.
+func WithIsolatedWorktree(dir string) Option {
+	return func(o *options) {
+		o.isolatedWorktree = strings.TrimSpace(dir)
+	}
 }
 
 // WithPlugins registers ADK runner plugins (such as pkg/approval and
@@ -1285,6 +1310,7 @@ func New(model adkmodel.LLM, opts ...Option) (*Agent, error) {
 		memory:               mem,
 		plugins:              slices.Clone(o.plugins),
 		subRunWrapper:        o.subRunWrapper,
+		isolatedWorktree:     o.isolatedWorktree,
 	}
 	// Before anything can publish `a` (AttachParent, agentRef,
 	// postConstruct) and therefore before any push can race the read.
@@ -1374,6 +1400,20 @@ func (a *Agent) SubRunWrapper() SubRunWrapper {
 		return nil
 	}
 	return a.subRunWrapper
+}
+
+func validateIsolatedWorktreeDir(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("agent: isolated worktree %q is unavailable: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("agent: isolated worktree %q is not a directory", dir)
+	}
+	return nil
 }
 
 func dedupePlugins(plugins []*plugin.Plugin) []*plugin.Plugin {
@@ -1813,6 +1853,13 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 	// rawPrompt is deliberately NOT seeded here: capture-raw-prompt is a
 	// step, and pre-seeding it would mask a pipeline that captured too
 	// late.
+	if err := validateIsolatedWorktreeDir(a.isolatedWorktree); err != nil {
+		return func(yield func(*session.Event, error) bool) {
+			a.recordInvocation(0, err)
+			a.recordTurnError(wire.ClassifyTurnError(err), "", "")
+			yield(nil, err)
+		}
+	}
 	tp := &turnPrep{ctx: ctx, prompt: prompt, hasContent: msg != nil}
 	if err := a.runPreTurn(tp, preTurnSteps); err != nil {
 		return func(yield func(*session.Event, error) bool) {
@@ -1890,6 +1937,9 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 	// permissions.WithSessionGate(nil) is a no-op so the guard is
 	// covered by the helper.
 	runCtx = permissions.WithSessionGate(runCtx, a.gate)
+	if a.isolatedWorktree != "" && permissions.IsolatedWorktreeFromContext(runCtx) == "" {
+		runCtx = permissions.WithIsolatedWorktree(runCtx, a.isolatedWorktree)
+	}
 	// Stamp this session's *Agent onto runCtx so tool wrappers and
 	// callbacks built at daemon startup (e.g. pkg/tools/agentic and
 	// pkg/compose.BuildMCPDigestLLMFallback) can resolve the running

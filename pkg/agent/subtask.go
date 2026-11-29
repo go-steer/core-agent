@@ -60,9 +60,11 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 
 	"github.com/go-steer/core-agent/v3/pkg/agent/internal/subsession"
+	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 	"github.com/go-steer/core-agent/v3/pkg/models"
 	"github.com/go-steer/core-agent/v3/pkg/tools"
 	"github.com/go-steer/core-agent/v3/pkg/usage"
@@ -227,6 +229,26 @@ type SubtaskResult struct {
 	// took. Useful for budget tuning ("am I hitting MaxTurns
 	// often?").
 	TurnsUsed int
+
+	// SessionID is the isolated child session ID created for this
+	// subtask. Populated whenever the subtask executed, including when
+	// it parked awaiting operator approval so callers can inspect or
+	// resume the parked child session.
+	SessionID string
+
+	// PendingApproval reports that the subtask ended with one or more
+	// open durable approval or input parks on SessionID. When true,
+	// RunSubtask also returns a *SubtaskPendingApprovalError wrapping
+	// ErrSubtaskPendingApproval (carrying the full InterruptIDs list)
+	// and PendingInterruptID holds the primary open interrupt ID.
+	PendingApproval bool
+
+	// PendingInterruptID holds the first open durable interrupt ID on
+	// SessionID when PendingApproval is true. Kept as a comparable
+	// string to preserve SubtaskResult comparability; inspect
+	// (*SubtaskPendingApprovalError).InterruptIDs when multiple parks
+	// are open concurrently.
+	PendingInterruptID string
 }
 
 // ErrSubtaskSpecInvalid is returned when SubtaskSpec fails
@@ -234,6 +256,31 @@ type SubtaskResult struct {
 // flight check so the caller gets a clear error rather than a
 // confusing downstream ADK failure.
 var ErrSubtaskSpecInvalid = errors.New("agent: invalid SubtaskSpec")
+
+// ErrSubtaskPendingApproval is returned (wrapped by
+// *SubtaskPendingApprovalError) when RunSubtask ends with an open
+// durable approval or operator-input park in its child session so
+// callers never mistake a parked mutating subtask for an empty
+// completion.
+var ErrSubtaskPendingApproval = errors.New("agent: RunSubtask: awaiting operator approval")
+
+// SubtaskPendingApprovalError reports that a subtask parked one or
+// more mutating calls awaiting operator approval in SessionID.
+type SubtaskPendingApprovalError struct {
+	SubtaskName  string
+	SessionID    string
+	InterruptIDs []string
+}
+
+// Error formats the pending-approval outcome with the child session
+// and open interrupt IDs.
+func (e *SubtaskPendingApprovalError) Error() string {
+	return fmt.Sprintf("agent: RunSubtask(%s): awaiting operator approval in session %s (interrupts: %s)",
+		e.SubtaskName, e.SessionID, strings.Join(e.InterruptIDs, ", "))
+}
+
+// Unwrap allows errors.Is(err, ErrSubtaskPendingApproval).
+func (e *SubtaskPendingApprovalError) Unwrap() error { return ErrSubtaskPendingApproval }
 
 // RunSubtask runs a synchronous, fresh-context, single-purpose
 // LLM call against the parent's session.Service (with a distinct
@@ -444,6 +491,7 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 		turnsUsed         int
 		turnComplete      bool
 		runErr            error
+		streamParkIDs     []string
 	)
 	// Per-turn usage bookkeeping via the shared TurnTap discipline:
 	// overwrite last-seen UsageMetadata per event, commit once on
@@ -471,6 +519,7 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 			continue
 		}
 		markIfServed(served, ev, nil)
+		streamParkIDs = appendSubtaskEventParkIDs(streamParkIDs, ev)
 		// Capture final text. collectFinalText filters out
 		// partials so we don't double-count streaming chunks.
 		collectFinalText(&digest, ev)
@@ -539,9 +588,10 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 
 	// Wall-clock timeout produces a context error — treat as
 	// truncation, not failure (we still have whatever digest
-	// accumulated up to the cap).
+	// accumulated up to the cap), unless an open durable approval
+	// park was already persisted before the budget expired.
 	if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(subCtx.Err(), context.DeadlineExceeded) {
-		return SubtaskResult{
+		res := SubtaskResult{
 			Name:                       spec.Name,
 			Digest:                     strings.TrimSpace(digest.String()),
 			Truncated:                  true,
@@ -554,7 +604,11 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 			CostUSD:                    totalCostUSD,
 			Duration:                   elapsed,
 			TurnsUsed:                  turnsUsed,
-		}, nil
+			SessionID:                  subSessionID,
+		}
+		lookupCtx, lookupCancel := context.WithTimeout(context.WithoutCancel(ctx), subtaskPostExpiryParkReadTimeout)
+		defer lookupCancel()
+		return a.finishSubtaskResult(lookupCtx, res, spec.Name, subSessionID, streamParkIDs)
 	}
 	if runErr != nil {
 		return SubtaskResult{}, fmt.Errorf("agent: RunSubtask: %w", runErr)
@@ -569,7 +623,7 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 		a.recordSubtaskUsage(totalIn, totalOut, totalCostUSD)
 	}
 
-	return SubtaskResult{
+	res := SubtaskResult{
 		Name:                       spec.Name,
 		Digest:                     strings.TrimSpace(digest.String()),
 		Truncated:                  truncated && strings.TrimSpace(digest.String()) == "",
@@ -582,7 +636,81 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 		CostUSD:                    totalCostUSD,
 		Duration:                   elapsed,
 		TurnsUsed:                  turnsUsed,
-	}, nil
+		SessionID:                  subSessionID,
+	}
+	return a.finishSubtaskResult(subCtx, res, spec.Name, subSessionID, streamParkIDs)
+}
+
+const subtaskPostExpiryParkReadTimeout = 2 * time.Second
+
+func (a *Agent) finishSubtaskResult(
+	lookupCtx context.Context,
+	res SubtaskResult,
+	subtaskName, subSessionID string,
+	streamParkIDs []string,
+) (SubtaskResult, error) {
+	if pendingIDs := pendingSubtaskInterruptIDs(lookupCtx, a.sessionService, a.appName, a.userID, subSessionID, streamParkIDs); len(pendingIDs) > 0 {
+		res.Truncated = false
+		res.PendingApproval = true
+		res.PendingInterruptID = pendingIDs[0]
+		return res, &SubtaskPendingApprovalError{
+			SubtaskName:  subtaskName,
+			SessionID:    subSessionID,
+			InterruptIDs: pendingIDs,
+		}
+	}
+	return res, nil
+}
+
+func appendSubtaskEventParkIDs(ids []string, ev *session.Event) []string {
+	if ev == nil || ev.Partial {
+		return ids
+	}
+	if cp := extractChildConfirmationPark(ev); cp != nil && cp.interruptID != "" {
+		ids = appendUniqueString(ids, cp.interruptID)
+	}
+	if ev.RequestedInput != nil && ev.RequestedInput.InterruptID != "" {
+		ids = appendUniqueString(ids, ev.RequestedInput.InterruptID)
+	}
+	for _, lrID := range ev.LongRunningToolIDs {
+		if lrID != "" {
+			ids = appendUniqueString(ids, lrID)
+		}
+	}
+	return ids
+}
+
+func appendUniqueString(dst []string, s string) []string {
+	for _, existing := range dst {
+		if existing == s {
+			return dst
+		}
+	}
+	return append(dst, s)
+}
+
+func pendingSubtaskInterruptIDs(ctx context.Context, svc session.Service, appName, userID, subSessionID string, streamFallback []string) []string {
+	if svc != nil {
+		resp, err := svc.Get(ctx, &session.GetRequest{
+			AppName:   appName,
+			UserID:    userID,
+			SessionID: subSessionID,
+		})
+		if err == nil && resp != nil && resp.Session != nil {
+			parks := eventlog.ScanPendingParks(resp.Session.Events())
+			if len(parks) == 0 {
+				return nil
+			}
+			out := make([]string, 0, len(parks))
+			for _, p := range parks {
+				if p.InterruptID != "" {
+					out = appendUniqueString(out, p.InterruptID)
+				}
+			}
+			return out
+		}
+	}
+	return streamFallback
 }
 
 // recordSubtaskUsage bumps the Agent's subtask counters that

@@ -691,14 +691,166 @@ func mutatingPathCandidates(path string) []string {
 	return out
 }
 
+type mutationAuthKind uint8
+
+const (
+	authPolicyApply mutationAuthKind = iota + 1
+	authOperatorVerdict
+	authDeferredLive
+)
+
+type mutationAuth struct {
+	kind mutationAuthKind
+	// filePath is non-empty ONLY when authDeferredLive was minted by
+	// CheckFileWriteWithArgs for this exact resolved target path. Elevated
+	// path checks (checkControlPlaneWrite and promptForPath) refuse any
+	// authDeferredLive token whose filePath is empty or differs, so a
+	// non-file deferred check (e.g. ModeAuto/ModeAllow on a custom tool) can
+	// never bypass control-plane or path-scope enforcement.
+	filePath string
+}
+
 // AuthorizeMutationCall records that the durable write gate has authorized
 // the current tool call so the inner per-tool permission gate does not
 // double-prompt or fail with ErrNoPrompter on headless runs (#1447).
 func (g *Gate) AuthorizeMutationCall(ctx context.Context) {
-	g.authorizeMutationCall(ctx, false)
+	g.authorizeMutationCall(ctx, mutationAuth{kind: authPolicyApply})
 }
 
-// RevokeMutationCall removes any unconsumed mutation authorization for ctx.
+// CheckDeferredMutatingCall evaluates a mutating tool call against the inner
+// permission gate (policy, allowlists, session grants, ModeAuto approver, or
+// live interactive prompter) on behalf of the durable write gate before tool
+// dispatch.
+//
+// When the call is authorized, it records a single-use authorization token for
+// ctx so the tool's own inner Gate check does not double-prompt or re-invoke
+// the approver model. When a human operator is required and cannot be reached
+// (no prompter, unwatched broker, or zero live deliveries), it returns
+// ErrNoPrompter or ErrPromptUndelivered so the durable write gate can park the
+// call via adk_request_confirmation.
+//
+// handled is false when the tool is deliberately ungated (stop_agent), computes
+// its own inner gate key or diff from runtime workspace state (vcs_*,
+// persist_memory, forget_memory, spawn_remote_agent, alert, call_peer), is an
+// unwrapped non-builtin under ModeAllow, or has missing required arguments that
+// the tool itself should reject. For tools that still gate themselves in
+// tool.Run, CheckDeferredMutatingCall arms require-live-delivery on ctx's
+// function call ID so an unwatched PromptBroker still fast-fails into durable
+// parking rather than blocking.
+func (g *Gate) CheckDeferredMutatingCall(ctx context.Context, toolName, namespace, key string, args map[string]any) (bool, error) {
+	if g == nil {
+		return false, nil
+	}
+	g = g.resolveSessionGate(ctx)
+	liveCtx := WithRequireLiveDelivery(ctx)
+	handled, filePath, err := g.runDeferredGateCheck(liveCtx, toolName, namespace, key, args)
+	if err != nil {
+		return handled, err
+	}
+	if !handled {
+		if toolName != "stop_agent" && toolName != "stop_subagent" {
+			g.markRequireLiveCall(ctx)
+		}
+		return false, nil
+	}
+	g.authorizeMutationCall(ctx, mutationAuth{kind: authDeferredLive, filePath: filePath})
+	return true, nil
+}
+
+func (g *Gate) runDeferredGateCheck(ctx context.Context, toolName, namespace, _ string, args map[string]any) (bool, string, error) {
+	nonNilArgs := args
+	if nonNilArgs == nil {
+		nonNilArgs = map[string]any{}
+	}
+	switch toolName {
+	case "write_file", "edit_file", "delete_file":
+		path := firstStringFromMap(args, "path", "file_path")
+		if path == "" {
+			return false, "", nil
+		}
+		absPath, err := absolutizeDeferredPath(ctx, path)
+		if err != nil {
+			return true, "", err
+		}
+		return true, absPath, g.CheckFileWriteWithArgs(ctx, toolName, absPath, nonNilArgs)
+	case "bash":
+		cmd := strings.TrimSpace(firstStringFromMap(args, "command"))
+		if cmd == "" {
+			return false, "", nil
+		}
+		return true, "", g.CheckBashWithArgs(ctx, cmd, nonNilArgs)
+	case "fetch_url":
+		rawURL := firstStringFromMap(args, "url")
+		if rawURL == "" {
+			return false, "", nil
+		}
+		return true, "", g.CheckGenericWithArgs(ctx, "fetch_url", rawURL, nonNilArgs)
+	case "stop_agent", "stop_subagent":
+		// Pure de-escalation: deliberately ungated (#758).
+		return false, "", nil
+	}
+	if namespace != "" {
+		summary := summarizeGenericToolKey(toolName, args)
+		if namespace == "spawn_agent" {
+			// Declarative subagents gate under bucket "spawn_agent" with
+			// key == subagent name (pkg/agent/subagent.go).
+			summary = toolName
+		}
+		return true, "", g.CheckToolCallWithArgs(ctx, namespace, toolName, summary, nonNilArgs)
+	}
+	if !IsBuiltinTool(toolName) {
+		if g.Mode() == ModeAllow {
+			return false, "", nil
+		}
+		summary := summarizeGenericToolKey(toolName, args)
+		if g.matchPolicyInCtx(ctx, "mcp", summary) != OutcomeUnmatched {
+			return true, "", g.CheckToolCallWithArgs(ctx, "mcp", toolName, summary, nonNilArgs)
+		}
+		return true, "", g.CheckGenericWithArgs(ctx, toolName, summary, nonNilArgs)
+	}
+	// Remaining built-ins (vcs_*, persist_memory, forget_memory,
+	// spawn_remote_agent, invoke_remote_agent, alert, call_peer, send_message)
+	// perform pre-gate validation or synthesize runtime gate keys and live git
+	// diffs inside tool.Run. Let them run their own gate check cleanly.
+	return false, "", nil
+}
+
+func absolutizeDeferredPath(ctx context.Context, path string) (string, error) {
+	path = expandUser(path)
+	if !filepath.IsAbs(path) {
+		if wd := WorkDirFromContext(ctx); wd != "" {
+			path = filepath.Join(wd, path)
+		}
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, err := ResolvePath(abs); err == nil {
+		return resolved, nil
+	}
+	return abs, nil
+}
+
+func sameResolvedPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	norm := func(p string) string {
+		if r, err := ResolvePath(p); err == nil {
+			return r
+		}
+		if abs, err := filepath.Abs(expandUser(strings.TrimSpace(p))); err == nil {
+			return filepath.Clean(abs)
+		}
+		return filepath.Clean(strings.TrimSpace(p))
+	}
+	return norm(a) == norm(b)
+}
+
+// RevokeMutationCall removes any unconsumed mutation authorization or
+// require-live-delivery marker for ctx.
 func (g *Gate) RevokeMutationCall(ctx context.Context) {
 	if g == nil {
 		return
@@ -706,17 +858,52 @@ func (g *Gate) RevokeMutationCall(ctx context.Context) {
 	g = g.resolveSessionGate(ctx)
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if len(g.authorizedMutations) == 0 {
-		return
-	}
 	k, ok := mutationCallKey(ctx)
 	if !ok {
 		return
 	}
 	delete(g.authorizedMutations, k)
+	delete(g.requireLiveCalls, k)
 }
 
-func (g *Gate) authorizeMutationCall(ctx context.Context, operatorApproved bool) {
+func (g *Gate) markRequireLiveCall(ctx context.Context) {
+	if g == nil {
+		return
+	}
+	g = g.resolveSessionGate(ctx)
+	k, ok := mutationCallKey(ctx)
+	if !ok {
+		return
+	}
+	g.mu.Lock()
+	if g.requireLiveCalls == nil {
+		g.requireLiveCalls = make(map[string]bool)
+	}
+	g.requireLiveCalls[k] = true
+	g.mu.Unlock()
+}
+
+func (g *Gate) isRequireLiveCall(ctx context.Context) bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.requireLiveCalls) == 0 {
+		return false
+	}
+	k, ok := mutationCallKey(ctx)
+	if !ok {
+		return false
+	}
+	return g.requireLiveCalls[k]
+}
+
+func (g *Gate) authorizeMutationCallKind(ctx context.Context, kind mutationAuthKind) {
+	g.authorizeMutationCall(ctx, mutationAuth{kind: kind})
+}
+
+func (g *Gate) authorizeMutationCall(ctx context.Context, auth mutationAuth) {
 	if g == nil {
 		return
 	}
@@ -727,9 +914,9 @@ func (g *Gate) authorizeMutationCall(ctx context.Context, operatorApproved bool)
 	}
 	g.mu.Lock()
 	if g.authorizedMutations == nil {
-		g.authorizedMutations = make(map[string]bool)
+		g.authorizedMutations = make(map[string]mutationAuth)
 	}
-	g.authorizedMutations[k] = operatorApproved
+	g.authorizedMutations[k] = auth
 	g.mu.Unlock()
 }
 
@@ -746,11 +933,71 @@ func (g *Gate) isPolicyApplyAuth(ctx context.Context) bool {
 	if !ok {
 		return false
 	}
-	operatorApproved, exists := g.authorizedMutations[k]
-	return exists && !operatorApproved
+	auth, exists := g.authorizedMutations[k]
+	return exists && auth.kind == authPolicyApply
 }
 
 func (g *Gate) consumeMutationAuth(ctx context.Context, requireOperatorApproval bool) bool {
+	_, ok := g.consumeMutationAuthKind(ctx, requireOperatorApproval)
+	return ok
+}
+
+func (g *Gate) consumeMutationAuthKind(ctx context.Context, requireOperatorApproval bool) (mutationAuthKind, bool) {
+	if g == nil {
+		return 0, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.authorizedMutations) == 0 {
+		return 0, false
+	}
+	k, ok := mutationCallKey(ctx)
+	if !ok {
+		return 0, false
+	}
+	auth, ok := g.authorizedMutations[k]
+	if !ok {
+		return 0, false
+	}
+	if requireOperatorApproval && auth.kind == authPolicyApply {
+		delete(g.authorizedMutations, k)
+		return 0, false
+	}
+	delete(g.authorizedMutations, k)
+	return auth.kind, true
+}
+
+func (g *Gate) consumeMutationAuthForPath(ctx context.Context, targetPath string, requireOperatorApproval bool) (mutationAuthKind, bool) {
+	if g == nil {
+		return 0, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.authorizedMutations) == 0 {
+		return 0, false
+	}
+	k, ok := mutationCallKey(ctx)
+	if !ok {
+		return 0, false
+	}
+	auth, ok := g.authorizedMutations[k]
+	if !ok {
+		return 0, false
+	}
+	if requireOperatorApproval && auth.kind == authPolicyApply {
+		delete(g.authorizedMutations, k)
+		return 0, false
+	}
+	if auth.kind == authDeferredLive && !sameResolvedPath(auth.filePath, targetPath) {
+		// Never let a deferred check for a different path or non-file tool
+		// bypass control-plane or out-of-scope file write enforcement.
+		return 0, false
+	}
+	delete(g.authorizedMutations, k)
+	return auth.kind, true
+}
+
+func (g *Gate) consumeMutationAuthForFileRequest(ctx context.Context, targetPath string) bool {
 	if g == nil {
 		return false
 	}
@@ -763,14 +1010,14 @@ func (g *Gate) consumeMutationAuth(ctx context.Context, requireOperatorApproval 
 	if !ok {
 		return false
 	}
-	operatorApproved, ok := g.authorizedMutations[k]
+	auth, ok := g.authorizedMutations[k]
 	if !ok {
 		return false
 	}
-	delete(g.authorizedMutations, k)
-	if requireOperatorApproval && !operatorApproved {
+	if auth.kind == authDeferredLive && auth.filePath != "" && !sameResolvedPath(auth.filePath, targetPath) {
 		return false
 	}
+	delete(g.authorizedMutations, k)
 	return true
 }
 
@@ -794,7 +1041,7 @@ func (g *Gate) RecordMutationVerdict(ctx context.Context, toolName, key string, 
 		return fmt.Errorf("%s denied by operator: %q", toolName, key)
 	case DecisionAllowOnce:
 		g.recordApproval(toolName, key, d, "")
-		g.authorizeMutationCall(ctx, true)
+		g.authorizeMutationCallKind(ctx, authOperatorVerdict)
 		return nil
 	default:
 		return fmt.Errorf("%w: %s for mutating tool %s (%q); only allow-once is admissible for a mutation", ErrGrantScopeRefused, d, toolName, key)

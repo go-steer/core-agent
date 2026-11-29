@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	adkagent "google.golang.org/adk/v2/agent"
@@ -36,6 +37,7 @@ import (
 	"github.com/go-steer/core-agent/v3/internal/effects"
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/approval"
+	"github.com/go-steer/core-agent/v3/pkg/attach"
 	"github.com/go-steer/core-agent/v3/pkg/auth"
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/eventlog"
@@ -565,5 +567,267 @@ func TestResolveDanglingScan_InspectsSubSessionAndFoldsExternal(t *testing.T) {
 	resolvedDef := ResolveDanglingScan(ctx, svc, agent.DefaultAppName, "alice", parentID, pred, map[string]bool{"worker": true}, deferredScan, nil)
 	if len(resolvedDef.Deferred) != 0 || len(resolvedDef.Mutating) != 1 || resolvedDef.Mutating[0].CallID != "call-child-write" {
 		t.Fatalf("ResolveDanglingScan(deferred) = %+v, want Deferred=[] Mutating=[call-child-write]", resolvedDef)
+	}
+}
+
+type detachRacePrompter struct {
+	broker *attach.PromptBroker
+	unsub  func()
+	once   sync.Once
+}
+
+func (p *detachRacePrompter) HasLiveSubscribers() bool {
+	return p.broker.HasLiveSubscribers()
+}
+
+func (p *detachRacePrompter) AskApproval(ctx context.Context, req permissions.PromptRequest) (permissions.Decision, error) {
+	p.once.Do(p.unsub)
+	return p.broker.AskApproval(ctx, req)
+}
+
+func (p *detachRacePrompter) AskApprovalAttributed(ctx context.Context, req permissions.PromptRequest) (permissions.Approval, error) {
+	p.once.Do(p.unsub)
+	return p.broker.AskApprovalAttributed(ctx, req)
+}
+
+// TestDurableWriteGate_ZeroDeliveryLivePromptParksDurably verifies Thread 11
+// end-to-end for BOTH zero-delivery triggers:
+//  1. Last /perms/stream subscriber detaches between HasLiveSubscribers() and
+//     PromptBroker fan-out.
+//  2. Registered /perms/stream subscriber has a full buffer so fan-out skips it.
+//
+// In both cases the invocation must not block and must durably park the write.
+func TestDurableWriteGate_ZeroDeliveryLivePromptParksDurably(t *testing.T) {
+	t.Parallel()
+
+	t.Run("last_subscriber_detach_between_liveness_and_fanout", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		tmp := t.TempDir()
+		target := filepath.Join(tmp, "detach-race.txt")
+		h := openComposeTestEventLog(t)
+
+		broker := attach.NewPromptBroker()
+		defer broker.Close()
+		_, unsub := broker.Subscribe(ctx)
+		if !broker.HasLiveSubscribers() {
+			t.Fatal("expected broker to report live subscriber before detach")
+		}
+		racePrompter := &detachRacePrompter{broker: broker, unsub: unsub}
+
+		cfg := config.DefaultConfig()
+		cfg.Permissions.Mode = config.PermissionModeAsk
+		cfg.PathScope.AllowPaths = []config.PathScopeAllowEntry{{Path: tmp, Access: "rw"}}
+		gate, err := permissions.FromConfig(cfg, tmp, "", racePrompter)
+		if err != nil {
+			t.Fatalf("permissions.FromConfig: %v", err)
+		}
+		reg, err := tools.Build(cfg, gate, "", tools.BuiltinTools{WriteFile: true})
+		if err != nil {
+			t.Fatalf("tools.Build: %v", err)
+		}
+		durableOpts, err := BuildDurableGateOptions(DurableGateDeps{
+			Cfg:      cfg,
+			Gate:     gate,
+			EventLog: h,
+			AppName:  agent.DefaultAppName,
+			UserID:   "alice",
+		})
+		if err != nil {
+			t.Fatalf("BuildDurableGateOptions: %v", err)
+		}
+
+		llm := &scriptedGateLLM{turns: []*adkmodel.LLMResponse{
+			newMutateCallResponse("call-detach", "write_file", map[string]any{"path": target, "content": "nope\n"}),
+			{Content: genai.NewContentFromText("parked", genai.RoleModel)},
+		}}
+		opts := append([]agent.Option{
+			agent.WithEventLog(h),
+			agent.WithSession("alice", "sid-detach-race"),
+			agent.WithGate(gate),
+			agent.WithTools(reg.Tools),
+		}, durableOpts...)
+		ag, err := agent.New(llm, opts...)
+		if err != nil {
+			t.Fatalf("agent.New: %v", err)
+		}
+
+		for _, rerr := range ag.Run(ctx, "write file during detach") {
+			if rerr != nil {
+				t.Fatalf("Run: %v", rerr)
+			}
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("write_file created %s despite zero-delivery detach (err=%v)", target, err)
+		}
+		if got := len(broker.Pending()); got != 0 {
+			t.Fatalf("broker.Pending() = %d, want 0", got)
+		}
+		parks, err := h.ListParks(ctx, agent.DefaultAppName, "alice", "sid-detach-race")
+		if err != nil || len(parks) != 1 || parks[0].Awaiting != eventlog.AwaitingApproval {
+			t.Fatalf("ListParks = %+v (err=%v), want 1 durable approval park", parks, err)
+		}
+	})
+
+	t.Run("registered_subscriber_with_full_buffer_parks_without_blocking", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		tmp := t.TempDir()
+		target := filepath.Join(tmp, "full-buf.txt")
+		h := openComposeTestEventLog(t)
+
+		cfg := config.DefaultConfig()
+		cfg.Permissions.Mode = config.PermissionModeAsk
+		cfg.PathScope.AllowPaths = []config.PathScopeAllowEntry{{Path: tmp, Access: "rw"}}
+		template, err := permissions.FromConfig(cfg, tmp, "", nil)
+		if err != nil {
+			t.Fatalf("permissions.FromConfig: %v", err)
+		}
+		reg, err := tools.Build(cfg, template, "", tools.BuiltinTools{WriteFile: true})
+		if err != nil {
+			t.Fatalf("tools.Build: %v", err)
+		}
+		llm := &scriptedGateLLM{turns: []*adkmodel.LLMResponse{
+			newMutateCallResponse("call-full-buf", "write_file", map[string]any{"path": target, "content": "nope\n"}),
+			{Content: genai.NewContentFromText("parked", genai.RoleModel)},
+		}}
+		deps := SessionFactoryDeps{
+			DaemonCtx:      ctx,
+			Model:          llm,
+			Template:       template,
+			EventlogHandle: h,
+			BuiltinTools:   reg.Tools,
+			Cfg:            cfg,
+		}
+		ad, cancelAd, err := ReproduceAgent(deps, auth.Anonymous, "sid-full-buf", "created")
+		if err != nil {
+			t.Fatalf("ReproduceAgent: %v", err)
+		}
+		t.Cleanup(cancelAd)
+
+		broker := ad.AttachPromptBroker()
+		frames, unsub := broker.Subscribe(ctx)
+		defer unsub()
+
+		// Fill the subscriber channel completely without draining it.
+		fillCtx, cancelFill := context.WithCancel(ctx)
+		defer cancelFill()
+		for range cap(frames) {
+			go func() {
+				_, _ = broker.AskApproval(fillCtx, permissions.PromptRequest{
+					Kind:     permissions.PromptKindBash,
+					ToolName: "bash",
+					Detail:   "filler",
+				})
+			}()
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for len(broker.Pending()) < cap(frames) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if len(broker.Pending()) != cap(frames) {
+			t.Fatalf("failed to fill subscriber buffer: pending=%d want %d", len(broker.Pending()), cap(frames))
+		}
+		if !broker.HasLiveSubscribers() {
+			t.Fatal("expected broker to still report HasLiveSubscribers() = true with full subscriber")
+		}
+
+		for _, rerr := range ad.Agent().Run(ctx, "write file with full buffer") {
+			if rerr != nil {
+				t.Fatalf("Run: %v", rerr)
+			}
+		}
+		if _, err := os.Stat(target); !os.IsNotExist(err) {
+			t.Fatalf("write_file created %s despite full subscriber buffer (err=%v)", target, err)
+		}
+		if got := len(broker.Pending()); got != cap(frames) {
+			t.Fatalf("broker.Pending() = %d, want %d (undelivered prompt leaked)", got, cap(frames))
+		}
+		parks, err := h.ListParks(ctx, agent.DefaultAppName, auth.Anonymous.Identity, "sid-full-buf")
+		if err != nil || len(parks) != 1 || parks[0].Awaiting != eventlog.AwaitingApproval {
+			t.Fatalf("ListParks = %+v (err=%v), want 1 durable approval park", parks, err)
+		}
+	})
+}
+
+type fakeReadOnlyAnnotatedTool struct {
+	adktool.Tool
+	ro bool
+}
+
+func (f fakeReadOnlyAnnotatedTool) ReadOnlyHint() bool { return f.ro }
+
+type staticTestToolset struct {
+	name  string
+	tools []adktool.Tool
+}
+
+func (s staticTestToolset) Name() string { return s.name }
+func (s staticTestToolset) Tools(adkagent.ReadonlyContext) ([]adktool.Tool, error) {
+	return s.tools, nil
+}
+
+// TestResolveComposeEffectPredicate_ExactOverrideAndCustomizerDowngrade
+// pins Threads 13 and 14:
+//   - Exact mutation overrides take precedence over subagent ClassSpawning in
+//     both BuildEffectPredicate and resolveComposeEffectPredicate.
+//   - A session customizer replacing a daemon read-only tool with a mutating
+//     tool under the same name downgrades ClassReadOnly -> ClassMutating, while
+//     preserving ClassSpawning for spawning tools.
+func TestResolveComposeEffectPredicate_ExactOverrideAndCustomizerDowngrade(t *testing.T) {
+	t.Parallel()
+	mutTrue := true
+	cfg := config.DefaultConfig()
+	cfg.Subagents = []config.SubagentSpec{{Name: "worker"}, {Name: "reader_sub"}}
+	cfg.Tools.Policies = []config.ToolPolicyConfig{{Name: "worker", Mutating: &mutTrue}}
+
+	standalone := BuildEffectPredicate(cfg, nil, "worker", "reader_sub")
+	if got := standalone("worker"); got != effects.ClassMutating {
+		t.Fatalf("BuildEffectPredicate(worker with exact mutating override) = %v, want ClassMutating", got)
+	}
+	if got := standalone("reader_sub"); got != effects.ClassSpawning {
+		t.Fatalf("BuildEffectPredicate(reader_sub without override) = %v, want ClassSpawning", got)
+	}
+
+	// Daemon base classifier thinks custom_tool is read-only, worker is mutating
+	// (honoring exact override), and custom_spawner is spawning.
+	daemonBase := func(name string) effects.Class {
+		switch name {
+		case "worker":
+			return effects.ClassMutating
+		case "custom_tool":
+			return effects.ClassReadOnly
+		case "custom_spawner":
+			return effects.ClassSpawning
+		default:
+			return effects.ClassMutating
+		}
+	}
+	mutTool := newCountingMutateTool(t, "custom_tool", &atomic.Int32{})
+	spawnerTool := newCountingMutateTool(t, "custom_spawner", &atomic.Int32{})
+	roTool := fakeReadOnlyAnnotatedTool{Tool: newCountingMutateTool(t, "ro_custom", &atomic.Int32{}), ro: true}
+	pred := resolveComposeEffectPredicate(DurableGateDeps{
+		Cfg:        cfg,
+		IsReadOnly: daemonBase,
+		Toolsets:   []adktool.Toolset{staticTestToolset{name: "custom", tools: []adktool.Tool{mutTool, spawnerTool, roTool}}},
+	})
+	if got := pred("worker"); got != effects.ClassMutating {
+		t.Fatalf("resolveComposeEffectPredicate(worker) = %v, want ClassMutating", got)
+	}
+	if got := pred("reader_sub"); got != effects.ClassSpawning {
+		t.Fatalf("resolveComposeEffectPredicate(reader_sub) = %v, want ClassSpawning", got)
+	}
+	if got := pred("custom_tool"); got != effects.ClassMutating {
+		t.Fatalf("resolveComposeEffectPredicate(custom_tool replaced with mutating) = %v, want ClassMutating", got)
+	}
+	if got := pred("ro_custom"); got != effects.ClassReadOnly {
+		t.Fatalf("resolveComposeEffectPredicate(ro_custom annotated read-only) = %v, want ClassReadOnly", got)
+	}
+	if got := pred("custom_spawner"); got != effects.ClassSpawning {
+		t.Fatalf("resolveComposeEffectPredicate(custom_spawner) = %v, want ClassSpawning (must not clobber ClassSpawning)", got)
 	}
 }

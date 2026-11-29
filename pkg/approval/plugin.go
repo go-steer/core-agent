@@ -195,10 +195,11 @@ func New(cfg Config, opts ...Option) (*plugin.Plugin, error) {
 		return nil, err
 	}
 	return plugin.New(plugin.Config{
-		Name:               PluginName,
-		BeforeToolCallback: g.beforeTool,
-		AfterToolCallback:  g.afterTool,
-		AfterRunCallback:   func(ictx agent.InvocationContext) { g.refused.forget(ictx.InvocationID()) },
+		Name:                PluginName,
+		BeforeToolCallback:  g.beforeTool,
+		AfterToolCallback:   g.afterTool,
+		OnToolErrorCallback: g.onToolError,
+		AfterRunCallback:    func(ictx agent.InvocationContext) { g.refused.forget(ictx.InvocationID()) },
 	})
 }
 
@@ -207,6 +208,31 @@ func (g *writeGate) afterTool(ctx agent.Context, _ tool.Tool, _ map[string]any, 
 		g.cfg.Gate.RevokeMutationCall(ctx)
 	}
 	return nil, nil
+}
+
+func (g *writeGate) onToolError(ctx agent.Context, t tool.Tool, args map[string]any, err error) (map[string]any, error) {
+	if g.cfg.Gate != nil {
+		g.cfg.Gate.RevokeMutationCall(ctx)
+	}
+	if err == nil || t == nil || g.cfg.Gate == nil || !g.cfg.Mutating(t.Name()) {
+		return nil, err
+	}
+	if ctx == nil || ctx.ToolConfirmation() != nil {
+		return nil, err
+	}
+	if !errors.Is(err, permissions.ErrNoPrompter) && !errors.Is(err, permissions.ErrPromptUndelivered) {
+		return nil, err
+	}
+	policy := g.cfg.Policy
+	if g.cfg.PolicyResolver != nil {
+		if resolved := g.cfg.PolicyResolver(ctx, t.Name(), args); resolved != "" {
+			policy = resolved
+		}
+	}
+	if policy != OnMutationDefer {
+		return nil, err
+	}
+	return g.parkForApproval(ctx, t, CallKey(t.Name(), args), args)
 }
 
 func newWriteGate(cfg Config) (*writeGate, error) {
@@ -258,7 +284,10 @@ func (g *writeGate) beforeTool(ctx agent.Context, t tool.Tool, args map[string]a
 
 	switch policy {
 	case OnMutationDefer:
-		return nil, nil
+		out, err, shouldPark := g.handleDeferredMutation(ctx, t, key, args)
+		if !shouldPark {
+			return out, err
+		}
 
 	case OnMutationApply:
 		if g.cfg.Gate != nil {
@@ -294,6 +323,10 @@ func (g *writeGate) beforeTool(ctx agent.Context, t tool.Tool, args map[string]a
 		}, nil
 	}
 
+	return g.parkForApproval(ctx, t, key, args)
+}
+
+func (g *writeGate) parkForApproval(ctx agent.Context, t tool.Tool, key string, args map[string]any) (map[string]any, error) {
 	err := g.cfg.Gate.CheckMutatingToolCallWithArgs(ctx, t.Name(), key, args)
 	if err != nil && !errors.Is(err, permissions.ErrApprovalRequired) {
 		g.audit(ctx, t, key, "denied_by_policy", err.Error())
@@ -360,6 +393,61 @@ func (g *writeGate) beforeTool(ctx agent.Context, t tool.Tool, args map[string]a
 			"Do not retry this call, do not attempt the same change by another route, and do not treat this as a failure. " +
 			"Finish any read-only work, report that the change awaits approval, and stop.",
 	}, nil
+}
+
+func (g *writeGate) handleDeferredMutation(ctx agent.Context, t tool.Tool, key string, args map[string]any) (map[string]any, error, bool) {
+	if g.cfg.Gate != nil {
+		handled, err := g.cfg.Gate.CheckDeferredMutatingCall(ctx, t.Name(), toolGateNamespace(t), key, args)
+		if err != nil {
+			if errors.Is(err, permissions.ErrNoPrompter) || errors.Is(err, permissions.ErrPromptUndelivered) {
+				return nil, nil, true
+			}
+			return nil, err, false
+		}
+		if !handled {
+			// Inner gate authorization was not performed up front (e.g. a
+			// runtime-keyed built-in or ModeAllow unwrapped custom tool).
+			// Never run prior-state capture before authorization: if this tool
+			// declares a capture rule, park so authorization runs first.
+			decl, declErr := g.cfg.Captures.declared(t.Name())
+			if declErr != nil {
+				g.cfg.Gate.RevokeMutationCall(ctx)
+				return g.permit(ctx, t, key, args), nil, false
+			}
+			if decl != nil {
+				g.cfg.Gate.RevokeMutationCall(ctx)
+				return nil, nil, true
+			}
+			return nil, nil, false
+		}
+		if refusal := g.permit(ctx, t, key, args); refusal != nil {
+			g.cfg.Gate.RevokeMutationCall(ctx)
+			return refusal, nil, false
+		}
+		return nil, nil, false
+	}
+	if refusal := g.permit(ctx, t, key, args); refusal != nil {
+		return refusal, nil, false
+	}
+	return nil, nil, false
+}
+
+func toolGateNamespace(t tool.Tool) string {
+	for cur := t; cur != nil; {
+		if gn, ok := cur.(interface{ GateNamespace() string }); ok {
+			return gn.GateNamespace()
+		}
+		u, ok := cur.(interface{ Unwrap() tool.Tool })
+		if !ok {
+			return ""
+		}
+		next := u.Unwrap()
+		if next == cur {
+			return ""
+		}
+		cur = next
+	}
+	return ""
 }
 
 func (g *writeGate) refuseRepeat(ctx agent.Context, t tool.Tool, key string, count int, endTurn bool) (map[string]any, error) {

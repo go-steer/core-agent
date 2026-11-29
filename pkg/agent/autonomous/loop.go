@@ -70,6 +70,7 @@ type turnLoop struct {
 	scheduleCh      <-chan coretools.ScheduleEvent
 	startedAt       time.Time
 	result          RunResult
+	deferredPrompt  string
 	haveSubstantive bool
 	lock            *eventlog.SessionLock
 }
@@ -206,6 +207,8 @@ func (l *turnLoop) handleTurnError(turnRes turnResult, turnErr error, prompt *st
 func (l *turnLoop) checkStopAfterTurn(turnRes turnResult) bool {
 	if turnRes.awaitingApproval {
 		l.result.Reason = StopReasonDeferred
+		l.result.AwaitingApproval = true
+		bankReturn(&l.result, turnRes)
 		return true
 	}
 	if turnRes.doneSignaled {
@@ -252,6 +255,7 @@ func (l *turnLoop) handleSchedule(ev coretools.ScheduleEvent, prompt *string) (b
 	case errors.Is(serr, coretools.ErrSchedulerDefer):
 		l.result.Reason = StopReasonDeferred
 		l.result.NextWakeAt = ev.WakeAt
+		l.deferredPrompt = ev.NextPrompt
 		return false, nil
 	case errors.Is(serr, context.Canceled) && l.ctx.Err() != nil:
 		_, err := l.finishWithError(StopReasonContextCancelled, serr)
@@ -283,17 +287,24 @@ func (l *turnLoop) emitTurn(payload checkpointPayload) {
 func (l *turnLoop) writeFinal(reason StopReason) {
 	// Detached write: the final checkpoint is the crash-resume anchor and is
 	// emitted even when the loop exits because ctx was cancelled (#365).
+	contPrompt := l.cfg.continuationPrompt
+	if l.deferredPrompt != "" {
+		contPrompt = l.deferredPrompt
+	}
 	emitFinalCheckpointDetached(l.ctx, l.a, checkpointPayload{
 		Turn:                 l.result.Turns,
 		InputTokens:          l.result.InputTokens,
 		OutputTokens:         l.result.OutputTokens,
 		CostUSD:              l.result.CostUSD,
 		Goal:                 l.goal,
-		ContinuationPrompt:   l.cfg.continuationPrompt,
+		ContinuationPrompt:   contPrompt,
 		StopReason:           string(reason),
 		DoneDetail:           l.result.DoneDetail,
 		FinalText:            l.result.FinalText,
 		FinalTextSubstantive: l.haveSubstantive,
+		NextWakeAt:           l.result.NextWakeAt,
+		AwaitingApproval:     l.result.AwaitingApproval,
+		Returned:             l.result.Returned,
 	})
 }
 

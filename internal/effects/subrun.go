@@ -16,6 +16,7 @@ package effects
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"log/slog"
@@ -221,7 +222,13 @@ func (r *SubRunRecorder) ObserveResumeMessage(ctx context.Context, userID, subSe
 		UserID:    effUser,
 		SessionID: subSessionID,
 	})
-	if err != nil || resp == nil || resp.Session == nil {
+	if err != nil {
+		if errors.Is(err, session.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("effects: reading sub-session %s for resumed %s intent: %w", subSessionID, r.cfg.Specialist, err)
+	}
+	if resp == nil || resp.Session == nil {
 		return nil
 	}
 	intents := findApprovedSubRunIntents(resp.Session.Events(), approvedIDs, r.cfg.Predicate, r.cfg.SubAgentNames)

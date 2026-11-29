@@ -63,6 +63,8 @@ type checkpointPayload struct {
 	// code would have made unconditionally.
 	FinalTextSubstantive bool      `json:"final_text_substantive,omitempty"`
 	NextWakeAt           time.Time `json:"next_wake_at,omitempty"`
+	AwaitingApproval     bool      `json:"awaiting_approval,omitempty"`
+	Returned             bool      `json:"returned,omitempty"`
 }
 
 // toMap projects the typed payload into the untyped map[string]any
@@ -84,6 +86,12 @@ func (p checkpointPayload) toMap() map[string]any {
 	}
 	if !p.NextWakeAt.IsZero() {
 		m["next_wake_at"] = p.NextWakeAt.UTC().Format(time.RFC3339)
+	}
+	if p.AwaitingApproval {
+		m["awaiting_approval"] = true
+	}
+	if p.Returned {
+		m["returned"] = true
 	}
 	return m
 }
@@ -151,6 +159,8 @@ func checkpointFromMap(m map[string]any) checkpointPayload {
 		FinalText:            getStr("final_text"),
 		FinalTextSubstantive: getBool("final_text_substantive"),
 		NextWakeAt:           getTime("next_wake_at"),
+		AwaitingApproval:     getBool("awaiting_approval"),
+		Returned:             getBool("returned"),
 	}
 }
 

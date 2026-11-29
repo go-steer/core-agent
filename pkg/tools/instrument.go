@@ -155,9 +155,10 @@ type timedTool struct {
 	di    *DurationInstrumenter
 }
 
-func (tt *timedTool) Name() string        { return tt.inner.Name() }
-func (tt *timedTool) Description() string { return tt.inner.Description() }
-func (tt *timedTool) IsLongRunning() bool { return tt.inner.IsLongRunning() }
+func (tt *timedTool) Name() string         { return tt.inner.Name() }
+func (tt *timedTool) Description() string  { return tt.inner.Description() }
+func (tt *timedTool) IsLongRunning() bool  { return tt.inner.IsLongRunning() }
+func (tt *timedTool) Unwrap() adktool.Tool { return tt.inner }
 
 // ReadOnlyHint forwards the wrapped tool's dispatch-class declaration
 // (ReadOnlyHinter, #460), same as gatedTool and the MCP namespace

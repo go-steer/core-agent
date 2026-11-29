@@ -17,10 +17,11 @@ Run them before every push. Not before every commit — before every push.
 **Run everything in `dev/ci/presubmits/` except the two `e2e-*` scripts.**
 That is the whole rule for the local sweep, and it stays simpler than
 maintaining a conditional table: every non-`e2e-*` script runs without
-credentials on CI's full Go route (non-Go-only PRs take `ci.yml`'s fast
-path and skip the Go steps), while only `e2e-real-provider` and
-`e2e-recipe-gke-troubleshoot-agent` are gated on live credentials or a
-cluster.
+credentials on CI's full Go route (ordinary non-Go PRs take `ci.yml`'s fast
+path and skip the heavy Go build/test/lint/vuln steps, while `CHANGELOG.md`-only
+PRs still enable `go-toolchain` for apidiff and changelog invariant checks),
+and only `e2e-real-provider` and `e2e-recipe-gke-troubleshoot-agent` are gated
+on live credentials or a cluster.
 
 ```bash
 for s in dev/ci/presubmits/*; do

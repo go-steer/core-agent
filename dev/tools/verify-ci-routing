@@ -155,8 +155,8 @@ CLASSIFY_REASON=""
 
 # sanitize_log_path TEXT — render TEXT as a single printable ASCII line with
 # control characters, non-ASCII bytes, `%`, and GitHub Actions workflow-command
-# markers (`::`) percent-escaped so untrusted Git paths can never forge log
-# lines or workflow commands on stderr (CWE-117).
+# markers (`::` and legacy `##[`) percent-escaped so untrusted Git paths can
+# never forge log lines or workflow commands on stderr (CWE-117).
 sanitize_log_path() {
   local s="$1"
   local safe_re='^[A-Za-z0-9/._ +@-]+$'
@@ -176,7 +176,7 @@ for b in raw:
         out.append(chr(b))
     else:
         out.append(f"%{b:02X}")
-sys.stdout.write("".join(out).replace("::", "%3A%3A"))
+sys.stdout.write("".join(out).replace("::", "%3A%3A").replace("##[", "%23%23%5B"))
 ' "$s"
 }
 
@@ -406,6 +406,11 @@ def unquote(s: str) -> str:
     if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
         return s[1:-1].replace("''", "'")
     return s
+
+
+def has_unsupported_dq_key_escape(text: str) -> bool:
+    m = KEY_RE.match(text)
+    return bool(m and m.group(1) is not None and UNSUPPORTED_DQ_ESCAPE_RE.search(m.group(1)))
 
 
 def split_key_val(text: str) -> tuple[str, str] | None:
@@ -803,7 +808,7 @@ def validate_main_trigger(rel: str, ev_name: str, events: dict[str, dict]) -> li
                 f"{rel}:{line}: ci.yml `{ev_name}` trigger does not cover branch `main` (branches={branches!r})"
             )
     else:
-        if tags is not None or tags_ignore is not None:
+        if branches_ignore is None and (tags is not None or tags_ignore is not None):
             errs.append(
                 f"{rel}:{line}: ci.yml `{ev_name}` trigger filters on tags without covering branch `main`"
             )
@@ -1352,19 +1357,29 @@ def script_invokes_classifier(script: str) -> bool:
     in_sq = False
     in_dq = False
     in_ansic = False
+    carry_gated = False
+
+    # Safe unconditional setup builtins/commands that cannot fail under GitHub
+    # Actions' `bash --noprofile --norc -eo pipefail` before the classifier.
+    SAFE_SETUP_CMDS = {"set", "shopt", "true", ":", "export", "echo", "printf"}
 
     def flush_word() -> None:
         if buf:
             tokens.append(("word", "".join(buf)))
             buf.clear()
 
-    def process_statement_tokens(stmt_tokens: list[tuple[str, str]]) -> bool | None:
+    def process_statement_tokens(
+        stmt_tokens: list[tuple[str, str]], initial_gated: bool
+    ) -> tuple[bool | None, bool]:
         """Process one newline-terminated list of tokens in source order.
-        Returns True if classifier invoked, False on unconditional exit/return,
-        or None to continue scanning.
+        Returns (result, next_carry_gated), where result is True if the
+        classifier is unconditionally invoked, False on an early exit or
+        potentially-failing command under errexit, or None to keep scanning.
+        next_carry_gated is True when the line ends with `&&`, `||`, or `|`
+        (Bash continues the list onto the next physical line).
         """
         cur_words: list[str] = []
-        gated = False
+        gated = initial_gated
 
         def handle_words(words: list[str], is_gated: bool) -> bool | None:
             if not words:
@@ -1396,37 +1411,40 @@ def script_invokes_classifier(script: str) -> bool:
             cmd_words = words[w_idx:]
             if not cmd_words:
                 return None
-            if _shell_unquote_word(cmd_words[0]) in ("exit", "return"):
-                return False
-            if len(cmd_words) < 2:
-                return None
-            if any(x in cmd_words[0] for x in ("$(", "`")) or any(x in cmd_words[1] for x in ("$(", "`")):
-                return None
             cmd = _shell_unquote_word(cmd_words[0])
-            arg1 = _shell_unquote_word(cmd_words[1])
-            if cmd in ("dev/tools/verify-ci-routing", "./dev/tools/verify-ci-routing") and arg1 == "--classify":
-                return True
-            return None
+            if cmd in ("dev/tools/verify-ci-routing", "./dev/tools/verify-ci-routing"):
+                if len(cmd_words) >= 2:
+                    if any(x in cmd_words[0] for x in ("$(", "`")) or any(x in cmd_words[1] for x in ("$(", "`")):
+                        return False
+                    if _shell_unquote_word(cmd_words[1]) == "--classify":
+                        return True
+                return False
+            # Under GitHub's `-eo pipefail`, an arbitrary preceding command
+            # (e.g. `false` or an external binary) can abort before the
+            # classifier runs; accept only known-safe setup commands beforehand.
+            if cmd in SAFE_SETUP_CMDS:
+                return None
+            return False
 
         for kind, val in stmt_tokens:
             if kind == "op":
                 if val == ";":
                     res = handle_words(cur_words, gated)
                     if res is not None:
-                        return res
+                        return res, False
                     cur_words = []
                     gated = False
                 elif val == "(":
                     res = handle_words(cur_words, True)
                     if res is not None:
-                        return res
+                        return res, False
                     cur_words = []
                     block_stack.append("(")
                     gated = True
                 elif val == ")":
                     res = handle_words(cur_words, True)
                     if res is not None:
-                        return res
+                        return res, False
                     cur_words = []
                     # Only close a subshell `(`, never a `case` arm delimiter `yes)`.
                     if block_stack and block_stack[-1] == "(":
@@ -1436,12 +1454,15 @@ def script_invokes_classifier(script: str) -> bool:
                     # &&, ||, |, &, ;; -> conditional/pipeline/background/case-arm end
                     res = handle_words(cur_words, True)
                     if res is not None:
-                        return res
+                        return res, False
                     cur_words = []
                     gated = True
             else:
                 cur_words.append(val)
-        return handle_words(cur_words, gated)
+        res = handle_words(cur_words, gated)
+        last_kind, last_val = stmt_tokens[-1]
+        next_carry = last_kind == "op" and last_val in ("&&", "||", "|")
+        return res, next_carry
 
     for line in exec_lines:
         i = 0
@@ -1520,7 +1541,7 @@ def script_invokes_classifier(script: str) -> bool:
 
         flush_word()
         if tokens:
-            res = process_statement_tokens(tokens)
+            res, carry_gated = process_statement_tokens(tokens, carry_gated)
             tokens = []
             if res is not None:
                 return res
@@ -1558,10 +1579,18 @@ def action_runs_classifier(path: pathlib.Path) -> tuple[bool, str]:
 
     def apply_action_step_kv(step: dict, key: str, val: str, line_indent: int) -> None:
         nonlocal block_scalar_owner_indent, block_scalar_target, block_scalar_lines
+        # Record presence of step conditions (`if`) and fail-closed on block
+        # scalar `continue-on-error` BEFORE handling block scalar early return.
+        if key == "if":
+            step["has_if"] = True
         if starts_block_scalar(val):
             block_scalar_owner_indent = line_indent
             if key == "run":
                 block_scalar_target = (step, "run", strip_comment(val).strip())
+                block_scalar_lines = []
+            elif key == "continue-on-error":
+                step["continue_on_error"] = "true"
+                block_scalar_target = None
                 block_scalar_lines = []
             else:
                 block_scalar_target = None
@@ -1569,8 +1598,6 @@ def action_runs_classifier(path: pathlib.Path) -> tuple[bool, str]:
             return
         if key == "run":
             step["run"] = unquote(val)
-        elif key == "if":
-            step["has_if"] = True
         elif key == "continue-on-error":
             step["continue_on_error"] = unquote(val).lower()
 
@@ -1700,6 +1727,10 @@ else:
             else:
                 for lineno, _, text in on_lines:
                     cleaned = strip_comment(text)
+                    if has_unsupported_dq_key_escape(cleaned):
+                        errors.append(
+                            f"{rel}:{lineno}: ci.yml `on:` block uses unsupported double-quoted YAML escape in key"
+                        )
                     kv = split_key_val(cleaned)
                     if (kv and kv[0] in ("paths", "paths-ignore")) or FLOW_PATHS_RE.search(cleaned):
                         errors.append(
@@ -1826,13 +1857,72 @@ def is_module_vendor(parent_dir: pathlib.Path, name: str) -> bool:
     return name == "vendor" and (parent_dir == root or (parent_dir / "go.mod").is_file())
 
 
+def decode_go_string_literal(raw: str) -> str:
+    """Decode a Go double-quoted string literal body using Go's string-escape
+    rules (`\\xHH`, `\\uHHHH`, `\\UHHHHHHHH`, `\\NNN`, and simple escapes).
+    Fails closed (exit 1) on any invalid or undecodable escape.
+    """
+    simple = {
+        "a": "\a", "b": "\b", "f": "\f", "n": "\n",
+        "r": "\r", "t": "\t", "v": "\v", "\\": "\\", '"': '"',
+    }
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            print(f"verify-ci-routing: truncated escape in //go:embed string: {raw!r}", file=sys.stderr)
+            sys.exit(1)
+        nxt = raw[i + 1]
+        if nxt in simple:
+            out.append(simple[nxt])
+            i += 2
+        elif nxt == "x" and i + 4 <= n:
+            try:
+                out.append(chr(int(raw[i + 2:i + 4], 16)))
+            except ValueError:
+                print(f"verify-ci-routing: invalid \\x escape in //go:embed string: {raw!r}", file=sys.stderr)
+                sys.exit(1)
+            i += 4
+        elif nxt == "u" and i + 6 <= n:
+            try:
+                out.append(chr(int(raw[i + 2:i + 6], 16)))
+            except ValueError:
+                print(f"verify-ci-routing: invalid \\u escape in //go:embed string: {raw!r}", file=sys.stderr)
+                sys.exit(1)
+            i += 6
+        elif nxt == "U" and i + 10 <= n:
+            try:
+                out.append(chr(int(raw[i + 2:i + 10], 16)))
+            except ValueError:
+                print(f"verify-ci-routing: invalid \\U escape in //go:embed string: {raw!r}", file=sys.stderr)
+                sys.exit(1)
+            i += 10
+        elif nxt in "01234567" and i + 4 <= n and all(c in "01234567" for c in raw[i + 1:i + 4]):
+            val = int(raw[i + 1:i + 4], 8)
+            if val > 255:
+                print(f"verify-ci-routing: octal escape > 255 in //go:embed string: {raw!r}", file=sys.stderr)
+                sys.exit(1)
+            out.append(chr(val))
+            i += 4
+        else:
+            print(f"verify-ci-routing: unsupported escape in //go:embed string: {raw!r}", file=sys.stderr)
+            sys.exit(1)
+    return "".join(out)
+
+
 def parse_embed_token(tok: str) -> tuple[bool, str]:
     include_all = False
     if tok.startswith("all:"):
         include_all = True
         tok = tok[len("all:"):]
     if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
-        tok = re.sub(r'\\(.)', r'\1', tok[1:-1])
+        tok = decode_go_string_literal(tok[1:-1])
     elif len(tok) >= 2 and tok[0] == "`" and tok[-1] == "`":
         tok = tok[1:-1]
     if tok.startswith("all:"):
@@ -1946,7 +2036,7 @@ def match_direct_embed(base_dir: pathlib.Path, pattern: str) -> list[pathlib.Pat
                 print(f"verify-ci-routing: failed listing {d}: {exc}", file=sys.stderr)
                 sys.exit(1)
             for entry in entries:
-                if entry.name in VCS_DIRS or is_module_vendor(d, entry.name) or entry.is_symlink():
+                if entry.name in VCS_DIRS or entry.is_symlink():
                     continue
                 if not rx.match(entry.name):
                     continue
@@ -1996,15 +2086,15 @@ for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
                     if mp.is_dir():
                         # Preserve Go's directory-walk rule: skip files and
                         # subdirectories starting with '.' or '_' unless `all:`
-                        # is prefixed, and always skip VCS dirs, module-root
-                        # vendor, symlinks, and nested modules (dirs with go.mod).
+                        # is prefixed, and always skip VCS dirs, symlinks, and
+                        # nested modules (dirs with go.mod).
                         for sub_dp, sub_dirs, sub_files in os.walk(
                             mp, followlinks=False, onerror=on_walk_error
                         ):
                             sub_path = pathlib.Path(sub_dp)
                             kept_dirs: list[str] = []
                             for d in sorted(sub_dirs):
-                                if d in VCS_DIRS or is_module_vendor(sub_path, d):
+                                if d in VCS_DIRS:
                                     continue
                                 if not include_all and d.startswith((".", "_")):
                                     continue
@@ -2155,8 +2245,8 @@ PY
     fail_case "NUL-terminated CONTRIBUTING.md: got go_required=${GO_REQUIRED}, want false"
   fi
 
-  # Untrusted Git path bytes (newlines / Actions workflow-command markers) MUST
-  # be encoded before logging reason= to stderr (CWE-117).
+  # Untrusted Git path bytes (newlines / Actions `::` and legacy `##[` command
+  # markers) MUST be encoded before logging reason= to stderr (CWE-117).
   local log_err=""
   classify_paths_stdin_z < <(printf 'bad\n::error::forged\0')
   log_err="$(emit_classification "" 2>&1 >/dev/null)"
@@ -2168,6 +2258,14 @@ PY
   fi
   if [[ "$log_err" != *"%0A%3A%3Aerror%3A%3Aforged"* ]]; then
     fail_case "emit_classification did not percent-escape injected path: ${log_err}"
+  fi
+  classify_paths_stdin_z < <(printf 'bad##[error]forged\0')
+  log_err="$(emit_classification "" 2>&1 >/dev/null)"
+  if [[ "$log_err" == *"##["* ]]; then
+    fail_case "emit_classification leaked legacy ##[ workflow command to stderr: ${log_err}"
+  fi
+  if [[ "$log_err" != *"%23%23%5Berror]forged"* ]]; then
+    fail_case "emit_classification did not encode legacy ##[ marker: ${log_err}"
   fi
 
   # Go-embedded / Go-tested / presubmit-tested markdown carve-outs -> MUST require full Go CI.
@@ -2751,7 +2849,7 @@ EOF
     local check_rc=0
     check_workflows "$wf_shell_probe" >/dev/null 2>&1 || check_rc=$?
     local bash_out=""
-    bash_out="$(cd "$wf_shell_probe" && bash -c "$body" 2>/dev/null || true)"
+    bash_out="$(cd "$wf_shell_probe" && bash --noprofile --norc -eo pipefail -c "$body" 2>/dev/null || true)"
     # Soundness invariant: if the scanner accepts a script, real bash MUST have executed the classifier.
     if [[ "$check_rc" -eq 0 && "$bash_out" != *"CLASSIFIER_INVOKED"* ]]; then
       fail_case "shell scanner soundness VIOLATION (${label}): check_workflows accepted script that bash did not execute"
@@ -2769,19 +2867,55 @@ EOF
   check_action_script_case "quoted semicolon" "reject" 'echo "; dev/tools/verify-ci-routing --classify "'
   check_action_script_case "ansic quote" "reject" $'echo $\'foo\\\'bar; dev/tools/verify-ci-routing --classify\''
   check_action_script_case "false && gated" "reject" 'false && dev/tools/verify-ci-routing --classify'
+  check_action_script_case "multiline && continuation" "reject" $'false &&\ndev/tools/verify-ci-routing --classify'
+  check_action_script_case "errexit failing command before classifier" "reject" $'false\ndev/tools/verify-ci-routing --classify'
   check_action_script_case "if false block" "reject" $'if false; then\n  dev/tools/verify-ci-routing --classify\nfi'
   check_action_script_case "multiline double quote" "reject" $'echo "hello\ndev/tools/verify-ci-routing --classify\nworld"'
   check_action_script_case "multiline single quote" "reject" $'echo '\''hello\ndev/tools/verify-ci-routing --classify\nworld'\'''
   check_action_script_case "case unmatched arm" "reject" $'case "no" in\n  yes)\n    dev/tools/verify-ci-routing --classify\n    ;;\nesac'
-  check_action_script_case "here-string then real call" "accept" $'cat <<< "hi" >/dev/null\ndev/tools/verify-ci-routing --classify'
+  check_action_script_case "true then real call" "accept" $'true\ndev/tools/verify-ci-routing --classify'
+  check_action_script_case "here-string then real call" "accept" $': <<< "hi"\ndev/tools/verify-ci-routing --classify'
   check_action_script_case "bitshift arith then real call" "accept" $'echo $((1 << 2)) >/dev/null\ndev/tools/verify-ci-routing --classify'
 
-  # A8. //go:embed escaped range-start, nested non-root vendor/, and indented var (...) block.
+  # A7b. Folded `if: >-\n  false` on composite action step must be rejected,
+  # escaped `"paths\x2dignore":` in ci.yml must be rejected, and
+  # `branches-ignore: [develop]` + `tags-ignore: [v1]` must be accepted.
+  local wf_folded_action_if="$tmp/wf-folded-action-if"
+  cp -R "$wf_good" "$wf_folded_action_if"
+  cat >"$wf_folded_action_if/.github/actions/classify-changes/action.yml" <<'EOF'
+runs:
+  using: composite
+  steps:
+    - if: >-
+        false
+      run: dev/tools/verify-ci-routing --classify
+EOF
+  expect_workflow_fail "folded if: on composite action step" "$wf_folded_action_if" "must invoke \`dev/tools/verify-ci-routing --classify\` in an active run step"
+
+  local wf_escaped_paths_key="$tmp/wf-escaped-paths-key"
+  cp -R "$wf_good" "$wf_escaped_paths_key"
+  mutate_file "$wf_escaped_paths_key/.github/workflows/ci.yml" \
+    $'  push:\n    branches: [main]' \
+    $'  push:\n    branches: [main]\n    "paths\\x2dignore": ["**/*.md"]'
+  expect_workflow_fail "escaped double-quoted paths-ignore key fails closed" "$wf_escaped_paths_key" "unsupported double-quoted YAML escape in key"
+
+  local wf_bi_ti="$tmp/wf-bi-ti"
+  cp -R "$wf_good" "$wf_bi_ti"
+  mutate_file "$wf_bi_ti/.github/workflows/ci.yml" \
+    $'  push:\n    branches: [main]' \
+    $'  push:\n    branches-ignore: [develop]\n    tags-ignore: [v1]'
+  if ! check_workflows "$wf_bi_ti" 2>/dev/null; then
+    fail_case "check_workflows rejected valid push with branches-ignore: [develop] and tags-ignore: [v1]"
+  fi
+
+  # A8. //go:embed escaped range-start, Go string escape, nested & module-root vendor/, and indented var (...) block.
   local wf_embed_adv="$tmp/wf-embed-adv"
   cp -R "$wf_good" "$wf_embed_adv"
-  mkdir -p "$wf_embed_adv/docs/sub/vendor"
+  mkdir -p "$wf_embed_adv/docs/sub/vendor" "$wf_embed_adv/vendor"
   printf '# Range\n' >"$wf_embed_adv/docs/.prompt.md"
+  printf '# Escaped\n' >"$wf_embed_adv/docs/prompt.md"
   printf '# Nested vendor\n' >"$wf_embed_adv/docs/sub/vendor/nested.md"
+  printf '# Root vendor\n' >"$wf_embed_adv/vendor/root.md"
   printf '# Var block\n' >"$wf_embed_adv/docs/varblock.md"
   cat >"$wf_embed_adv/docs/embed.go" <<'EOF'
 package docs
@@ -2791,6 +2925,9 @@ import "embed"
 //go:embed [\--0]*.md
 var rangeFS embed.FS
 
+//go:embed "\x70rompt.md"
+var escapedPrompt string
+
 //go:embed sub/vendor/nested.md
 var nestedVendor string
 
@@ -2799,8 +2936,18 @@ var (
 	varBlock string
 )
 EOF
+  cat >"$wf_embed_adv/root_embed.go" <<'EOF'
+package root
+
+import _ "embed"
+
+//go:embed vendor/root.md
+var rootVendor string
+EOF
   expect_workflow_fail "//go:embed escaped range-start [\\--0]*.md" "$wf_embed_adv" "//go:embed target 'docs/.prompt.md' is classified as non-Go"
+  expect_workflow_fail "//go:embed Go string hex escape" "$wf_embed_adv" "//go:embed target 'docs/prompt.md' is classified as non-Go"
   expect_workflow_fail "//go:embed nested sub/vendor/" "$wf_embed_adv" "//go:embed target 'docs/sub/vendor/nested.md' is classified as non-Go"
+  expect_workflow_fail "//go:embed module-root vendor/" "$wf_embed_adv" "//go:embed target 'vendor/root.md' is classified as non-Go"
   expect_workflow_fail "//go:embed indented var (...) block" "$wf_embed_adv" "//go:embed target 'docs/varblock.md' is classified as non-Go"
 
   rm -rf "$tmp"

@@ -174,6 +174,8 @@ func perTurnCheckpoint(result RunResult, goal, continuation string, substantive 
 		CostUSD:              result.CostUSD,
 		Goal:                 goal,
 		ContinuationPrompt:   continuation,
+		DoneDetail:           result.DoneDetail,
+		Returned:             result.Returned,
 		FinalText:            result.FinalText,
 		FinalTextSubstantive: substantive,
 	}
@@ -197,6 +199,8 @@ func scheduleCheckpoint(result RunResult, goal, fallbackContinuation string, ev 
 		CostUSD:              result.CostUSD,
 		Goal:                 goal,
 		ContinuationPrompt:   continuation,
+		DoneDetail:           result.DoneDetail,
+		Returned:             result.Returned,
 		FinalText:            result.FinalText,
 		NextWakeAt:           ev.WakeAt,
 		FinalTextSubstantive: substantive,

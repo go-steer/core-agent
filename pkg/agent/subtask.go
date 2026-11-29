@@ -588,9 +588,10 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 
 	// Wall-clock timeout produces a context error — treat as
 	// truncation, not failure (we still have whatever digest
-	// accumulated up to the cap).
+	// accumulated up to the cap), unless an open durable approval
+	// park was already persisted before the budget expired.
 	if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(subCtx.Err(), context.DeadlineExceeded) {
-		return SubtaskResult{
+		res := SubtaskResult{
 			Name:                       spec.Name,
 			Digest:                     strings.TrimSpace(digest.String()),
 			Truncated:                  true,
@@ -604,7 +605,10 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 			Duration:                   elapsed,
 			TurnsUsed:                  turnsUsed,
 			SessionID:                  subSessionID,
-		}, nil
+		}
+		lookupCtx, lookupCancel := context.WithTimeout(context.WithoutCancel(ctx), subtaskPostExpiryParkReadTimeout)
+		defer lookupCancel()
+		return a.finishSubtaskResult(lookupCtx, res, spec.Name, subSessionID, streamParkIDs)
 	}
 	if runErr != nil {
 		return SubtaskResult{}, fmt.Errorf("agent: RunSubtask: %w", runErr)
@@ -634,12 +638,23 @@ func (a *Agent) RunSubtask(ctx context.Context, spec SubtaskSpec) (SubtaskResult
 		TurnsUsed:                  turnsUsed,
 		SessionID:                  subSessionID,
 	}
-	if pendingIDs := pendingSubtaskInterruptIDs(ctx, a.sessionService, a.appName, a.userID, subSessionID, streamParkIDs); len(pendingIDs) > 0 {
+	return a.finishSubtaskResult(subCtx, res, spec.Name, subSessionID, streamParkIDs)
+}
+
+const subtaskPostExpiryParkReadTimeout = 2 * time.Second
+
+func (a *Agent) finishSubtaskResult(
+	lookupCtx context.Context,
+	res SubtaskResult,
+	subtaskName, subSessionID string,
+	streamParkIDs []string,
+) (SubtaskResult, error) {
+	if pendingIDs := pendingSubtaskInterruptIDs(lookupCtx, a.sessionService, a.appName, a.userID, subSessionID, streamParkIDs); len(pendingIDs) > 0 {
 		res.Truncated = false
 		res.PendingApproval = true
 		res.PendingInterruptID = pendingIDs[0]
 		return res, &SubtaskPendingApprovalError{
-			SubtaskName:  spec.Name,
+			SubtaskName:  subtaskName,
 			SessionID:    subSessionID,
 			InterruptIDs: pendingIDs,
 		}

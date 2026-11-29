@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	adkagent "google.golang.org/adk/v2/agent"
 	adkmodel "google.golang.org/adk/v2/model"
@@ -427,6 +428,84 @@ func TestSubtaskRunner_NormalCompletionPreservesDigestWithoutPendingApproval(t *
 	}
 	if res.Digest != "clean digest answer" || res.SessionID == "" {
 		t.Fatalf("normal subtask result = %+v, want Digest='clean digest answer' and non-empty SessionID", res)
+	}
+}
+
+type deadlineCheckingSessionService struct {
+	session.Service
+	sawDeadline      atomic.Bool
+	expireAfterPark  bool
+	parkEventWritten atomic.Bool
+}
+
+func (s *deadlineCheckingSessionService) Get(ctx context.Context, req *session.GetRequest) (*session.GetResponse, error) {
+	if _, ok := ctx.Deadline(); ok {
+		s.sawDeadline.Store(true)
+	}
+	return s.Service.Get(ctx, req)
+}
+
+func (s *deadlineCheckingSessionService) AppendEvent(ctx context.Context, sess session.Session, ev *session.Event) error {
+	if err := s.Service.AppendEvent(ctx, sess, ev); err != nil {
+		return err
+	}
+	if s.expireAfterPark && ev != nil && len(ev.LongRunningToolIDs) > 0 && s.parkEventWritten.CompareAndSwap(false, true) {
+		// Deterministically wait for the subtask MaxWallclock budget to expire
+		// immediately after the durable park event is persisted.
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func TestSubtaskRunner_PendingParkCheckBoundedAndSurvivesBudgetExpiry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, closeLog := openTestEventLog(t)
+	defer closeLog()
+
+	wrappedSvc := &deadlineCheckingSessionService{Service: h.Service, expireAfterPark: true}
+	gate := permissions.New(permissions.Options{Mode: permissions.ModeAsk})
+	plugins, _, _ := buildTestDurablePlugins(t, h, gate)
+	mutateTool := newTestMutateTool(t, "mutate_subtask_exp", &atomic.Int32{})
+
+	subtaskLLM := &scriptedSubRunLLM{
+		name: "subtask-park-before-expiry",
+		turns: []*adkmodel.LLMResponse{
+			subRunCallResp("st-exp-1", "mutate_subtask_exp", map[string]any{"target": "cache"}),
+			{Content: genai.NewContentFromText("parked", genai.RoleModel)},
+		},
+	}
+	parent, err := New(subtaskLLM,
+		WithName("parent"),
+		WithSessionService(wrappedSvc),
+		WithSession("alice", "parent-subtask-exp"),
+		WithGate(gate),
+		WithPlugins(plugins...),
+	)
+	if err != nil {
+		t.Fatalf("New parent: %v", err)
+	}
+
+	res, err := parent.RunSubtask(ctx, SubtaskSpec{
+		Name:         "exp_mutator",
+		SystemPrompt: "mutate cache",
+		UserMessage:  "run mutate_subtask_exp",
+		Tools:        []adktool.Tool{mutateTool},
+		Model:        subtaskLLM,
+		Budgets:      SubtaskBudgets{MaxWallclock: 300 * time.Millisecond},
+	})
+	if !errors.Is(err, ErrSubtaskPendingApproval) {
+		t.Fatalf("RunSubtask after budget expiry err = %v, want ErrSubtaskPendingApproval", err)
+	}
+	if !res.PendingApproval || res.Truncated || res.PendingInterruptID == "" {
+		t.Fatalf("RunSubtask after budget expiry res = %+v, want PendingApproval=true Truncated=false", res)
+	}
+	if !wrappedSvc.parkEventWritten.Load() {
+		t.Fatal("expected park event to be persisted before budget expiry")
+	}
+	if !wrappedSvc.sawDeadline.Load() {
+		t.Fatal("expected pendingSubtaskInterruptIDs SessionService.Get to carry a bounded deadline")
 	}
 }
 

@@ -327,3 +327,23 @@ func TestResumeAutonomous_TimedSchedulerDeferralPreservesWakeWait(t *testing.T) 
 		t.Fatalf("Resume invoked LLM %d times before NextWakeAt elapsed, want 0", llm2Calls.Load())
 	}
 }
+
+func TestIntermediateCheckpointsPreserveBankedReturn(t *testing.T) {
+	t.Parallel()
+	res := RunResult{
+		Turns:      2,
+		DoneDetail: "banked finding",
+		Returned:   true,
+	}
+	pt := checkpointFromMap(perTurnCheckpoint(res, "goal", "continue", true).toMap())
+	if !pt.Returned || pt.DoneDetail != "banked finding" {
+		t.Fatalf("perTurnCheckpoint lost return fields: %+v", pt)
+	}
+	sc := checkpointFromMap(scheduleCheckpoint(res, "goal", "continue", coretools.ScheduleEvent{
+		WakeAt:     time.Now().Add(time.Minute).UTC().Truncate(time.Second),
+		NextPrompt: "next",
+	}, true).toMap())
+	if !sc.Returned || sc.DoneDetail != "banked finding" {
+		t.Fatalf("scheduleCheckpoint lost return fields: %+v", sc)
+	}
+}

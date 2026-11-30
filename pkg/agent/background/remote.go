@@ -403,8 +403,9 @@ func (m *Manager) fanInRemote(rh RemoteAgentHandle, bh *Handle, name string) {
 				if strings.TrimSpace(text) == "" {
 					text = errText
 				}
-				if _, _, _, hasGuidance := splitAlertGuidance(kind, text); !hasGuidance {
-					text += "\n\nstop_reason: " + string(StopError) + "\n" + asyncStopGuidance(StopError)
+				errTrailer := "\n\nstop_reason: " + string(StopError) + "\n" + asyncStopGuidance(StopError)
+				if !strings.HasSuffix(text, errTrailer) {
+					text += errTrailer
 				}
 			}
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {

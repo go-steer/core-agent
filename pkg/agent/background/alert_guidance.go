@@ -31,8 +31,8 @@ import "strings"
 const (
 	asyncPartialGuidance = "Partial result: the subagent hit a step or budget cap before finishing. " +
 		"Do not treat this as complete; re-delegate what is still missing with specifics, raise its cap, or finish the remainder yourself."
-	asyncDeferredGuidance = "Not finished: the subagent is paused (scheduled for a later turn or awaiting approval) and is not done yet. " +
-		"Do not treat this as final, absorb the work, or re-ask yet; its result arrives later."
+	asyncDeferredGuidance = "Not finished: the subagent paused (scheduled for a later turn or awaiting approval) and is not done yet. " +
+		"Do not treat this as final or absorb the work; no later report is pushed automatically for this run."
 	asyncReturnedThenFailedGuidance = "Returned before failure: the deliverable was handed back before the error in run_error — " +
 		"use it rather than starting over, check that it covers the goal, and re-delegate only what is missing."
 )

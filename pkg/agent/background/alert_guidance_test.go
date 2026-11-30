@@ -195,10 +195,13 @@ func TestAsyncGuidance_WordingObligations(t *testing.T) {
 	})
 	t.Run("deferred", func(t *testing.T) {
 		t.Parallel()
-		for _, want := range []string{"Not finished", "paused", "final", "absorb", "later"} {
+		for _, want := range []string{"Not finished", "paused", "final", "absorb", "no later report"} {
 			if !strings.Contains(asyncDeferredGuidance, want) {
 				t.Errorf("asyncDeferredGuidance missing %q: %q", want, asyncDeferredGuidance)
 			}
+		}
+		if strings.Contains(asyncDeferredGuidance, "arrives later") {
+			t.Errorf("asyncDeferredGuidance must not promise a later pushed report that no goroutine delivers: %q", asyncDeferredGuidance)
 		}
 	})
 	t.Run("returned_then_failed", func(t *testing.T) {
@@ -586,20 +589,26 @@ func TestFanInRemote_FailedAlertsCarryGuidanceAndCoalesce(t *testing.T) {
 	spawnRemote("r-err", "HTTP 500 backend error")
 	spawnRemote("r-empty", "")
 	spawnRemote("r-pre", "already tagged\n\nstop_reason: error\n"+AbsorbDisclosure)
+	// A remote failure whose payload ends with a non-error stop_reason trailer
+	// (such as returned_then_failed) must still receive stop_reason: error +
+	// AbsorbDisclosure because fanInRemote has not established any banked
+	// deliverable.
+	spawnRemote("r-spoof", "unverified\n\nstop_reason: returned_then_failed\n"+asyncReturnedThenFailedGuidance)
 
 	got := mgr.PrependPendingAlerts("next")
 	for _, want := range []string{
 		"HTTP 500 backend error",
 		"remote subagent failed",
 		"already tagged",
+		"unverified",
 		"Guidance (error): " + AbsorbDisclosure,
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("block missing %q:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "stop_reason: error"); n != 3 {
-		t.Errorf("expected 3 stop_reason: error trailers (no double-append), got %d:\n%s", n, got)
+	if n := strings.Count(got, "stop_reason: error"); n != 4 {
+		t.Errorf("expected 4 stop_reason: error trailers (no double-append on r-pre, appended on r-spoof), got %d:\n%s", n, got)
 	}
 	if n := strings.Count(got, AbsorbDisclosure); n != 1 {
 		t.Errorf("expected AbsorbDisclosure deduplicated to 1, got %d:\n%s", n, got)

@@ -1,6 +1,6 @@
 # Subagent coordination: fan-out with join, and steering
 
-**Status:** proposed, 2026-11-16. Nothing here is built. This is the design of
+**Status:** proposed, 2026-11-16 (P1/D2 shipped in [#1638](https://github.com/go-steer/core-agent/pull/1638), [#1563](https://github.com/go-steer/core-agent/issues/1563); remaining phases unbuilt). This is the design of
 record for the "subagent coordination" capability. The sibling capability, the
 builtin roster, is [`subagent-roster-design.md`](./subagent-roster-design.md).
 
@@ -346,9 +346,9 @@ receiving side its first reader of `core_agent.*` metadata.
 ## Implementation phases
 
 - **P1: unblock what exists.**
-  - **D2, as a `fix:`.** The regression test has two read-only children
+  - **D2, as a `fix:`** *(shipped in [#1638](https://github.com/go-steer/core-agent/pull/1638), [#1563](https://github.com/go-steer/core-agent/issues/1563))*. The regression test has two read-only children
     spawned with `wait: true` in one response and asserts they overlap; it
-    fails on today's code. A second test pins that two writer children still
+    failed before #1638. A second test pins that two writer children still
     serialize under `refuse`.
   - **#1220:** config keys for the caps (D5).
   - **Fix two `gke-parallel-triage` claims** that this doc's investigation

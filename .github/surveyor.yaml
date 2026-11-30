@@ -32,9 +32,6 @@ routing:
     # approvers, their wiring, notifications and the attach prompt and
     # park handlers.
     - "*approv*"
-    - pkg/attach/handlers_prompts*
-    - pkg/attach/prompter*
-    - pkg/attach/parks*
     # The tool-call gate, its durable variant and the recorded-effect
     # outbox with its decision store.
     - pkg/tools/gate*
@@ -42,18 +39,18 @@ routing:
     # (SSRF guards, header scoping).
     - pkg/tools/bash*
     - pkg/tools/fetch*
-    # MCP tool exposure, read-only hints and subprocess environments.
-    - pkg/mcp/allowlist*
-    - pkg/mcp/readonlyhint*
-    - pkg/mcp/env*
+    # MCP: tool exposure, read-only hints, workspace trust, subprocess
+    # environments and HTTP auth, spread across the package.
+    - pkg/mcp/**
     - "*durable_gate*"
     - internal/effects/**
     - pkg/eventlog/decisions*
     # Workspace trust clamps what an untrusted repository's .agents/ may
-    # enable; attach CSRF and session ACLs guard the daemon's API.
+    # enable; session ACLs guard the daemon's multi-session API.
     - "*trust*"
-    - pkg/attach/csrf*
-    - pkg/attach/caller_middleware*
+    # The attach API: bind policy, public routes, middleware order, CSRF,
+    # caller auth, prompts and parks.
+    - pkg/attach/**
     - "*_acl*"
     # Permission modes and the credential files the gate protects, under
     # names the built-in *permission* and *credential* rules miss.
@@ -97,15 +94,15 @@ routing:
     - examples/**/deploy/**
     - examples/**/terraform/**
     - examples/**/scripts/**
-    - examples/**/Dockerfile
     # The release path and CI gates.
-    - Dockerfile
+    - "Dockerfile*"
+    - "cloudbuild*"
     - .goreleaser*
+    - .mast-web-version
     - dev/ci/**
     - dev/release/**
-    - dev/tools/verify-ci-routing*
-    - dev/tools/verify-no-agent-attribution*
-    - dev/tools/.golangci*
+    - dev/tools/**
+    - extras/scion/provision*
     - examples/**/cluster/**
     - examples/**/users/**
   light_paths:

@@ -290,3 +290,25 @@ func TestSpendWithoutProgressSignal_DeleteFileMissingDoesNotReset(t *testing.T) 
 		t.Fatalf("delete_file with Progress=true did not reset baseline; got %+v", a)
 	}
 }
+
+func TestDefaultWatchdog_ConfigureSpendWithoutProgress_PreservesBaseline(t *testing.T) {
+	t.Parallel()
+
+	w := watchdog.NewDefaultWatchdog()
+	// Anchor historical session spend at ($3.00, 20) before reconfiguring.
+	w.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: 3.00, Turns: 20, Baseline: true})
+	w.ConfigureSpendWithoutProgress(0.50, 1.00, 4)
+
+	// $0.10 / 1 turn past baseline must NOT count historical $3.00.
+	w.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: 3.10, Turns: 21})
+	if alerts := w.Check(); len(alerts) != 0 {
+		t.Fatalf("ConfigureSpendWithoutProgress lost prior baseline; got %+v", alerts)
+	}
+
+	// Reaching $0.55 / 4 turns past baseline warns cleanly against new threshold.
+	w.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: 3.55, Turns: 24})
+	alerts := w.Check()
+	if len(alerts) != 1 || alerts[0].Signal != "spend-without-progress" || alerts[0].Severity != watchdog.SeverityWarn {
+		t.Fatalf("post-reconfigure delta $0.55 got %+v, want 1 Warn", alerts)
+	}
+}

@@ -695,6 +695,7 @@ func runSubagentInvocation(
 		defer settlers.DiscardUnbilled()
 	}
 	var childPark *childConfirmationPark
+	var madeProgress bool
 	for ev, err := range runFn(runCtx, innerUserID, subagentSessionID, msg, adkagent.RunConfig{
 		StreamingMode: opts.Inner.streaming,
 	}) {
@@ -726,6 +727,9 @@ func runSubagentInvocation(
 		}
 		markIfServed(served, ev, err)
 		calls.Observe(ev)
+		if noteDelegatedProgress(runCtx, ev) {
+			madeProgress = true
+		}
 		tap.Observe(ev)
 		u, ok := tap.Commit(ev)
 		if !ok {
@@ -798,6 +802,9 @@ func runSubagentInvocation(
 	if stopReason == "" && opts.Budgets.MaxWallclock > 0 &&
 		errors.Is(runCtx.Err(), context.DeadlineExceeded) && childCtx.Err() == nil {
 		stopReason = fmt.Sprintf("wall-clock budget of %s", opts.Budgets.MaxWallclock)
+	}
+	if madeProgress && stopReason == "" {
+		notifyParentProgress(runCtx)
 	}
 	return sb.String(), lastOutput, stopReason, calls, "", nil
 }

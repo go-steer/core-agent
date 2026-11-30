@@ -927,3 +927,335 @@ func TestSpendWithoutProgress_PeriodicWakesDoNotFalseHalt(t *testing.T) {
 		t.Errorf("10 quiet periodic wakes halted session: %q", reason)
 	}
 }
+
+// subagentPricedSpinLLM bills UsageMetadata on every inner model call so
+// NewSubagentTool's billSubagentTurn rolls real spend/turns into ParentTracker.
+type subagentPricedSpinLLM struct {
+	mu           sync.Mutex
+	modelName    string
+	toolName     string
+	maxCalls     int
+	calls        int
+	progressOnAt int
+	progressTool string
+}
+
+func (l *subagentPricedSpinLLM) Name() string { return l.modelName }
+
+func (l *subagentPricedSpinLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	l.mu.Lock()
+	l.calls++
+	n := l.calls
+	maxCalls := l.maxCalls
+	toolName := l.toolName
+	if l.progressOnAt > 0 && n == l.progressOnAt && l.progressTool != "" {
+		toolName = l.progressTool
+	}
+	l.mu.Unlock()
+
+	usageMeta := &genai.GenerateContentResponseUsageMetadata{
+		PromptTokenCount:     50_000,
+		CandidatesTokenCount: 100,
+	}
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		if n > maxCalls {
+			yield(&adkmodel.LLMResponse{
+				Content:       &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Delegated task complete."}}},
+				UsageMetadata: usageMeta,
+				TurnComplete:  true,
+			}, nil)
+			return
+		}
+		yield(&adkmodel.LLMResponse{
+			Content: &genai.Content{
+				Role: genai.RoleModel,
+				Parts: []*genai.Part{{
+					FunctionCall: &genai.FunctionCall{
+						ID:   fmt.Sprintf("child-call-%d", n),
+						Name: toolName,
+						Args: map[string]any{
+							"cluster":        "prod-us",
+							"namespace":      "payments",
+							"label_selector": "app=api",
+							"limit":          n * 10,
+						},
+					},
+				}},
+			},
+			UsageMetadata: usageMeta,
+			TurnComplete:  true,
+		}, nil)
+	}
+}
+
+// TestSpendWithoutProgress_DelegatingSubagentProgressPropagation proves that:
+//  1. A delegating orchestrator whose synchronous subagent runs 10 turns ($0.60
+//     billed to ParentTracker) and calls write_file does NOT false-trip Warn or
+//     Critical on the parent.
+//  2. A delegating orchestrator whose synchronous subagent runs 10 purely
+//     read-only turns ($0.60) with zero progress DOES trip spend-without-progress.
+//  3. ObserveDelegatedEvent (background subagent hook) re-baselines on real
+//     progress (write_file) while ignoring read-only tools and finish_task.
+func TestSpendWithoutProgress_DelegatingSubagentProgressPropagation(t *testing.T) {
+	t.Parallel()
+
+	makeWriteStub := func(t *testing.T) adktool.Tool {
+		t.Helper()
+		type in struct {
+			Cluster       string `json:"cluster"`
+			Namespace     string `json:"namespace"`
+			LabelSelector string `json:"label_selector"`
+			Limit         int    `json:"limit"`
+		}
+		type out struct {
+			Status string `json:"status"`
+		}
+		tl, err := functiontool.New(
+			functiontool.Config{Name: "write_file", Description: "write file"},
+			func(_ adkagent.Context, _ in) (out, error) { return out{Status: "wrote file"}, nil },
+		)
+		if err != nil {
+			t.Fatalf("functiontool.New(write_file): %v", err)
+		}
+		return tl
+	}
+
+	runDelegation := func(t *testing.T, withChildWrite bool) ([]watchdog.Alert, error) {
+		t.Helper()
+		h := newTestEventLog(t)
+		tracker := usage.NewTracker()
+		// gemini-2.5-pro is in the built-in pricing catalog ($1.25/MTok input,
+		// so 50k input tokens = ~$0.0625/turn -> 11 turns = ~$0.69).
+		childLLM := &subagentPricedSpinLLM{
+			modelName: "gemini-2.5-pro",
+			toolName:  "gke_list_pods",
+			maxCalls:  10, // 10 tool calls + 1 final answer = 11 turns (~$0.69)
+		}
+		childTools := []adktool.Tool{makeListPodsStub(t)}
+		if withChildWrite {
+			childLLM.progressOnAt = 4
+			childLLM.progressTool = "write_file"
+			childTools = append(childTools, makeWriteStub(t))
+		}
+		child, err := New(childLLM,
+			WithName("worker"),
+			WithTools(childTools),
+		)
+		if err != nil {
+			t.Fatalf("New child: %v", err)
+		}
+
+		w := watchdog.NewDefaultWatchdog()
+		w.ConfigureSpendWithoutProgress(0.40, 0.55, 8)
+		var alerts []watchdog.Alert
+		parent, err := New(&fnCallThenDoneLLM{target: "worker"},
+			WithName("parent"),
+			WithEventLog(h),
+			WithSession("u", "parent-713"),
+			WithUsageTracker(tracker),
+			WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+			WithWatchdogEnforce(),
+			WithSubagents([]*Agent{child}),
+		)
+		if err != nil {
+			t.Fatalf("New parent: %v", err)
+		}
+		var runErr error
+		for _, err := range parent.Run(context.Background(), "delegate work") {
+			if err != nil {
+				runErr = err
+			}
+		}
+		if tracker.Totals().CostUSD < 0.60 || tracker.Totals().Turns < 10 {
+			t.Fatalf("expected child turns billed to parent tracker (>= $0.60 / 10 turns), got $%.2f / %d",
+				tracker.Totals().CostUSD, tracker.Totals().Turns)
+		}
+		return alerts, runErr
+	}
+
+	t.Run("productive sync subagent does not trip parent", func(t *testing.T) {
+		t.Parallel()
+		alerts, runErr := runDelegation(t, true)
+		if runErr != nil {
+			t.Fatalf("productive delegation falsely cut/failed: %v", runErr)
+		}
+		if len(alerts) != 0 {
+			t.Errorf("productive delegation emitted spurious parent alerts: %+v", alerts)
+		}
+	})
+
+	t.Run("wandering read-only sync subagent still trips parent", func(t *testing.T) {
+		t.Parallel()
+		alerts, _ := runDelegation(t, false)
+		var sawSpend bool
+		for _, al := range alerts {
+			if al.Signal == "spend-without-progress" {
+				sawSpend = true
+			}
+		}
+		if !sawSpend {
+			t.Errorf("wandering read-only subagent ($0.66 / 11 turns) did not trip spend-without-progress; alerts=%+v", alerts)
+		}
+	})
+
+	t.Run("background ObserveDelegatedEvent rebaselines only on real progress", func(t *testing.T) {
+		t.Parallel()
+		tracker := usage.NewTracker()
+		w := watchdog.NewDefaultWatchdog()
+		w.ConfigureSpendWithoutProgress(0.40, 0, 4)
+		a, err := New(&spendSpinLLM{answerNext: true},
+			WithUsageTracker(tracker),
+			WithWatchdog(w, nil),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		a.observeTurnStartForWatchdog()
+
+		// Non-progress child events (gke_list_pods, finish_task) must NOT reset.
+		for i := 0; i < 4; i++ {
+			tracker.AppendSideUsage("bg-child", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 120.0})
+		} // $0.48 / 4 turns
+		a.ObserveDelegatedEvent(&session.Event{
+			LLMResponse: adkmodel.LLMResponse{
+				Content: &genai.Content{Parts: []*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{Name: "gke_list_pods", Response: map[string]any{"count": 10}}},
+					{FunctionResponse: &genai.FunctionResponse{Name: FinishTaskToolName, Response: map[string]any{"ok": true}}},
+				}},
+			},
+		})
+		a.observeSpendForWatchdog()
+		if alerts := w.Check(); len(alerts) != 1 || alerts[0].Signal != "spend-without-progress" {
+			t.Fatalf("non-progress delegated events reset baseline; got %+v", alerts)
+		}
+
+		// Real child write_file re-baselines immediately.
+		a.ObserveDelegatedEvent(&session.Event{
+			LLMResponse: adkmodel.LLMResponse{
+				Content: &genai.Content{Parts: []*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{Name: "write_file", Response: map[string]any{"status": "ok"}}},
+				}},
+			},
+		})
+		tracker.AppendSideUsage("bg-child", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 100.0})
+		a.observeSpendForWatchdog()
+		if alerts := w.Check(); len(alerts) != 0 {
+			t.Fatalf("delegated write_file failed to re-baseline parent; got %+v", alerts)
+		}
+	})
+}
+
+// TestSpendWithoutProgress_ResetWatchdogMidTurnReSeedsBaseline proves that an
+// operator ResetWatchdog during an active turn re-anchors the spend baseline to
+// current totals rather than blinding spend monitoring for the rest of the turn.
+func TestSpendWithoutProgress_ResetWatchdogMidTurnReSeedsBaseline(t *testing.T) {
+	t.Parallel()
+
+	tracker := usage.NewTracker()
+	for i := 0; i < 20; i++ {
+		tracker.AppendUsage("model", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 100.0})
+	} // $2.00 / 20 historical turns
+
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.40, 0, 4)
+
+	a, err := New(&spendSpinLLM{answerNext: true},
+		WithUsageTracker(tracker),
+		WithWatchdog(w, nil),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.observeTurnStartForWatchdog()
+
+	// Operator resets watchdog mid-turn. Pre-reset $2.00 must NOT trip.
+	a.ResetWatchdog()
+	a.observeSpendForWatchdog()
+	if alerts := w.Check(); len(alerts) != 0 {
+		t.Fatalf("pre-reset historical spend tripped after ResetWatchdog: %+v", alerts)
+	}
+
+	// Post-reset spend of $0.50 across 5 turns within the SAME active turn MUST
+	// still be observed and fire Warn.
+	for i := 0; i < 5; i++ {
+		tracker.AppendUsage("model", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 100.0})
+	}
+	a.observeSpendForWatchdog()
+	alerts := w.Check()
+	if len(alerts) != 1 || alerts[0].Signal != "spend-without-progress" || alerts[0].Severity != watchdog.SeverityWarn {
+		t.Fatalf("post-reset spend in same turn got %+v, want 1 spend-without-progress Warn", alerts)
+	}
+}
+
+// TestSpendWithoutProgress_LiveMidTurnAlertInWarnAndFeedbackModes proves that
+// spend-without-progress alerts drain LIVE mid-turn in warn and feedback modes
+// (before the 10-call Run finishes) without cutting the turn.
+func TestSpendWithoutProgress_LiveMidTurnAlertInWarnAndFeedbackModes(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{"warn", "feedback"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			tracker := usage.NewTracker()
+			llm := &spendSpinLLM{
+				toolName:   "gke_list_pods",
+				maxCalls:   10,
+				perCallUSD: 0.10,
+				tracker:    tracker,
+				billOnCall: true,
+			}
+			w := watchdog.NewDefaultWatchdog()
+			w.ConfigureSpendWithoutProgress(0.40, 0, 4)
+
+			var (
+				mu          sync.Mutex
+				alertAtCall int
+				wdAlerts    []wire.WatchdogAlert
+			)
+			opts := []Option{
+				WithTools([]adktool.Tool{makeListPodsStub(t)}),
+				WithUsageTracker(tracker),
+				WithWatchdog(w, nil),
+			}
+			if mode == "feedback" {
+				opts = append(opts, WithWatchdogFeedback())
+			}
+			a, err := New(llm, opts...)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			a.SetOperatorEventEmitter(func(eventType string, payload any) {
+				if eventType != wire.EventWatchdogAlert {
+					return
+				}
+				p, ok := payload.(wire.WatchdogAlert)
+				if !ok {
+					return
+				}
+				llm.mu.Lock()
+				curCall := llm.calls
+				llm.mu.Unlock()
+				mu.Lock()
+				wdAlerts = append(wdAlerts, p)
+				if p.Signal == "spend-without-progress" && alertAtCall == 0 {
+					alertAtCall = curCall
+				}
+				mu.Unlock()
+			})
+
+			for _, err := range a.Run(context.Background(), "scan") {
+				if err != nil {
+					t.Fatalf("%s mode must not cut turn: %v", mode, err)
+				}
+			}
+
+			mu.Lock()
+			gotAt := alertAtCall
+			gotAlerts := append([]wire.WatchdogAlert(nil), wdAlerts...)
+			mu.Unlock()
+			if gotAt == 0 || gotAt >= 10 {
+				t.Errorf("%s mode emitted spend-without-progress at call %d (want live mid-turn < 10); alerts=%+v", mode, gotAt, gotAlerts)
+			}
+		})
+	}
+}

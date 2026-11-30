@@ -314,3 +314,18 @@ func TestConsumeTypedFrame_SideAppendTotalsOnlyPreservesLiveLastTurn(t *testing.
 		t.Errorf("ContextWindowUsed() = %d, want parent's 40000 preserved", got)
 	}
 }
+
+func TestTranslateTypedFrame_WatchdogAlertAcknowledgedAndDropped(t *testing.T) {
+	t.Parallel()
+	ev, ok := translateTypedFrame(attach.Frame{
+		Type: attach.EventWatchdogAlert,
+		TypedData: &attach.WatchdogAlert{
+			Signal:   "spend-without-progress",
+			Severity: "warn",
+			Reason:   "session spent $0.62 across 10 model turns",
+		},
+	})
+	if ok {
+		t.Errorf("EventWatchdogAlert should drop cleanly until coretui.Event adds a slot; got %+v", ev)
+	}
+}

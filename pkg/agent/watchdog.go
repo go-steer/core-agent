@@ -386,8 +386,9 @@ func (a *Agent) observeSpendForWatchdog() bool {
 // Called immediately after a substantive progress ToolResult is observed so
 // that model/side spend committed while invoking that progress tool (for
 // example harness usage appended during yield of the preceding FunctionCall,
-// or side turns inside a progress:true tool) is absorbed into the completed
-// milestone rather than charged to the next no-progress window.
+// side turns inside a progress:true tool, or delegated subagent work that
+// wrote artifacts/state) is absorbed into the completed milestone rather
+// than charged to the next no-progress window.
 func (a *Agent) rebaselineWatchdogSpend() {
 	if a == nil || a.tracker == nil {
 		return
@@ -401,6 +402,89 @@ func (a *Agent) rebaselineWatchdogSpend() {
 	w := a.watchdog
 	a.mu.Unlock()
 	a.anchorWatchdogSpendLocked(w)
+}
+
+type parentProgressHookKey struct{}
+
+// withParentProgressHook attaches a callback notified whenever a delegated
+// subagent running under ctx performs a substantive progress tool call (#713).
+// Composes with any outer hook already present on ctx so nested delegations
+// (grandchild -> child -> parent) re-baseline every ancestor sharing spend.
+func withParentProgressHook(ctx context.Context, fn func()) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	prev, _ := ctx.Value(parentProgressHookKey{}).(func())
+	if prev == nil {
+		return context.WithValue(ctx, parentProgressHookKey{}, fn)
+	}
+	return context.WithValue(ctx, parentProgressHookKey{}, func() {
+		prev()
+		fn()
+	})
+}
+
+func notifyParentProgress(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(parentProgressHookKey{}).(func()); ok && fn != nil {
+		fn()
+	}
+}
+
+// eventHasDelegatedProgress reports whether ev carries a substantive progress
+// tool result from a delegated subagent (#713). Loop-termination tools
+// (finish_task, return_result) are excluded so a purely read-only subagent
+// returning text after spinning does not clear the parent's no-progress spend
+// window, while real file edits, VCS writes, alerts, fresh plans, checkpoints,
+// or explicit boolean "progress": true tool responses do.
+func eventHasDelegatedProgress(ev *session.Event) bool {
+	if ev == nil || ev.Content == nil {
+		return false
+	}
+	for _, p := range ev.Content.Parts {
+		if p == nil || p.FunctionResponse == nil {
+			continue
+		}
+		name := p.FunctionResponse.Name
+		if name == FinishTaskToolName || name == "return_result" {
+			continue
+		}
+		tr := watchdog.ToolResult{
+			Name:            name,
+			Error:           toolResponseError(p.FunctionResponse.Response),
+			NoOp:            toolResponseNoOp(p.FunctionResponse.Response),
+			UpdatedArtifact: toolResponseUpdatedArtifact(p.FunctionResponse.Response),
+			Progress:        toolResponseProgress(p.FunctionResponse.Response),
+		}
+		if watchdog.IsProgressResult(tr) {
+			return true
+		}
+	}
+	return false
+}
+
+func noteDelegatedProgress(ctx context.Context, ev *session.Event) bool {
+	if !eventHasDelegatedProgress(ev) {
+		return false
+	}
+	notifyParentProgress(ctx)
+	return true
+}
+
+// ObserveDelegatedEvent inspects an event emitted by a delegated background
+// subagent sharing this agent's usage tracker (#713). When the subagent
+// completes a substantive progress tool call (e.g. write_file, edit_file,
+// delete_file removal, alert, vcs_commit, or boolean "progress": true), the
+// parent's spend-without-progress baseline re-anchors to current totals so
+// productive delegating orchestrators do not trip spurious no-progress alerts,
+// while wandering read-only subagents remain caught.
+func (a *Agent) ObserveDelegatedEvent(ev *session.Event) {
+	if a == nil || !eventHasDelegatedProgress(ev) {
+		return
+	}
+	a.rebaselineWatchdogSpend()
 }
 
 // settleWatchdogSpend is the pre-turn settle pass mirroring
@@ -745,58 +829,40 @@ func (a *Agent) drainWatchdogAlerts(haltedTurn bool) bool {
 	return false
 }
 
-// enforceWatchdogInTurn is the in-turn arm of enforce mode (#705). It
-// runs from Run's event tap, right after the tool-call/result
-// observations, and halts a turn that is looping WHILE it loops.
+// enforceWatchdogInTurn is the in-turn watchdog drain arm (#705, #713). It
+// runs from Run's event tap right after tool-call, tool-result, or spend
+// observations land so alerts surface live mid-turn across warn, feedback,
+// and enforce modes, and Critical alerts under enforce halt a looping turn
+// WHILE it loops.
 //
-// Why a second call site. Until this, every watchdog decision happened
-// at a turn boundary: observations accumulated during the turn and
-// drainWatchdogAlerts ran from the post-turn cleanup. That is fine for
-// a loop spread across turns — turn N trips, turn N+1 is refused at
-// preflight. It is useless for a loop INSIDE one turn, which is the
-// shape the tool-calling flow actually produces: the model emits a
-// tool call, the flow executes it and calls the model again, all
-// within a single Run. An agent stuck in that inner loop never reaches
-// the post-turn hook, so the backstop that the boot line advertises as
-// "halts the agent" cannot fire at all, and nothing is logged either.
-// The cost ceiling has the same structural blind spot and needed its
-// own out-of-band re-check to work around it (#362, see Run).
+// Why live in-turn draining matters for every mode (#705, #713): an agent
+// loop runs inside one Agent.Run turn (model -> tool -> model -> tool), so
+// draining only at the post-turn boundary delays operator stderr logs and
+// watchdog-alert SSE events until after a runaway has already finished
+// burning budget, and leaves enforce unable to cancel an in-flight loop.
+// Under warn and feedback modes, drainWatchdogAlerts emits watchdog-alert,
+// updates OTel counters, runs the operator callback, and (for feedback)
+// queues next-turn guidance without cutting the turn — halting remains
+// gated on a.watchdogEnforce inside drainWatchdogAlerts. If the model later
+// speaks during the same turn, observeAssistantTextForWatchdog drops any
+// queued ClearsOnText feedback (#1166).
 //
 // Called only when an observation actually landed this event (see the
 // bool the observe helpers return): a signal can only newly trip on a
 // new observation, so re-checking on every text delta of a streaming
 // turn would be pure mutex traffic.
 //
-// Enforce only. Below enforce nothing halts, so nothing is drained
-// early: warn's contract is an operator log line and feedback queues
-// the observation for the NEXT turn's prompt, so draining either one
-// sooner would only change when a human or the model reads it. Under
-// enforce those two surfaces do fire earlier, which is the point —
-// the log line should precede the halt it explains. Legacy timing for
-// them: warn's contract is an operator log line, and feedback queues
-// the observation for the NEXT turn's prompt, so draining early would
-// change when the model sees its own correction. Enforce's contract is
-// "stop", and stopping is worth doing at the first opportunity.
-//
-// Interrupt() is the same mechanism an operator /interrupt uses, so the
-// turn unwinds through the ordinary cancelled-runCtx path: the event
-// stream ends, cleanup runs, and the post-turn drain is a no-op because
-// Check() already emptied the buffer and maybeTripWatchdog is
-// idempotent. It does NOT set pendingInterruptAudit — that flag is
-// only raised by MarkInterruptPending from the attach handler — so a
-// watchdog halt is never mislabeled as an operator interrupt. The
-// cleanup DOES report the cancellation as a `canceled` turn-error —
-// that is the cut turn's accurate outcome and its only terminal frame,
-// now that the trip has its own non-terminal event to ride (#891,
-// replacing #818's suppression).
+// Under enforce, Interrupt() uses the same mechanism as an operator
+// /interrupt, so the turn unwinds through the ordinary cancelled-runCtx
+// path without setting pendingInterruptAudit.
 func (a *Agent) enforceWatchdogInTurn() {
-	if a == nil || a.watchdog == nil || !a.watchdogEnforce {
+	if a == nil || a.watchdog == nil {
 		return
 	}
-	if a.watchdogStopped() {
+	if a.watchdogEnforce && a.watchdogStopped() {
 		return
 	}
-	a.drainWatchdogAlerts(true)
+	a.drainWatchdogAlerts(a.watchdogEnforce)
 }
 
 // watchdogStopped reports whether the watchdog has already stopped
@@ -1000,6 +1066,12 @@ func (a *Agent) ResetWatchdog() {
 	if w != nil {
 		w.Reset()
 	}
+	// Re-anchor the spend baseline atomically to current tracker totals so
+	// an operator ResetWatchdog invoked while a turn is active continues
+	// monitoring post-reset spend within that turn without counting
+	// pre-reset historical spend (#713). When a.tracker == nil this is a
+	// no-op and watchdogSpendSeeded stays false.
+	a.anchorWatchdogSpendLocked(w)
 	a.watchdogSpendMu.Unlock()
 	// Release any wake the halt swallowed, so input queued behind the
 	// trip drives the next turn instead of waiting for the next inject

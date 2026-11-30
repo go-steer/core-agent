@@ -94,11 +94,17 @@ type NearDuplicateToolCallSignal struct {
 	DeferDominant    int
 
 	history         []nearDupEntry
-	simAdj          [][]bool        // symmetric n x n: same tool && sim >= Similarity
-	compat          [][]bool        // symmetric n x n: target-identity compatible
-	equiv           [][]bool        // symmetric n x n: parsedArgsEquivalent
-	pendingRunBreak bool            // exempt call seen since last recorded entry
-	trippedKeys     map[string]bool // active qualifying cluster latch keys already alerted
+	nextSeq         uint64
+	simAdj          [][]bool                // symmetric n x n: same tool && sim >= Similarity
+	compat          [][]bool                // symmetric n x n: target-identity compatible
+	equiv           [][]bool                // symmetric n x n: parsedArgsEquivalent
+	pendingRunBreak bool                    // exempt call seen since last recorded entry
+	trippedClusters []trippedNearDupCluster // active alerted clusters keyed by member seq overlap
+}
+
+type trippedNearDupCluster struct {
+	tool string
+	seqs map[uint64]struct{}
 }
 
 // nearDupMaxArgBytes bounds per-call argument parsing and retention in
@@ -109,6 +115,7 @@ type NearDuplicateToolCallSignal struct {
 const nearDupMaxArgBytes = 16 * 1024
 
 type nearDupEntry struct {
+	seq            uint64
 	name           string
 	key            string // name + "\x00" + canon (or sha256 when oversized)
 	args           string // truncated raw args for alert text
@@ -168,7 +175,7 @@ func (s *NearDuplicateToolCallSignal) Reset() {
 	s.compat = nil
 	s.equiv = nil
 	s.pendingRunBreak = false
-	s.trippedKeys = nil
+	s.trippedClusters = nil
 }
 
 // ObserveTurnStart implements SignalTurnObserver. Near-duplicate detection
@@ -200,14 +207,18 @@ func (s *NearDuplicateToolCallSignal) ObserveToolCall(tc ToolCall) *Alert {
 	s.pendingRunBreak = false
 	s.appendEntry(entry)
 
-	indices, distinct, latchKey := s.nextUnalertedCluster()
+	indices, distinct := s.nextUnalertedCluster()
 	if len(indices) == 0 {
 		return nil
 	}
-	if s.trippedKeys == nil {
-		s.trippedKeys = make(map[string]bool)
+	seqs := make(map[uint64]struct{}, len(indices))
+	for _, idx := range indices {
+		seqs[s.history[idx].seq] = struct{}{}
 	}
-	s.trippedKeys[latchKey] = true
+	s.trippedClusters = append(s.trippedClusters, trippedNearDupCluster{
+		tool: s.history[indices[0]].name,
+		seqs: seqs,
+	})
 
 	anchor := s.history[indices[0]]
 	return formatNearDupAlert(s.Name(), anchor, len(indices), len(s.history), distinct)
@@ -266,6 +277,8 @@ func formatNearDupAlert(signalName string, anchor nearDupEntry, count, windowLen
 // appendEntry adds entry to the bounded sliding window and incrementally
 // updates the symmetric pairwise matrices in O(Window) pair comparisons.
 func (s *NearDuplicateToolCallSignal) appendEntry(entry nearDupEntry) {
+	s.nextSeq++
+	entry.seq = s.nextSeq
 	if len(s.history) >= s.Window {
 		s.history = s.history[1:]
 		s.simAdj = dropOldestMatrixEntry(s.simAdj)
@@ -324,15 +337,13 @@ func entriesTargetCompatible(a, b nearDupEntry) bool {
 }
 
 // nextUnalertedCluster evaluates all target-consistent clusters in s.history
-// meeting Threshold that are NOT owned by an exact-match detector, prunes
-// s.trippedKeys for any cluster that has dropped below Threshold, and returns
-// the largest unalerted eligible cluster (if any).
-//
-// Pruning per-cluster keys avoids both masking (an already-tripped burst on
-// target A cannot hide a fresh qualifying burst on target B inside a wide
-// window) and ping-pong re-alerting (both A and B stay latched while active).
-func (s *NearDuplicateToolCallSignal) nextUnalertedCluster() (bestIndices []int, bestDistinct int, bestKey string) {
-	var activeKeys map[string]bool
+// meeting Threshold that are NOT owned by an exact-match detector, matches
+// growing bursts by member-sequence overlap so adding an optional target key
+// on a later call never re-alerts the same burst, prunes tripped clusters
+// that dropped below Threshold, and returns the largest disjoint unalerted
+// eligible cluster (if any).
+func (s *NearDuplicateToolCallSignal) nextUnalertedCluster() (bestIndices []int, bestDistinct int) {
+	active := make([]bool, len(s.trippedClusters))
 	for start := range s.history {
 		if s.history[start].oversized {
 			continue
@@ -342,29 +353,72 @@ func (s *NearDuplicateToolCallSignal) nextUnalertedCluster() (bestIndices []int,
 			continue
 		}
 		distinct := s.countDistinctIndices(indices)
-		if s.deferred(s.history[start].name, distinct) {
+		if s.deferred(indices, distinct) {
 			continue
 		}
-		key := clusterLatchKey(s.history, indices)
-		if activeKeys == nil {
-			activeKeys = make(map[string]bool)
-		}
-		activeKeys[key] = true
-		if s.trippedKeys[key] {
+		if s.absorbIntoTripped(indices, active) {
 			continue
 		}
 		if len(indices) > len(bestIndices) {
 			bestIndices = indices
 			bestDistinct = distinct
-			bestKey = key
 		}
 	}
-	for k := range s.trippedKeys {
-		if !activeKeys[k] {
-			delete(s.trippedKeys, k)
+	s.pruneInactiveTripped(active)
+	return bestIndices, bestDistinct
+}
+
+func (s *NearDuplicateToolCallSignal) absorbIntoTripped(indices []int, active []bool) bool {
+	tool := s.history[indices[0]].name
+	matched := false
+	for i := range s.trippedClusters {
+		if s.trippedClusters[i].tool != tool {
+			continue
+		}
+		if !clusterOverlapsSeqs(s.history, indices, s.trippedClusters[i].seqs) {
+			continue
+		}
+		active[i] = true
+		matched = true
+		for _, idx := range indices {
+			s.trippedClusters[i].seqs[s.history[idx].seq] = struct{}{}
 		}
 	}
-	return bestIndices, bestDistinct, bestKey
+	return matched
+}
+
+func clusterOverlapsSeqs(history []nearDupEntry, indices []int, seqs map[uint64]struct{}) bool {
+	for _, idx := range indices {
+		if _, ok := seqs[history[idx].seq]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *NearDuplicateToolCallSignal) pruneInactiveTripped(active []bool) {
+	if len(s.trippedClusters) == 0 {
+		return
+	}
+	inWindow := make(map[uint64]struct{}, len(s.history))
+	for _, e := range s.history {
+		inWindow[e.seq] = struct{}{}
+	}
+	kept := s.trippedClusters[:0]
+	for i, tc := range s.trippedClusters {
+		if !active[i] {
+			continue
+		}
+		for seq := range tc.seqs {
+			if _, ok := inWindow[seq]; !ok {
+				delete(tc.seqs, seq)
+			}
+		}
+		if len(tc.seqs) > 0 {
+			kept = append(kept, tc)
+		}
+	}
+	s.trippedClusters = kept
 }
 
 func (s *NearDuplicateToolCallSignal) growCluster(start int) []int {
@@ -386,6 +440,7 @@ func (s *NearDuplicateToolCallSignal) growCluster(start int) []int {
 			members = append(members, next)
 		}
 	}
+	sort.Ints(members)
 	return members
 }
 
@@ -415,44 +470,10 @@ func (s *NearDuplicateToolCallSignal) countDistinctIndices(indices []int) int {
 	return len(reps)
 }
 
-// clusterLatchKey scopes the one-alert-per-cluster latch to the cluster's
-// tool name plus its observed target-identity fingerprint so two distinct
-// near-duplicate bursts on the same tool targeting different files/resources
-// (in a wide Window >= 2*Threshold) can each warn once without re-alerting
-// on every additional call inside the same burst.
-func clusterLatchKey(history []nearDupEntry, indices []int) string {
-	name := history[indices[0]].name
-	targets := make(map[string]string)
-	for _, idx := range indices {
-		for k, v := range history[idx].parsed.targetIDs {
-			prev, ok := targets[k]
-			if !ok || (pathishKey(leafKey(k)) && len(v) > len(prev)) {
-				targets[k] = v
-			}
-		}
-	}
-	if len(targets) == 0 {
-		return name
-	}
-	keys := make([]string, 0, len(targets))
-	for k := range targets {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	b.WriteString(name)
-	for _, k := range keys {
-		b.WriteByte('\x00')
-		b.WriteString(k)
-		b.WriteByte('=')
-		b.WriteString(targets[k])
-	}
-	return b.String()
-}
-
-// deferred reports whether an exact-match detector already owns this cluster,
-// preserving the package's one-behavior-one-alert invariant.
-func (s *NearDuplicateToolCallSignal) deferred(toolName string, distinct int) bool {
+// deferred reports whether an exact-match detector already owns this candidate
+// cluster (scoped strictly to indices so an exact repeat on one target never
+// suppresses a distinct varied cluster on the same tool in a wide window).
+func (s *NearDuplicateToolCallSignal) deferred(indices []int, distinct int) bool {
 	// When DominantToolCallSignal is wired (DeferDominant > 0), pure exact
 	// clusters (distinct < 2) belong to the exact detectors at their tuned
 	// thresholds (5 consecutive / 3-lap cycle / 8-of-12 dominant) rather than
@@ -461,27 +482,39 @@ func (s *NearDuplicateToolCallSignal) deferred(toolName string, distinct int) bo
 	if s.DeferDominant > 0 && distinct < 2 {
 		return true
 	}
-	if s.DeferRun > 0 && s.longestExactRun(toolName) >= s.DeferRun {
+	if s.DeferRun > 0 && s.longestExactRunIn(indices) >= s.DeferRun {
 		return true
 	}
-	if s.DeferDominant > 0 && s.maxExactCount(toolName) >= s.DeferDominant {
+	if s.DeferDominant > 0 && s.maxExactCountIn(indices) >= s.DeferDominant {
 		return true
 	}
-	if s.DeferCyclePeriod >= 2 && s.hasExactCycleTail() {
+	if s.DeferCyclePeriod >= 2 && s.hasExactCycleTailFor(indices) {
 		return true
 	}
 	return false
 }
 
-func (s *NearDuplicateToolCallSignal) hasExactCycleTail() bool {
+func (s *NearDuplicateToolCallSignal) hasExactCycleTailFor(indices []int) bool {
 	n := len(s.history)
 	for p := 2; p <= s.DeferCyclePeriod; p++ {
 		need := p * DefaultCycleRepeats
 		if n < need {
 			continue
 		}
-		tail := s.history[n-need:]
-		if cycleTailContiguousAndRepeating(tail, p) {
+		tailStart := n - need
+		if !indicesOverlapRange(indices, tailStart, n) {
+			continue
+		}
+		if cycleTailContiguousAndRepeating(s.history[tailStart:], p) {
+			return true
+		}
+	}
+	return false
+}
+
+func indicesOverlapRange(indices []int, lo, hi int) bool {
+	for _, idx := range indices {
+		if idx >= lo && idx < hi {
 			return true
 		}
 	}
@@ -499,22 +532,16 @@ func cycleTailContiguousAndRepeating(tail []nearDupEntry, period int) bool {
 	return blockRepeats(keys, period) && !uniform(keys[:period])
 }
 
-func (s *NearDuplicateToolCallSignal) longestExactRun(toolName string) int {
-	best, run, prevIdx := 0, 0, -1
-	for i, c := range s.history {
-		if c.name != toolName {
-			run = 0
-			prevIdx = -1
-			continue
-		}
-		if c.runBreakBefore {
-			run = 1
-			prevIdx = i
-		} else if run > 0 && s.equiv[prevIdx][i] {
+// longestExactRunIn computes the longest contiguous run of exact-equivalent
+// calls inside sorted cluster indices, respecting runBreakBefore boundaries
+// recorded for exempt tools like wait_and_verify.
+func (s *NearDuplicateToolCallSignal) longestExactRunIn(indices []int) int {
+	best, run := 0, 0
+	for k, idx := range indices {
+		if k > 0 && idx == indices[k-1]+1 && !s.history[idx].runBreakBefore && s.equiv[indices[k-1]][idx] {
 			run++
 		} else {
 			run = 1
-			prevIdx = i
 		}
 		if run > best {
 			best = run
@@ -523,16 +550,14 @@ func (s *NearDuplicateToolCallSignal) longestExactRun(toolName string) int {
 	return best
 }
 
-func (s *NearDuplicateToolCallSignal) maxExactCount(toolName string) int {
-	counts := make(map[string]int, len(s.history))
+func (s *NearDuplicateToolCallSignal) maxExactCountIn(indices []int) int {
+	counts := make(map[string]int, len(indices))
 	best := 0
-	for _, c := range s.history {
-		if c.name != toolName {
-			continue
-		}
-		counts[c.key]++
-		if counts[c.key] > best {
-			best = counts[c.key]
+	for _, idx := range indices {
+		k := s.history[idx].key
+		counts[k]++
+		if counts[k] > best {
+			best = counts[k]
 		}
 	}
 	return best

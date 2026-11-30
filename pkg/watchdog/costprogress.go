@@ -126,14 +126,20 @@ func (w *DefaultWatchdog) ObserveSpend(obs SpendObservation) {
 
 // ConfigureSpendWithoutProgress updates (or adds) the
 // SpendWithoutProgressSignal inside w to use the given thresholds (#713).
-// Safe for concurrent use; clears any previously accumulated no-progress
-// alert state on the signal.
+// Safe for concurrent use; carries over any already-seeded cost/turn
+// baseline from a previously wired SpendWithoutProgressSignal so late
+// reconfiguration does not count historical session spend as no-progress
+// spend, while re-arming alert latches against the new thresholds.
 func (w *DefaultWatchdog) ConfigureSpendWithoutProgress(warnCostUSD, maxCostUSD float64, minTurns int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	replacement := NewSpendWithoutProgressSignal(warnCostUSD, maxCostUSD, minTurns)
 	for i, s := range w.signals {
-		if _, ok := s.(*SpendWithoutProgressSignal); ok {
+		if prev, ok := s.(*SpendWithoutProgressSignal); ok {
+			replacement.baselineCost = prev.baselineCost
+			replacement.baselineTurns = prev.baselineTurns
+			replacement.lastCost = prev.lastCost
+			replacement.lastTurns = prev.lastTurns
 			w.signals[i] = replacement
 			return
 		}

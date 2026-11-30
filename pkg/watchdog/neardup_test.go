@@ -672,3 +672,47 @@ func TestNewWatchdog_SkipsTypedNilAndKeepsValueSignals(t *testing.T) {
 	}
 	w.Reset()
 }
+
+func TestNearDuplicateToolCallSignal_GrowingClusterAddingTargetKeyDoesNotReAlert(t *testing.T) {
+	t.Parallel()
+
+	// Calls 1..7 share cluster="prod" (no namespace key) and trip once on call 7.
+	// Calls 8..10 continue the same burst while adding optional namespace="payments";
+	// overlap-based cluster latching must NOT re-alert on the same burst.
+	s := defaultNearDup()
+	var calls []ToolCall
+	for i := 1; i <= 7; i++ {
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","label_selector":"app=api","limit":%d}`, i*10)))
+	}
+	for i := 8; i <= 10; i++ {
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"payments","label_selector":"app=api","limit":%d}`, i*10)))
+	}
+	alerts := feed(s, calls...)
+	if len(alerts) != 1 {
+		t.Fatalf("growing cluster that added an extra target key emitted %d alerts, want 1: %+v", len(alerts), alerts)
+	}
+}
+
+func TestNearDuplicateToolCallSignal_SameToolExactRepeatOnOtherTargetDoesNotSuppressVariedCluster(t *testing.T) {
+	t.Parallel()
+
+	// Window=64, Threshold=7: 5 consecutive identical calls on namespace "alpha"
+	// (owned by repeated-tool-call) followed by 7 varied calls on namespace "beta"
+	// using the SAME tool name. Scoping deference to candidate cluster indices
+	// ensures "alpha"'s exact run never suppresses "beta"'s varied burst.
+	s := NewNearDuplicateToolCallSignal(64, 7, DefaultNearDuplicateSimilarity)
+	var calls []ToolCall
+	for i := 0; i < 5; i++ {
+		calls = append(calls, call("gke_list_pods", `{"cluster":"prod","namespace":"alpha","limit":10}`))
+	}
+	for i := 1; i <= 7; i++ {
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"beta","limit":%d}`, i*10)))
+	}
+	alerts := feed(s, calls...)
+	if len(alerts) != 1 {
+		t.Fatalf("got %d alerts, want 1 near-duplicate alert on beta: %+v", len(alerts), alerts)
+	}
+	if !strings.Contains(alerts[0].Reason, "beta") {
+		t.Errorf("alert attributed wrong target: %q", alerts[0].Reason)
+	}
+}

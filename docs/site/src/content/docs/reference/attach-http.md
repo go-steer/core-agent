@@ -517,7 +517,7 @@ Non-halting watchdog observations — and the signal-level detail behind a Criti
 
 ```
 event: watchdog-alert
-data: {"signal":"spend-without-progress","severity":"warn","reason":"session spent $0.62 across 10 model turns with no substantive progress (warn threshold $0.50 over 8 turns)"}
+data: {"signal":"spend-without-progress","severity":"warn","reason":"session spent $0.62 across 10 model turns (total session spend $0.62) with no substantive progress (no file/artifact write, report, alert, or task checkpoint) — early cost-rate alert ($0.50 threshold, before the session ceiling). If the session is wandering, consider /interrupt or setting safety.progress_guard.max_cost_usd."}
 ```
 
 | Field | Meaning |

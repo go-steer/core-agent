@@ -485,9 +485,12 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		}
 		// Feeds Handle.LastReport while the run is live, so the roster
 		// row an operator sees has progress text before the subagent
-		// finishes (#1283).
+		// finishes (#1283), and re-anchors the parent's no-progress spend
+		// window whenever the background subagent completes a real
+		// progress tool call (#713).
 		opts = append(opts, autonomous.WithProgress(func(_ int, ev *session.Event) {
 			handle.noteModelEvent(ev)
+			parent.ObserveDelegatedEvent(ev)
 		}))
 		// Roll background subagent turns into the parent agent's usage
 		// tracker as side usage (WithSideTracker -> AppendSideUsage,

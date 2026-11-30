@@ -170,6 +170,12 @@ func translateTypedFrame(frame attach.Frame) (coretui.Event, bool) {
 		// acknowledge the frame and drop it so the stream stays
 		// flowing without emitting a no-op coretui.Event.
 		return coretui.Event{}, false
+	case attach.EventWatchdogAlert:
+		// Protocol v1.21.0 (#713): advisory watchdog-alert frames have no
+		// push-mode field on pinned coretui.Event yet (critical cuts and
+		// halts still surface via EventGuardrailTrip). Acknowledge and drop
+		// cleanly until core-tui adds a dedicated WatchdogAlert slot.
+		return coretui.Event{}, false
 	default:
 		return coretui.Event{}, false
 	}

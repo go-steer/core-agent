@@ -24,11 +24,16 @@
 # light.
 routing:
   deep_paths:
+    # A pattern without a slash matches any path element, anywhere.
     # Approval decides which tool calls run without a person.
     - pkg/approval/**
     - pkg/approver/**
     - internal/approvereval/**
-    - pkg/agent/approver_context*
+    - "*approver_context*"
+    # Permission modes and the credential files the gate protects, under
+    # names the built-in *permission* and *credential* rules miss.
+    - "*perm_mode*"
+    - "*credfile*"
     # Hooks run commands; child and agent environments decide what a
     # subprocess inherits, secrets included.
     - pkg/hooks/**
@@ -41,18 +46,25 @@ routing:
     - pkg/agent/btw*
     - pkg/agent/tail_repair*
     - pkg/agent/rolesanitize*
-    # Guardrails, the watchdog and permission-mode changes.
-    - pkg/agent/guardrail*
-    - pkg/agent/watchdog*
-    - pkg/agent/perm_mode*
+    # Guardrails, spend ceilings and the watchdog, wherever they live.
+    - "*guardrail*"
+    - "*watchdog*"
+    - "*cost_ceiling*"
+    - "*cost_preflight*"
     # Provider resolution, retries and prompt caching (the wire formats
     # themselves are in go-steer/core-models).
     - pkg/models/**
-    # Agent configs set permission modes, watchdogs, budgets and subagent
-    # tools, here and in the examples.
+    - internal/modelretry/**
+    - pkg/compose/*cache*
+    # Agent configs and environment manifests set permission modes,
+    # watchdogs, budgets, subagent tools and credentials (also at the
+    # repository root: **/ matches no directory too).
     - "**/.agents/**/*.json"
-    # Example deployments carry IAM, RBAC and secret bindings users copy.
+    - "**/.agents/**/*.yaml"
+    # Example deployments and setup scripts carry IAM, RBAC and secret
+    # bindings that users copy.
     - examples/**/deploy/**
     - examples/**/terraform/**
+    - examples/**/scripts/**
   light_paths:
     - SKILLS/**

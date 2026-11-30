@@ -23,17 +23,18 @@
 // repeated-tool-name) and slightly varying payloads (evading no-new-state)
 // and brief narration between calls (resetting tools-without-text).
 //
-// NearDuplicateToolCallSignal tracks a sliding window of recent tool calls
-// and alerts (SeverityWarn) when one tool accumulates a cluster of
+// NearDuplicateToolCallSignal tracks a turn-scoped sliding window of recent
+// tool calls and alerts (SeverityWarn) when one tool accumulates a cluster of
 // near-duplicate argument variations without making substantive progress.
 //
 // Two deliberate false-positive guards keep legitimate work quiet:
 //
 //   - Target-identity guard: two calls that specify different values for
 //     an identifying target key (path, file_path, name, pod, namespace,
-//     kind, id, or base URL) are never near-duplicates, even when shared
-//     options (limit, offset, cluster) are identical. Sweeping 12 distinct
-//     files or 12 distinct pods scores 0.0.
+//     cluster, project, kind, id, or base URL) are never near-duplicates,
+//     even when shared options (limit, offset) are identical. Sweeping 12
+//     distinct files, pods, namespaces, or clusters scores 0.0, and cluster
+//     growth enforces pairwise target compatibility across all members.
 //   - Weighted structural + camelCase/snake_case token Jaccard: pagination
 //     and formatting modifiers (limit, page_token, since, tail, timeout,
 //     glob, …) carry weight 0.25, query filters (filter, label_selector,
@@ -49,6 +50,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"path"
 	"sort"
 	"strconv"
@@ -74,8 +76,9 @@ var nearDupExemptTools = map[string]bool{
 }
 
 // NearDuplicateToolCallSignal trips when Threshold of the last Window tool
-// calls target the same tool with near-duplicate arguments (pairwise
-// similarity >= Similarity) without intervening substantive progress (#713).
+// calls within a turn target the same tool with near-duplicate arguments
+// (pairwise similarity >= Similarity) without intervening substantive
+// progress (#713).
 //
 // Severity is Warn, never Critical: fuzzy similarity cannot prove two
 // calls are redundant in the way exact-arg detectors do, so halting on it
@@ -90,9 +93,12 @@ type NearDuplicateToolCallSignal struct {
 	DeferCyclePeriod int
 	DeferDominant    int
 
-	history    []nearDupEntry
-	hasTripped bool
-	tripped    string // tool name already alerted on for the active cluster
+	history         []nearDupEntry
+	simAdj          [][]bool        // symmetric n x n: same tool && sim >= Similarity
+	compat          [][]bool        // symmetric n x n: target-identity compatible
+	equiv           [][]bool        // symmetric n x n: parsedArgsEquivalent
+	pendingRunBreak bool            // exempt call seen since last recorded entry
+	trippedKeys     map[string]bool // active qualifying cluster latch keys already alerted
 }
 
 // nearDupMaxArgBytes bounds per-call argument parsing and retention in
@@ -103,25 +109,32 @@ type NearDuplicateToolCallSignal struct {
 const nearDupMaxArgBytes = 16 * 1024
 
 type nearDupEntry struct {
-	name      string
-	key       string // name + "\x00" + canonicalArgs(args)
-	raw       string // raw args (empty when oversized)
-	args      string // truncated raw args for alert text
-	parsed    parsedNearDupArgs
-	oversized bool
+	name           string
+	key            string // name + "\x00" + canon (or sha256 when oversized)
+	args           string // truncated raw args for alert text
+	parsed         parsedNearDupArgs
+	oversized      bool
+	runBreakBefore bool // an exempt tool call occurred immediately before this entry
 }
 
+// parsedNearDupArgs holds the one-time pre-parsed representation of a tool
+// call's arguments so pairwise equivalence, target-identity checks, and
+// similarity scoring never re-invoke json.Unmarshal or json.Marshal.
 type parsedNearDupArgs struct {
+	canon     string
 	isObj     bool
+	topExact  map[string]string
+	topPaths  map[string]string
 	flat      map[string]string
 	tokens    map[string]map[string]struct{}
+	targetIDs map[string]string
 	rawTokens map[string]struct{}
 }
 
 // NewNearDuplicateToolCallSignal constructs a near-duplicate tool-argument
 // detector with default deference to the exact-match loop detectors.
 // Invalid parameters are clamped to safe minimums (window >= 2,
-// 2 <= threshold <= window, 0 < similarity <= 1).
+// 2 <= threshold <= window, 0 < similarity <= 1, non-NaN).
 func NewNearDuplicateToolCallSignal(window, threshold int, similarity float64) *NearDuplicateToolCallSignal {
 	if window < 2 {
 		window = 2
@@ -132,7 +145,7 @@ func NewNearDuplicateToolCallSignal(window, threshold int, similarity float64) *
 	if threshold > window {
 		threshold = window
 	}
-	if similarity <= 0 || similarity > 1 {
+	if math.IsNaN(similarity) || similarity <= 0 || similarity > 1 {
 		similarity = DefaultNearDuplicateSimilarity
 	}
 	return &NearDuplicateToolCallSignal{
@@ -151,9 +164,18 @@ func (s *NearDuplicateToolCallSignal) Name() string { return "near-duplicate-too
 // Reset implements Signal.
 func (s *NearDuplicateToolCallSignal) Reset() {
 	s.history = nil
-	s.hasTripped = false
-	s.tripped = ""
+	s.simAdj = nil
+	s.compat = nil
+	s.equiv = nil
+	s.pendingRunBreak = false
+	s.trippedKeys = nil
 }
+
+// ObserveTurnStart implements SignalTurnObserver. Near-duplicate detection
+// is scoped to a single turn (matching NoNewStateSignal and PlanChurnSignal)
+// so a monitoring daemon running a handful of periodic read-only checks per
+// wake does not accumulate across wakes into a false Warn (#713).
+func (s *NearDuplicateToolCallSignal) ObserveTurnStart() { s.Reset() }
 
 // ObserveToolResult implements SignalResultObserver. Substantive forward
 // progress clears the sliding window and re-arms the signal so a later
@@ -168,152 +190,275 @@ func (s *NearDuplicateToolCallSignal) ObserveToolResult(tr ToolResult) *Alert {
 // ObserveToolCall implements Signal.
 func (s *NearDuplicateToolCallSignal) ObserveToolCall(tc ToolCall) *Alert {
 	if nearDupExemptTools[tc.Name] {
+		// Keep exempt calls out of the sliding window and fuzzy membership,
+		// but mark a run boundary so longestExactRun agrees with
+		// RepeatedToolCallSignal when wait_and_verify interrupts a run.
+		s.pendingRunBreak = true
 		return nil
 	}
+	entry := buildNearDupEntry(tc, s.pendingRunBreak)
+	s.pendingRunBreak = false
+	s.appendEntry(entry)
+
+	indices, distinct, latchKey := s.nextUnalertedCluster()
+	if len(indices) == 0 {
+		return nil
+	}
+	if s.trippedKeys == nil {
+		s.trippedKeys = make(map[string]bool)
+	}
+	s.trippedKeys[latchKey] = true
+
+	anchor := s.history[indices[0]]
+	return formatNearDupAlert(s.Name(), anchor, len(indices), len(s.history), distinct)
+}
+
+func buildNearDupEntry(tc ToolCall, runBreakBefore bool) nearDupEntry {
 	entry := nearDupEntry{
-		name: tc.Name,
-		args: truncate(tc.Args, argsRetained),
+		name:           tc.Name,
+		args:           truncate(tc.Args, argsRetained),
+		runBreakBefore: runBreakBefore,
 	}
 	if len(tc.Args) > nearDupMaxArgBytes {
 		sum := sha256.Sum256([]byte(tc.Args))
 		entry.key = tc.Name + "\x00sha256:" + hex.EncodeToString(sum[:16])
 		entry.oversized = true
-	} else {
-		entry.key = tc.Name + "\x00" + canonicalArgs(tc.Args)
-		entry.raw = tc.Args
-		entry.parsed = parseNearDupArgs(tc.Args)
+		return entry
 	}
-	s.history = append(s.history, entry)
-	if len(s.history) > s.Window {
-		s.history = s.history[len(s.history)-s.Window:]
-	}
+	entry.parsed = parseNearDupArgs(tc.Args)
+	entry.key = tc.Name + "\x00" + entry.parsed.canon
+	return entry
+}
 
-	anchor, count, distinct := s.largestCluster()
-	if count < s.Threshold {
-		s.hasTripped = false
-		s.tripped = ""
-		return nil
-	}
-	if s.deferred(anchor.name, distinct) {
-		return nil
-	}
-	if s.hasTripped && s.tripped == anchor.name {
-		return nil
-	}
-	s.hasTripped = true
-	s.tripped = anchor.name
-
+func formatNearDupAlert(signalName string, anchor nearDupEntry, count, windowLen, distinct int) *Alert {
 	toolName := anchor.name
 	if toolName == "" {
 		toolName = "unnamed tool"
 	}
+	if distinct < 2 {
+		return &Alert{
+			Signal:   signalName,
+			Severity: SeverityWarn,
+			Reason: fmt.Sprintf(
+				"agent has called %s %d of the last %d tool calls with identical arguments — possible loop without convergence. Example args: %s. This does not halt the agent; if it is spinning, consider /interrupt or tightening safety.progress_guard.max_cost_usd.",
+				toolName, count, windowLen, anchor.args,
+			),
+			Guidance: fmt.Sprintf(
+				"%d of your last %d tool calls were identical calls to %s (e.g. %s). Repeating the same query rarely converges. Use the information you already gathered, switch to a fundamentally different action, or stop calling tools and report what you found and what is blocking you.",
+				count, windowLen, toolName, anchor.args,
+			),
+		}
+	}
 	return &Alert{
-		Signal:   s.Name(),
+		Signal:   signalName,
 		Severity: SeverityWarn,
 		Reason: fmt.Sprintf(
 			"agent has called %s %d of the last %d tool calls with near-duplicate arguments (%d distinct variations) — possible broadening or parameter-tweaking loop without convergence. Example args: %s. This does not halt the agent; if it is spinning, consider /interrupt or tightening safety.progress_guard.max_cost_usd.",
-			toolName, count, len(s.history), distinct, anchor.args,
+			toolName, count, windowLen, distinct, anchor.args,
 		),
 		Guidance: fmt.Sprintf(
 			"%d of your last %d tool calls were near-duplicate variations of %s (%d slightly different parameter sets, e.g. %s). Tweaking filters, limits, or wording on the same query repeatedly rarely converges. Use the information you already gathered, switch to a fundamentally different action, or stop calling tools and report what you found and what is blocking you.",
-			count, len(s.history), toolName, distinct, anchor.args,
+			count, windowLen, toolName, distinct, anchor.args,
 		),
 	}
 }
 
-// largestCluster finds the largest target-consistent near-duplicate cluster
-// in s.history (edges connect same-tool calls with similarity >= Similarity),
-// returning its seed member as the anchor, total member count, and count of
-// distinct non-equivalent argument forms inside the cluster.
+// appendEntry adds entry to the bounded sliding window and incrementally
+// updates the symmetric pairwise matrices in O(Window) pair comparisons.
+func (s *NearDuplicateToolCallSignal) appendEntry(entry nearDupEntry) {
+	if len(s.history) >= s.Window {
+		s.history = s.history[1:]
+		s.simAdj = dropOldestMatrixEntry(s.simAdj)
+		s.compat = dropOldestMatrixEntry(s.compat)
+		s.equiv = dropOldestMatrixEntry(s.equiv)
+	}
+	idx := len(s.history)
+	s.history = append(s.history, entry)
+	n := idx + 1
+	simRow := make([]bool, n)
+	compatRow := make([]bool, n)
+	equivRow := make([]bool, n)
+	simRow[idx] = !entry.oversized
+	compatRow[idx] = true
+	equivRow[idx] = true
+
+	for i := 0; i < idx; i++ {
+		prev := s.history[i]
+		eq := entriesEquivalent(prev, entry)
+		comp := entriesTargetCompatible(prev, entry)
+		simOK := !prev.oversized && !entry.oversized && prev.name == entry.name &&
+			(eq || (comp && nearDupSimilarityParsed(prev.parsed, entry.parsed) >= s.Similarity))
+
+		s.simAdj[i] = append(s.simAdj[i], simOK)
+		s.compat[i] = append(s.compat[i], comp)
+		s.equiv[i] = append(s.equiv[i], eq)
+		simRow[i] = simOK
+		compatRow[i] = comp
+		equivRow[i] = eq
+	}
+	s.simAdj = append(s.simAdj, simRow)
+	s.compat = append(s.compat, compatRow)
+	s.equiv = append(s.equiv, equivRow)
+}
+
+func dropOldestMatrixEntry(m [][]bool) [][]bool {
+	m = m[1:]
+	for i := range m {
+		m[i] = m[i][1:]
+	}
+	return m
+}
+
+func entriesEquivalent(a, b nearDupEntry) bool {
+	if a.oversized || b.oversized {
+		return a.key == b.key
+	}
+	return parsedArgsEquivalent(a.parsed, b.parsed)
+}
+
+func entriesTargetCompatible(a, b nearDupEntry) bool {
+	if a.oversized || b.oversized || !a.parsed.isObj || !b.parsed.isObj {
+		return true
+	}
+	return !differsOnTargetIdentity(a.parsed.targetIDs, b.parsed.targetIDs)
+}
+
+// nextUnalertedCluster evaluates all target-consistent clusters in s.history
+// meeting Threshold that are NOT owned by an exact-match detector, prunes
+// s.trippedKeys for any cluster that has dropped below Threshold, and returns
+// the largest unalerted eligible cluster (if any).
 //
-// Connected-component growth (rather than star-clustering around a single
-// anchor) catches gradual query broadening where each step is >= Similarity
-// to the previous one even if the first and last calls drifted further apart,
-// while enforcing pairwise target-identity compatibility across all admitted
-// members so a single target-omitting call (or bare relative filename) cannot
-// bridge calls targeting distinct resources into one cluster.
-func (s *NearDuplicateToolCallSignal) largestCluster() (anchor nearDupEntry, bestCount, bestDistinct int) {
+// Pruning per-cluster keys avoids both masking (an already-tripped burst on
+// target A cannot hide a fresh qualifying burst on target B inside a wide
+// window) and ping-pong re-alerting (both A and B stay latched while active).
+func (s *NearDuplicateToolCallSignal) nextUnalertedCluster() (bestIndices []int, bestDistinct int, bestKey string) {
+	var activeKeys map[string]bool
 	for start := range s.history {
 		if s.history[start].oversized {
 			continue
 		}
-		members := s.growCluster(start)
-		if len(members) > bestCount {
-			anchor = s.history[start]
-			bestCount = len(members)
-			bestDistinct = countDistinctArgVariants(members)
+		indices := s.growCluster(start)
+		if len(indices) < s.Threshold {
+			continue
+		}
+		distinct := s.countDistinctIndices(indices)
+		if s.deferred(s.history[start].name, distinct) {
+			continue
+		}
+		key := clusterLatchKey(s.history, indices)
+		if activeKeys == nil {
+			activeKeys = make(map[string]bool)
+		}
+		activeKeys[key] = true
+		if s.trippedKeys[key] {
+			continue
+		}
+		if len(indices) > len(bestIndices) {
+			bestIndices = indices
+			bestDistinct = distinct
+			bestKey = key
 		}
 	}
-	return anchor, bestCount, bestDistinct
+	for k := range s.trippedKeys {
+		if !activeKeys[k] {
+			delete(s.trippedKeys, k)
+		}
+	}
+	return bestIndices, bestDistinct, bestKey
 }
 
-func (s *NearDuplicateToolCallSignal) growCluster(start int) []nearDupEntry {
+func (s *NearDuplicateToolCallSignal) growCluster(start int) []int {
 	n := len(s.history)
 	inCluster := make([]bool, n)
 	inCluster[start] = true
-	queue := []int{start}
-	members := make([]nearDupEntry, 0, n)
-	members = append(members, s.history[start])
-	for head := 0; head < len(queue); head++ {
-		ce := s.history[queue[head]]
+	members := make([]int, 0, n)
+	members = append(members, start)
+	for head := 0; head < len(members); head++ {
+		cur := members[head]
 		for next := 0; next < n; next++ {
-			if inCluster[next] || s.history[next].oversized || s.history[next].name != ce.name {
+			if inCluster[next] || !s.simAdj[cur][next] {
 				continue
 			}
-			ne := s.history[next]
-			if nearDupSimilarity(ce.parsed, ne.parsed, ce.raw, ne.raw) < s.Similarity {
-				continue
-			}
-			if !compatibleWithCluster(members, ne) {
+			if !s.compatibleWithMembers(members, next) {
 				continue
 			}
 			inCluster[next] = true
-			queue = append(queue, next)
-			members = append(members, ne)
+			members = append(members, next)
 		}
 	}
 	return members
 }
 
-func compatibleWithCluster(members []nearDupEntry, cand nearDupEntry) bool {
-	if !cand.parsed.isObj {
-		return true
-	}
+func (s *NearDuplicateToolCallSignal) compatibleWithMembers(members []int, cand int) bool {
 	for _, m := range members {
-		if m.parsed.isObj && differsOnTargetIdentity(m.parsed.flat, cand.parsed.flat) {
+		if !s.compat[m][cand] {
 			return false
 		}
 	}
 	return true
 }
 
-// countDistinctArgVariants counts equivalence classes under argsEquivalent so
-// path-spelling variants ("main.go" vs "/workspace/main.go") count as one
-// exact form rather than distinct near-duplicate variations.
-func countDistinctArgVariants(members []nearDupEntry) int {
-	reps := make([]string, 0, len(members))
-	for _, m := range members {
+func (s *NearDuplicateToolCallSignal) countDistinctIndices(indices []int) int {
+	reps := make([]int, 0, len(indices))
+	for _, idx := range indices {
 		matched := false
 		for _, r := range reps {
-			if argsEquivalent(r, m.raw) {
+			if s.equiv[r][idx] {
 				matched = true
 				break
 			}
 		}
 		if !matched {
-			reps = append(reps, m.raw)
+			reps = append(reps, idx)
 		}
 	}
 	return len(reps)
 }
 
-// deferred reports whether an exact-match detector already owns the window,
+// clusterLatchKey scopes the one-alert-per-cluster latch to the cluster's
+// tool name plus its observed target-identity fingerprint so two distinct
+// near-duplicate bursts on the same tool targeting different files/resources
+// (in a wide Window >= 2*Threshold) can each warn once without re-alerting
+// on every additional call inside the same burst.
+func clusterLatchKey(history []nearDupEntry, indices []int) string {
+	name := history[indices[0]].name
+	targets := make(map[string]string)
+	for _, idx := range indices {
+		for k, v := range history[idx].parsed.targetIDs {
+			prev, ok := targets[k]
+			if !ok || (pathishKey(leafKey(k)) && len(v) > len(prev)) {
+				targets[k] = v
+			}
+		}
+	}
+	if len(targets) == 0 {
+		return name
+	}
+	keys := make([]string, 0, len(targets))
+	for k := range targets {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteString(name)
+	for _, k := range keys {
+		b.WriteByte('\x00')
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(targets[k])
+	}
+	return b.String()
+}
+
+// deferred reports whether an exact-match detector already owns this cluster,
 // preserving the package's one-behavior-one-alert invariant.
 func (s *NearDuplicateToolCallSignal) deferred(toolName string, distinct int) bool {
-	deferAny := s.DeferRun > 0 || s.DeferDominant > 0 || s.DeferCyclePeriod >= 2
-	if deferAny && distinct < 2 {
-		// Pure exact-match cluster — owned by repeated-tool-call /
-		// alternating-tool-cycle / dominant-tool-call.
+	// When DominantToolCallSignal is wired (DeferDominant > 0), pure exact
+	// clusters (distinct < 2) belong to the exact detectors at their tuned
+	// thresholds (5 consecutive / 3-lap cycle / 8-of-12 dominant) rather than
+	// raising an early near-duplicate Warn at 7 right before dominant halts
+	// at 8. When DeferDominant == 0, only concrete run/cycle ownership defers.
+	if s.DeferDominant > 0 && distinct < 2 {
 		return true
 	}
 	if s.DeferRun > 0 && s.longestExactRun(toolName) >= s.DeferRun {
@@ -322,47 +467,54 @@ func (s *NearDuplicateToolCallSignal) deferred(toolName string, distinct int) bo
 	if s.DeferDominant > 0 && s.maxExactCount(toolName) >= s.DeferDominant {
 		return true
 	}
-	if s.DeferCyclePeriod >= 2 {
-		keys := make([]string, len(s.history))
-		for i, c := range s.history {
-			keys[i] = c.key
+	if s.DeferCyclePeriod >= 2 && s.hasExactCycleTail() {
+		return true
+	}
+	return false
+}
+
+func (s *NearDuplicateToolCallSignal) hasExactCycleTail() bool {
+	n := len(s.history)
+	for p := 2; p <= s.DeferCyclePeriod; p++ {
+		need := p * DefaultCycleRepeats
+		if n < need {
+			continue
 		}
-		for p := 2; p <= s.DeferCyclePeriod; p++ {
-			need := p * DefaultCycleRepeats
-			if len(keys) < need {
-				continue
-			}
-			tail := keys[len(keys)-need:]
-			if blockRepeats(tail, p) && !uniform(tail[:p]) {
-				return true
-			}
+		tail := s.history[n-need:]
+		if cycleTailContiguousAndRepeating(tail, p) {
+			return true
 		}
 	}
 	return false
 }
 
+func cycleTailContiguousAndRepeating(tail []nearDupEntry, period int) bool {
+	keys := make([]string, len(tail))
+	for i, c := range tail {
+		if i > 0 && c.runBreakBefore {
+			return false
+		}
+		keys[i] = c.key
+	}
+	return blockRepeats(keys, period) && !uniform(keys[:period])
+}
+
 func (s *NearDuplicateToolCallSignal) longestExactRun(toolName string) int {
-	best, run := 0, 0
-	var prev nearDupEntry
-	for _, c := range s.history {
+	best, run, prevIdx := 0, 0, -1
+	for i, c := range s.history {
 		if c.name != toolName {
 			run = 0
-			prev = nearDupEntry{}
+			prevIdx = -1
 			continue
 		}
-		same := false
-		if run > 0 {
-			if prev.oversized || c.oversized {
-				same = prev.key == c.key
-			} else {
-				same = argsEquivalent(prev.raw, c.raw)
-			}
-		}
-		if same {
+		if c.runBreakBefore {
+			run = 1
+			prevIdx = i
+		} else if run > 0 && s.equiv[prevIdx][i] {
 			run++
 		} else {
 			run = 1
-			prev = c
+			prevIdx = i
 		}
 		if run > best {
 			best = run
@@ -386,27 +538,99 @@ func (s *NearDuplicateToolCallSignal) maxExactCount(toolName string) int {
 	return best
 }
 
-// parseNearDupArgs parses a JSON object into flattened key/value pairs and
-// pre-computed token sets, or tokenizes raw non-object args.
+// parseNearDupArgs parses a JSON object once into canonical exact-match maps,
+// flattened key/value pairs, target-identity keys, and token sets, or
+// tokenizes raw non-object args.
 func parseNearDupArgs(args string) parsedNearDupArgs {
 	if args == "" {
 		return parsedNearDupArgs{}
 	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(args), &m); err != nil || m == nil {
-		return parsedNearDupArgs{rawTokens: tokenizeNearDup(args)}
+		return parsedNearDupArgs{
+			canon:     args,
+			rawTokens: tokenizeNearDup(args),
+		}
 	}
+	topExact, topPaths, canon := buildTopLevelExactMaps(m, args)
 	flat := make(map[string]string, len(m))
 	flattenNearDupMap("", m, flat)
 	tokens := make(map[string]map[string]struct{}, len(flat))
+	targetIDs := make(map[string]string)
 	for k, v := range flat {
 		tokens[k] = tokenizeNearDup(v)
+		if v == "" {
+			continue
+		}
+		leaf := leafKey(k)
+		switch {
+		case isURLIdentityKey(leaf):
+			targetIDs[k] = baseURLWithoutQuery(v)
+		case isTargetIdentityKey(leaf):
+			targetIDs[k] = v
+		}
 	}
 	return parsedNearDupArgs{
-		isObj:  true,
-		flat:   flat,
-		tokens: tokens,
+		canon:     canon,
+		isObj:     true,
+		topExact:  topExact,
+		topPaths:  topPaths,
+		flat:      flat,
+		tokens:    tokens,
+		targetIDs: targetIDs,
 	}
+}
+
+func buildTopLevelExactMaps(m map[string]any, fallback string) (topExact, topPaths map[string]string, canon string) {
+	cleaned := make(map[string]any, len(m))
+	topExact = make(map[string]string, len(m))
+	topPaths = make(map[string]string)
+	for k, v := range m {
+		if s, ok := v.(string); ok && pathishKey(k) {
+			c := path.Clean(s)
+			cleaned[k] = c
+			topPaths[k] = c
+			continue
+		}
+		cleaned[k] = v
+		if b, err := json.Marshal(v); err == nil {
+			topExact[k] = string(b)
+		} else {
+			topExact[k] = fmt.Sprint(v)
+		}
+	}
+	if b, err := json.Marshal(cleaned); err == nil {
+		canon = string(b)
+	} else {
+		canon = fallback
+	}
+	return topExact, topPaths, canon
+}
+
+// parsedArgsEquivalent mirrors canonical.go's argsEquivalent using the
+// pre-parsed maps without re-invoking json.Unmarshal or json.Marshal.
+func parsedArgsEquivalent(a, b parsedNearDupArgs) bool {
+	if a.canon == b.canon {
+		return true
+	}
+	if !a.isObj || !b.isObj {
+		return false
+	}
+	if len(a.topExact) != len(b.topExact) || len(a.topPaths) != len(b.topPaths) {
+		return false
+	}
+	for k, va := range a.topExact {
+		if vb, ok := b.topExact[k]; !ok || va != vb {
+			return false
+		}
+	}
+	for k, va := range a.topPaths {
+		vb, ok := b.topPaths[k]
+		if !ok || !pathSuffixEquivalent(va, vb) {
+			return false
+		}
+	}
+	return true
 }
 
 func flattenNearDupMap(prefix string, m map[string]any, out map[string]string) {
@@ -459,10 +683,10 @@ func scalarNearDupString(v any) string {
 	}
 }
 
-// nearDupSimilarity computes a structural + token similarity score in [0, 1]
-// between two calls to the same tool.
-func nearDupSimilarity(a, b parsedNearDupArgs, rawA, rawB string) float64 {
-	if argsEquivalent(rawA, rawB) {
+// nearDupSimilarityParsed computes a structural + token similarity score in
+// [0, 1] between two pre-parsed calls to the same tool.
+func nearDupSimilarityParsed(a, b parsedNearDupArgs) float64 {
+	if parsedArgsEquivalent(a, b) {
 		return 1.0
 	}
 	if !a.isObj || !b.isObj {
@@ -480,7 +704,7 @@ func nearDupSimilarity(a, b parsedNearDupArgs, rawA, rawB string) float64 {
 	if len(a.flat) == 0 || len(b.flat) == 0 {
 		return 0
 	}
-	if differsOnTargetIdentity(a.flat, b.flat) {
+	if differsOnTargetIdentity(a.targetIDs, b.targetIDs) {
 		return 0
 	}
 
@@ -515,27 +739,19 @@ func nearDupValueSimilarity(k, va, vb string, ta, tb map[string]struct{}) float6
 	return tokenJaccard(ta, tb)
 }
 
-// differsOnTargetIdentity reports whether two JSON argument maps specify
-// different non-empty values for any identifying target key (file path,
-// resource name, pod, namespace, kind, id, or base URL without query).
-// When true, the calls operate on distinct targets and are not near-duplicates.
-func differsOnTargetIdentity(fa, fb map[string]string) bool {
-	for k, va := range fa {
-		vb, ok := fb[k]
-		if !ok || va == "" || vb == "" {
+// differsOnTargetIdentity reports whether two pre-extracted target-identity
+// maps specify different non-empty values for any shared identifying key.
+func differsOnTargetIdentity(ta, tb map[string]string) bool {
+	if len(ta) == 0 || len(tb) == 0 {
+		return false
+	}
+	for k, va := range ta {
+		vb, ok := tb[k]
+		if !ok {
 			continue
 		}
 		leaf := leafKey(k)
-		if isURLIdentityKey(leaf) {
-			if baseURLWithoutQuery(va) != baseURLWithoutQuery(vb) {
-				return true
-			}
-			continue
-		}
-		if !isTargetIdentityKey(leaf) {
-			continue
-		}
-		if pathishKey(leaf) {
+		if !isURLIdentityKey(leaf) && pathishKey(leaf) {
 			if !pathSuffixEquivalent(va, vb) {
 				return true
 			}

@@ -108,13 +108,17 @@ func (r ToolResult) Failed() bool { return r.Error != "" }
 // write, VCS commit/proposal, operator alert, fresh plan, checkpoint,
 // completion report, or durable memory write) (#713).
 //
-// Deliberately excluded: bash (arbitrary shell commands, commonly used
-// for read-only kubectl/grep loops), spawn_agent (may return deferred
-// non-answers, #710), and all read-only / MCP query tools.
+// Deliberately excluded:
+//   - delete_file: deleting a missing path returns an idempotent
+//     "no-op (not found)" success without setting no_op (so cleanup
+//     sweeps do not trip NoOpStreakSignal); delete_file therefore sets
+//     "progress": true explicitly ONLY when a file was actually removed.
+//   - bash (arbitrary shell commands, commonly used for read-only
+//     kubectl/grep loops), spawn_agent (may return deferred non-answers,
+//     #710), and all read-only / MCP query tools.
 var defaultProgressTools = map[string]bool{
 	"write_file":     true,
 	"edit_file":      true,
-	"delete_file":    true,
 	"vcs_commit":     true,
 	"vcs_publish":    true,
 	"vcs_propose":    true,

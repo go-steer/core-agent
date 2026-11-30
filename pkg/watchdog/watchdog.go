@@ -138,6 +138,7 @@ package watchdog
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 )
@@ -414,17 +415,30 @@ func NewDefaultWatchdog() *DefaultWatchdog {
 }
 
 // NewWatchdog constructs a DefaultWatchdog wired with the supplied
-// signals (nil entries are skipped). Use this when a deployment wants a
-// custom subset or custom signal thresholds without mutating the
-// package defaults (#713).
+// signals (plain nil and typed-nil entries are skipped). Use this when
+// a deployment wants a custom subset or custom signal thresholds
+// without mutating the package defaults (#713).
 func NewWatchdog(signals ...Signal) *DefaultWatchdog {
 	kept := make([]Signal, 0, len(signals))
 	for _, s := range signals {
-		if s != nil {
+		if !isNilSignal(s) {
 			kept = append(kept, s)
 		}
 	}
 	return &DefaultWatchdog{signals: kept}
+}
+
+func isNilSignal(s Signal) bool {
+	if s == nil {
+		return true
+	}
+	v := reflect.ValueOf(s)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
 }
 
 // ObserveToolCall fans the observation across every wired signal.

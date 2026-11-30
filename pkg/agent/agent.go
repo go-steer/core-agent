@@ -2107,8 +2107,11 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 				// Same event, same dedup set, separate key space.
 				observed = a.observeToolResultsForWatchdog(ev, watchdogSeen) || observed
 				// Billed spend + model turns (#713), for progress-based cost
-				// alerting and turn enforcement.
-				observed = a.observeSpendForWatchdog() || observed
+				// alerting and turn enforcement. Skip partial streaming text
+				// chunks so tracker.Totals() is not walked per token delta.
+				if !ev.Partial {
+					observed = a.observeSpendForWatchdog() || observed
+				}
 				// What the model SAID (#655), for the signal that
 				// measures its absence. Deliberately NOT folded into
 				// `observed`: assistant text can only clear a run,

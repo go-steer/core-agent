@@ -92,6 +92,10 @@ type deleteFileArgs struct {
 
 type deleteFileResult struct {
 	Status string `json:"status"`
+	// Progress is true only when a file was actually removed, not on the
+	// idempotent "no-op (not found)" branch (#713). Must stay in step
+	// with agent.ToolResultProgressKey.
+	Progress bool `json:"progress,omitempty"`
 }
 
 type statArgs struct {
@@ -353,7 +357,7 @@ func deleteFileFunc(gate *permissions.Gate) functiontool.Func[deleteFileArgs, de
 		if err := os.Remove(path); err != nil {
 			return deleteFileResult{}, fmt.Errorf("delete_file: %w", err)
 		}
-		return deleteFileResult{Status: "deleted " + path}, nil
+		return deleteFileResult{Status: "deleted " + path, Progress: true}, nil
 	}
 }
 

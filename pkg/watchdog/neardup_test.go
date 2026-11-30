@@ -16,8 +16,10 @@ package watchdog
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
+	"time"
 )
 
 func defaultNearDup() *NearDuplicateToolCallSignal {
@@ -256,32 +258,60 @@ func TestNearDuplicateToolCallSignal_DefersToExactDetectors(t *testing.T) {
 func TestNearDuplicateToolCallSignal_ResetsOnMeaningfulProgress(t *testing.T) {
 	t.Parallel()
 
-	s := defaultNearDup()
-	// Feed Threshold-1 near-duplicate calls — one short of tripping.
-	for i := 1; i < DefaultNearDuplicateThreshold; i++ {
-		if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","limit":%d}`, i*10))); a != nil {
-			t.Fatalf("unexpected early alert on call %d: %+v", i, a)
-		}
+	// Each non-progress result must preserve a 6-call window so the 7th call
+	// still warns (tested individually so a reset cannot be masked).
+	nonProgress := []struct {
+		name string
+		res  ToolResult
+	}{
+		{"failed write_file", ToolResult{Name: "write_file", Error: "permission denied"}},
+		{"no_op mark_task_done", ToolResult{Name: "mark_task_done", NoOp: true}},
+		{"in-place updated record_plan", ToolResult{Name: "record_plan", UpdatedArtifact: "/tmp/plan.md"}},
+		{"delete_file not found (no Progress)", ToolResult{Name: "delete_file"}},
+	}
+	for _, tc := range nonProgress {
+		t.Run("preserves window on "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := defaultNearDup()
+			for i := 1; i < DefaultNearDuplicateThreshold; i++ {
+				if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","limit":%d}`, i*10))); a != nil {
+					t.Fatalf("unexpected early alert on call %d: %+v", i, a)
+				}
+			}
+			s.ObserveToolResult(tc.res)
+			if a := s.ObserveToolCall(call("gke_list_pods", `{"cluster":"prod","namespace":"pay","limit":70}`)); a == nil {
+				t.Fatalf("non-progress result %+v unexpectedly cleared window", tc.res)
+			}
+		})
 	}
 
-	// Failed or no-op result must NOT reset the window.
-	s.ObserveToolResult(ToolResult{Name: "write_file", Error: "permission denied"})
-	s.ObserveToolResult(ToolResult{Name: "mark_task_done", NoOp: true})
-	s.ObserveToolResult(ToolResult{Name: "record_plan", UpdatedArtifact: "/tmp/plan.md"})
-
-	// A genuine progress result clears the window completely.
-	s.ObserveToolResult(ToolResult{Name: "edit_file"})
-
-	// Feeding Threshold-1 more near-duplicates must NOT trip because the
-	// progress reset cleared the prior 6 calls.
-	for i := 1; i < DefaultNearDuplicateThreshold; i++ {
-		if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","limit":%d}`, (i+10)*10))); a != nil {
-			t.Fatalf("window survived meaningful progress on call %d: %+v", i, a)
-		}
-	}
-	// One more crosses Threshold cleanly (proving re-arming works).
-	if a := s.ObserveToolCall(call("gke_list_pods", `{"cluster":"prod","namespace":"pay","limit":999}`)); a == nil {
-		t.Fatal("expected near-duplicate-tool-call after fresh cluster reached threshold")
+	// Genuine progress (edit_file or delete_file with Progress:true) clears the
+	// window completely and restarts counting from zero.
+	for _, tc := range []struct {
+		name string
+		res  ToolResult
+	}{
+		{"edit_file", ToolResult{Name: "edit_file"}},
+		{"delete_file removed", ToolResult{Name: "delete_file", Progress: true}},
+	} {
+		t.Run("resets window on "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := defaultNearDup()
+			for i := 1; i < DefaultNearDuplicateThreshold; i++ {
+				if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","limit":%d}`, i*10))); a != nil {
+					t.Fatalf("unexpected early alert on call %d: %+v", i, a)
+				}
+			}
+			s.ObserveToolResult(tc.res)
+			for i := 1; i < DefaultNearDuplicateThreshold; i++ {
+				if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","limit":%d}`, (i+10)*10))); a != nil {
+					t.Fatalf("window survived meaningful progress on call %d: %+v", i, a)
+				}
+			}
+			if a := s.ObserveToolCall(call("gke_list_pods", `{"cluster":"prod","namespace":"pay","limit":999}`)); a == nil {
+				t.Fatal("expected near-duplicate-tool-call after fresh cluster reached threshold")
+			}
+		})
 	}
 }
 
@@ -333,6 +363,14 @@ func TestNewNearDuplicateToolCallSignal_Clamps(t *testing.T) {
 	if s2.Window != 5 || s2.Threshold != 5 || s2.Similarity != DefaultNearDuplicateSimilarity {
 		t.Errorf("clamped = (%d, %d, %v), want (5, 5, %v)", s2.Window, s2.Threshold, s2.Similarity, DefaultNearDuplicateSimilarity)
 	}
+	sNaN := NewNearDuplicateToolCallSignal(10, 6, math.NaN())
+	if sNaN.Similarity != DefaultNearDuplicateSimilarity {
+		t.Errorf("NaN similarity = %v, want default %v", sNaN.Similarity, DefaultNearDuplicateSimilarity)
+	}
+	sCustom := NewNearDuplicateToolCallSignal(10, 6, 0.85)
+	if sCustom.Similarity != 0.85 {
+		t.Errorf("custom similarity = %v, want 0.85", sCustom.Similarity)
+	}
 }
 
 func TestNearDuplicateToolCallSignal_OversizedArgsBounded(t *testing.T) {
@@ -346,8 +384,8 @@ func TestNearDuplicateToolCallSignal_OversizedArgsBounded(t *testing.T) {
 		}
 	}
 	for i, e := range s.history {
-		if !e.oversized || e.raw != "" || len(e.key) > 128 {
-			t.Errorf("history[%d] did not bound oversized entry: oversized=%v len(raw)=%d len(key)=%d", i, e.oversized, len(e.raw), len(e.key))
+		if !e.oversized || e.parsed.isObj || len(e.key) > 128 {
+			t.Errorf("history[%d] did not bound oversized entry: oversized=%v isObj=%v len(key)=%d", i, e.oversized, e.parsed.isObj, len(e.key))
 		}
 	}
 }
@@ -417,10 +455,17 @@ func TestNearDuplicateToolCallSignal_CycleDeferenceBothDirections(t *testing.T) 
 			w.ObserveToolCall(c)
 		}
 		alerts := callsOnly(w.Check())
+		var sawCycle bool
 		for _, a := range alerts {
+			if a.Signal == "alternating-tool-cycle" {
+				sawCycle = true
+			}
 			if a.Signal == "near-duplicate-tool-call" {
 				t.Errorf("near-duplicate-tool-call double-fired alongside alternating-tool-cycle: %+v", alerts)
 			}
+		}
+		if !sawCycle {
+			t.Errorf("expected alternating-tool-cycle to fire so deference is actually exercised; got %+v", alerts)
 		}
 	})
 
@@ -460,4 +505,170 @@ func TestNearDuplicateToolCallSignal_EmptyToolNameAlertsOnce(t *testing.T) {
 	if !strings.Contains(alerts[0].Reason, "unnamed tool") {
 		t.Errorf("Reason = %q, want mention of unnamed tool", alerts[0].Reason)
 	}
+}
+
+func TestNearDuplicateToolCallSignal_TurnBoundaryClearsPeriodicWakes(t *testing.T) {
+	t.Parallel()
+
+	s := defaultNearDup()
+	for wake := 1; wake <= 6; wake++ {
+		s.ObserveTurnStart()
+		for i := 1; i <= 4; i++ {
+			a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(
+				`{"cluster":"prod","namespace":"pay","since":"2026-11-30T12:%02d:00Z","limit":%d}`, wake, i*10,
+			)))
+			if a != nil {
+				t.Fatalf("wake %d call %d leaked across ObserveTurnStart: %+v", wake, i, a)
+			}
+		}
+	}
+}
+
+func TestNearDuplicateToolCallSignal_WaitAndVerifyBreaksExactRun(t *testing.T) {
+	t.Parallel()
+
+	// 3 identical A calls + wait_and_verify + 2 identical A calls + 2 varied A
+	// calls = 7 near-duplicate calls total, max contiguous exact run = 3 (< 5).
+	// RepeatedToolCallSignal resets on wait_and_verify, so near-duplicate must
+	// NOT falsely defer by bridging across the exempt call, while wait_and_verify
+	// stays out of the sliding window.
+	s := defaultNearDup()
+	calls := []ToolCall{
+		call("gke_list_pods", `{"cluster":"prod","namespace":"pay","limit":10}`),
+		call("gke_list_pods", `{"cluster":"prod","namespace":"pay","limit":10}`),
+		call("gke_list_pods", `{"cluster":"prod","namespace":"pay","limit":10}`),
+		call("wait_and_verify", `{"tool":"gke_list_pods","timeout_seconds":30}`),
+		call("gke_list_pods", `{"cluster":"prod","namespace":"pay","limit":10}`),
+		call("gke_list_pods", `{"cluster":"prod","namespace":"pay","limit":10}`),
+		call("gke_list_pods", `{"cluster":"prod","namespace":"pay","limit":20}`),
+		call("gke_list_pods", `{"cluster":"prod","namespace":"pay","limit":30}`),
+	}
+	alerts := feed(s, calls...)
+	if len(alerts) != 1 || alerts[0].Signal != "near-duplicate-tool-call" {
+		t.Fatalf("got %+v, want 1 near-duplicate-tool-call (wait_and_verify broke exact run)", alerts)
+	}
+	if len(s.history) != 7 {
+		t.Errorf("history len = %d, want 7 (wait_and_verify must stay out of window)", len(s.history))
+	}
+}
+
+func TestNearDuplicateToolCallSignal_DeferredExactClusterDoesNotMaskVariedCluster(t *testing.T) {
+	t.Parallel()
+
+	// Window=16, Threshold=7: 8 exact calls on tool A (owned by dominant/repeat)
+	// plus 7 near-duplicate calls on tool B. Skipping deferred clusters ensures
+	// tool B still raises near-duplicate-tool-call.
+	s := NewNearDuplicateToolCallSignal(16, 7, DefaultNearDuplicateSimilarity)
+	var calls []ToolCall
+	for i := 0; i < 8; i++ {
+		calls = append(calls, call("gke_list_clusters", `{"project":"prod"}`))
+	}
+	for i := 1; i <= 7; i++ {
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","limit":%d}`, i*10)))
+	}
+	alerts := feed(s, calls...)
+	if len(alerts) != 1 || !strings.Contains(alerts[0].Reason, "gke_list_pods") {
+		t.Fatalf("deferred exact cluster masked varied cluster; got %+v", alerts)
+	}
+}
+
+func TestNearDuplicateToolCallSignal_ClusterTargetLatchAllowsDistinctTargetBurst(t *testing.T) {
+	t.Parallel()
+
+	// Window=16, Threshold=7: 7 near-dup calls on namespace "alpha", then 2 more
+	// on "alpha" (must stay latched = 1 alert), then 7 near-dup calls on "beta"
+	// (distinct target -> must emit a 2nd alert).
+	s := NewNearDuplicateToolCallSignal(16, 7, DefaultNearDuplicateSimilarity)
+	var calls []ToolCall
+	for i := 1; i <= 9; i++ {
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"alpha","limit":%d}`, i*10)))
+	}
+	for i := 1; i <= 7; i++ {
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"beta","limit":%d}`, i*10)))
+	}
+	alerts := feed(s, calls...)
+	if len(alerts) != 2 {
+		t.Fatalf("got %d alerts across two distinct-target bursts, want 2: %+v", len(alerts), alerts)
+	}
+	if !strings.Contains(alerts[0].Reason, "alpha") || !strings.Contains(alerts[1].Reason, "beta") {
+		t.Errorf("alerts did not attribute both distinct targets: %+v", alerts)
+	}
+}
+
+func TestNearDuplicateToolCallSignal_ParsedArgsEquivalentMatchesCanonical(t *testing.T) {
+	t.Parallel()
+
+	pairs := [][2]string{
+		{`{"path":"main.go","limit":10}`, `{"limit":10,"path":"./main.go"}`},
+		{`{"path":"main.go","limit":10}`, `{"path":"/workspace/main.go","limit":10}`},
+		{`{"path":"a/main.go"}`, `{"path":"b/main.go"}`},
+		{`{"a":1,"nested":{"x":[1,2]}}`, `{"nested":{"x":[1,2]},"a":1}`},
+		{`{"path":123}`, `{"path":"123"}`},
+		{`not json`, `not json`},
+		{`not json a`, `not json b`},
+	}
+	for _, p := range pairs {
+		want := argsEquivalent(p[0], p[1])
+		got := parsedArgsEquivalent(parseNearDupArgs(p[0]), parseNearDupArgs(p[1]))
+		if got != want {
+			t.Errorf("parsedArgsEquivalent(%s, %s) = %v, want %v", p[0], p[1], got, want)
+		}
+	}
+}
+
+func TestNearDuplicateToolCallSignal_LargeArgsFast(t *testing.T) {
+	t.Parallel()
+
+	s := defaultNearDup()
+	pad := strings.Repeat("token_word ", 1200) // ~13.2 KiB (< 16 KiB cap)
+	start := time.Now()
+	for i := 1; i <= 24; i++ {
+		s.ObserveToolCall(call("gke_query", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","notes":"%s %d","limit":%d}`, pad, i, i*10)))
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("24x 13 KiB near-dup observations took %v, want < 2s", elapsed)
+	}
+}
+
+func BenchmarkNearDuplicateToolCallSignal_LargeArgs(b *testing.B) {
+	pad := strings.Repeat("token_word ", 1200)
+	calls := make([]ToolCall, DefaultNearDuplicateWindow)
+	for i := range calls {
+		calls[i] = call("gke_query", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","notes":"%s %d","limit":%d}`, pad, i, (i+1)*10))
+	}
+	s := defaultNearDup()
+	for _, c := range calls {
+		s.ObserveToolCall(c)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s.ObserveToolCall(calls[i%len(calls)])
+	}
+}
+
+type valueOnlySignal struct {
+	name string
+}
+
+func (v valueOnlySignal) Name() string                    { return v.name }
+func (v valueOnlySignal) ObserveToolCall(ToolCall) *Alert { return nil }
+func (v valueOnlySignal) Reset()                          {}
+
+func TestNewWatchdog_SkipsTypedNilAndKeepsValueSignals(t *testing.T) {
+	t.Parallel()
+
+	var typedNil *NearDuplicateToolCallSignal
+	valSig := valueOnlySignal{name: "custom-val"}
+	realSig := NewRepeatedToolCallSignal(2)
+	w := NewWatchdog(nil, typedNil, valSig, realSig)
+	if len(w.signals) != 2 {
+		t.Fatalf("len(signals) = %d, want 2 (plain nil and typed nil skipped, value signal kept)", len(w.signals))
+	}
+	// Exercising ObserveToolCall/Reset must not panic on skipped typed-nil.
+	w.ObserveToolCall(call("read_file", `{"path":"a.go"}`))
+	w.ObserveToolCall(call("read_file", `{"path":"a.go"}`))
+	if alerts := w.Check(); len(alerts) != 1 || alerts[0].Signal != "repeated-tool-call" {
+		t.Fatalf("alerts = %+v, want 1 repeated-tool-call", alerts)
+	}
+	w.Reset()
 }

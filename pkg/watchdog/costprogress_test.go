@@ -204,3 +204,89 @@ func TestDefaultWatchdog_ConfigureSpendWithoutProgress(t *testing.T) {
 		t.Fatalf("configured watchdog alerts = %+v, want Critical ScopeTurn", alerts)
 	}
 }
+
+func TestSpendWithoutProgressSignal_ExactThresholdWithFloatRounding(t *testing.T) {
+	t.Parallel()
+
+	// In IEEE-754 binary float, 0.30 - 0.20 = 0.09999999999999998 < 0.10.
+	// Exact-limit spend must still trip, while materially below-limit spend
+	// ($0.0999) must remain silent.
+	s := watchdog.NewSpendWithoutProgressSignal(0.05, 0.10, 2)
+	s.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: 0.20, Turns: 5, Baseline: true})
+
+	// Materially below $0.10 ($0.0999 delta): warns at $0.05, must NOT trip Critical.
+	wAlert := s.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: 0.2999, Turns: 7})
+	if wAlert == nil || wAlert.Severity != watchdog.SeverityWarn {
+		t.Fatalf("delta $0.0999 got %+v, want Warn (not Critical)", wAlert)
+	}
+
+	// Exact $0.10 delta ($0.30 - $0.20): must trip Critical.
+	cAlert := s.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: 0.30, Turns: 7})
+	if cAlert == nil || cAlert.Severity != watchdog.SeverityCritical || cAlert.Scope != watchdog.ScopeTurn {
+		t.Fatalf("exact $0.10 delta ($0.30 - $0.20) got %+v, want Critical ScopeTurn", cAlert)
+	}
+}
+
+func TestSpendWithoutProgressSignal_PeriodicWakesResetAtTurnBoundary(t *testing.T) {
+	t.Parallel()
+
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.50, 1.00, 4)
+
+	// Simulate 20 quiet periodic monitor wakes: each wake runs 2 read-only model
+	// calls costing $0.10 ($2.00 / 40 calls total — 2x MaxCostUSD!) with no
+	// writes. ObserveTurnStart at each wake boundary must keep the daemon silent.
+	cost := 0.0
+	turns := 0
+	for wake := 1; wake <= 20; wake++ {
+		w.ObserveTurnStart()
+		for step := 0; step < 2; step++ {
+			turns++
+			cost += 0.05
+			w.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: cost, Turns: turns})
+		}
+		if alerts := w.Check(); len(alerts) != 0 {
+			t.Fatalf("wake %d (total $%.2f / %d turns) falsely alerted: %+v", wake, cost, turns, alerts)
+		}
+	}
+
+	// One runaway wake burning $1.00 across 10 inner model calls still trips.
+	w.ObserveTurnStart()
+	for step := 1; step <= 10; step++ {
+		turns++
+		cost += 0.10
+		w.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: cost, Turns: turns})
+	}
+	alerts := w.Check()
+	var sawWarn, sawCrit bool
+	for _, al := range alerts {
+		if al.Signal == "spend-without-progress" && al.Severity == watchdog.SeverityWarn {
+			sawWarn = true
+		}
+		if al.Signal == "spend-without-progress" && al.Severity == watchdog.SeverityCritical && al.Scope == watchdog.ScopeTurn {
+			sawCrit = true
+		}
+	}
+	if !sawWarn || !sawCrit {
+		t.Fatalf("runaway wake after quiet wakes got %+v, want both Warn and Critical", alerts)
+	}
+}
+
+func TestSpendWithoutProgressSignal_DeleteFileMissingDoesNotReset(t *testing.T) {
+	t.Parallel()
+
+	s := watchdog.NewSpendWithoutProgressSignal(0.50, 0, 4)
+	s.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: 0.40, Turns: 3})
+
+	// delete_file returning "no-op (not found)" has Progress=false -> must NOT reset.
+	s.ObserveToolResult(watchdog.ToolResult{Name: "delete_file"})
+	if a := s.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: 0.55, Turns: 4}); a == nil || a.Severity != watchdog.SeverityWarn {
+		t.Fatalf("bare delete_file (not found) reset no-progress window; got %+v, want Warn", a)
+	}
+
+	// delete_file that actually removed a file sets Progress=true -> resets and re-arms.
+	s.ObserveToolResult(watchdog.ToolResult{Name: "delete_file", Progress: true})
+	if a := s.ObserveSpend(watchdog.SpendObservation{SessionCostUSD: 0.80, Turns: 7}); a != nil {
+		t.Fatalf("delete_file with Progress=true did not reset baseline; got %+v", a)
+	}
+}

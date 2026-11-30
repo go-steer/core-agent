@@ -189,26 +189,95 @@ func TestProgressCorpus_RunawaySessionsCaughtBeforeCeiling(t *testing.T) {
 
 	w := watchdog.NewDefaultWatchdog()
 	w.ConfigureSpendWithoutProgress(0.50, 1.00, 8)
-	alerts := replayProgress(w, steps)
 
-	var gotNearDup, gotSpendWarn, gotSpendCrit bool
-	for _, a := range alerts {
+	type emitted struct {
+		alert watchdog.Alert
+		turn  int
+		cost  float64
+	}
+	var log []emitted
+	var curTurn int
+	var curCost float64
+	for _, s := range steps {
+		if s.turnStart {
+			w.ObserveTurnStart()
+		}
+		if s.call != nil {
+			w.ObserveToolCall(*s.call)
+		}
+		if s.result != nil {
+			w.ObserveToolResult(*s.result)
+		}
+		if s.text != "" {
+			w.ObserveAssistantText(s.text)
+		}
+		if s.spend != nil {
+			curTurn = s.spend.Turns
+			curCost = s.spend.SessionCostUSD
+			w.ObserveSpend(*s.spend)
+		}
+		for _, a := range w.Check() {
+			log = append(log, emitted{alert: a, turn: curTurn, cost: curCost})
+		}
+	}
+
+	var gotNearDup bool
+	var warnTurn, critTurn int
+	var warnCost, critCost float64
+	for _, e := range log {
 		switch {
-		case a.Signal == "near-duplicate-tool-call" && a.Severity == watchdog.SeverityWarn:
+		case e.alert.Signal == "near-duplicate-tool-call" && e.alert.Severity == watchdog.SeverityWarn:
 			gotNearDup = true
-		case a.Signal == "spend-without-progress" && a.Severity == watchdog.SeverityWarn:
-			gotSpendWarn = true
-		case a.Signal == "spend-without-progress" && a.Severity == watchdog.SeverityCritical && a.Scope == watchdog.ScopeTurn:
-			gotSpendCrit = true
+		case e.alert.Signal == "spend-without-progress" && e.alert.Severity == watchdog.SeverityWarn:
+			warnTurn, warnCost = e.turn, e.cost
+		case e.alert.Signal == "spend-without-progress" && e.alert.Severity == watchdog.SeverityCritical && e.alert.Scope == watchdog.ScopeTurn:
+			critTurn, critCost = e.turn, e.cost
 		}
 	}
 	if !gotNearDup {
-		t.Errorf("expected near-duplicate-tool-call Warn on #713 broadening replay; got %+v", alerts)
+		t.Errorf("expected near-duplicate-tool-call Warn on #713 broadening replay; got %+v", log)
 	}
-	if !gotSpendWarn {
-		t.Errorf("expected spend-without-progress Warn before $1.00; got %+v", alerts)
+	if warnTurn != 8 || warnCost < 0.55 || warnCost > 0.57 {
+		t.Errorf("spend-without-progress Warn fired at turn=%d cost=$%.2f, want turn=8 cost=$0.56; log=%+v", warnTurn, warnCost, log)
 	}
-	if !gotSpendCrit {
-		t.Errorf("expected spend-without-progress Critical (ScopeTurn) at $1.00 before $5.00 ceiling; got %+v", alerts)
+	if critTurn != 15 || critCost < 1.04 || critCost > 1.06 {
+		t.Errorf("spend-without-progress Critical fired at turn=%d cost=$%.2f, want turn=15 cost=$1.05; log=%+v", critTurn, critCost, log)
+	}
+}
+
+// TestProgressCorpus_QuietPeriodicMonitorStaysSilent verifies that a healthy
+// monitoring daemon waking 15 times to run 4 read-only checks with a fresh
+// `since` timestamp and $0.10 spend per wake ($1.50 / 60 calls total) stays
+// 100% silent under NewDefaultWatchdog + opt-in MaxCostUSD.
+func TestProgressCorpus_QuietPeriodicMonitorStaysSilent(t *testing.T) {
+	t.Parallel()
+
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.50, 1.00, 8)
+
+	var steps []progressStep
+	turns := 0
+	cost := 0.0
+	for wake := 1; wake <= 15; wake++ {
+		steps = append(steps, progressStep{turnStart: true})
+		for q := 1; q <= 4; q++ {
+			turns++
+			cost += 0.025
+			name := "gke_list_pods"
+			if q == 4 {
+				name = "gke_list_events"
+			}
+			c := watchdog.ToolCall{
+				Name: name,
+				Args: fmt.Sprintf(`{"cluster":"prod-us","namespace":"payments","since":"2026-11-30T12:%02d:00Z","limit":%d}`, wake, q*10),
+			}
+			r := watchdog.ToolResult{Name: c.Name, Digest: fmt.Sprintf("wake-%d-q-%d", wake, q)}
+			sp := watchdog.SpendObservation{SessionCostUSD: cost, Turns: turns}
+			steps = append(steps, progressStep{call: &c, result: &r, spend: &sp})
+		}
+		steps = append(steps, progressStep{text: "All pods healthy."})
+	}
+	if alerts := replayProgress(w, steps); len(alerts) != 0 {
+		t.Fatalf("quiet periodic monitor daemon raised false alerts: %+v", alerts)
 	}
 }

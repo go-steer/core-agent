@@ -291,15 +291,39 @@ func (a *Agent) observeTurnStartForWatchdog() {
 	}
 	a.watchdogTurnCut = false
 	a.mu.Unlock()
+
+	a.watchdogSpendMu.Lock()
 	if to, ok := w.(watchdog.TurnObserver); ok {
 		to.ObserveTurnStart()
 	}
-	// Seed the spend-without-progress baseline once per process (and
-	// again after any watchdog reset/scrub) BEFORE any model calls of
-	// this turn run, so a resumed session's pre-restart spend or a
-	// post-reset turn starts from the current watermark rather than $0
-	// (#713).
-	a.seedWatchdogSpendBaseline()
+	// Anchor the spend-without-progress baseline at every turn/wake boundary
+	// (including Turn 1 of a resumed session and post-reset turns) BEFORE any
+	// model calls of this turn run, so quiet periodic wakes and historical
+	// restored spend start from the current watermark rather than $0 (#713).
+	a.anchorWatchdogSpendLocked(w)
+	a.watchdogSpendMu.Unlock()
+}
+
+// anchorWatchdogSpendLocked atomically snapshots tracker totals and delivers a
+// Baseline SpendObservation before marking watchdogSpendSeeded=true. Caller
+// MUST hold a.watchdogSpendMu.
+func (a *Agent) anchorWatchdogSpendLocked(w watchdog.Watchdog) {
+	if a.tracker == nil {
+		return
+	}
+	so, ok := w.(watchdog.SpendObserver)
+	if !ok {
+		return
+	}
+	totals := a.tracker.Totals()
+	so.ObserveSpend(watchdog.SpendObservation{
+		SessionCostUSD: totals.CostUSD,
+		Turns:          totals.Turns,
+		Baseline:       true,
+	})
+	a.watchdogLastCostUSD = totals.CostUSD
+	a.watchdogLastTurns = totals.Turns
+	a.watchdogSpendSeeded = true
 }
 
 // seedWatchdogSpendBaseline initializes SpendObserver's cost/turn anchor
@@ -308,29 +332,15 @@ func (a *Agent) seedWatchdogSpendBaseline() {
 	if a == nil || a.tracker == nil {
 		return
 	}
-	a.mu.Lock()
+	a.watchdogSpendMu.Lock()
+	defer a.watchdogSpendMu.Unlock()
 	if a.watchdogSpendSeeded {
-		a.mu.Unlock()
 		return
 	}
-	w := a.watchdog
-	a.watchdogSpendSeeded = true
-	a.mu.Unlock()
-
-	so, ok := w.(watchdog.SpendObserver)
-	if !ok {
-		return
-	}
-	totals := a.tracker.Totals()
 	a.mu.Lock()
-	a.watchdogLastCostUSD = totals.CostUSD
-	a.watchdogLastTurns = totals.Turns
+	w := a.watchdog
 	a.mu.Unlock()
-	so.ObserveSpend(watchdog.SpendObservation{
-		SessionCostUSD: totals.CostUSD,
-		Turns:          totals.Turns,
-		Baseline:       true,
-	})
+	a.anchorWatchdogSpendLocked(w)
 }
 
 // observeSpendForWatchdog feeds updated cumulative spend and billed model
@@ -338,37 +348,32 @@ func (a *Agent) seedWatchdogSpendBaseline() {
 // (#713). Returns true when totals changed since the last observation so
 // Run's event tap can trigger in-turn enforcement only on real spend updates.
 //
-// Gated on watchdogSpendSeeded: after ResetWatchdog or resetWatchdogSignals
-// scrubs the signal's baseline back to (0, 0) (for example on a turn-scoped
-// cut or refusal-storm cut), trailing events and post-turn drain on the dying
-// turn must not re-feed cumulative historical spend against a zeroed baseline.
-// The next turn's turn-boundary cleanly re-seeds from current tracker totals.
+// Serialized with ResetWatchdog / resetWatchdogSignals / turn boundaries via
+// a.watchdogSpendMu so a concurrent reset cannot zero the signal baseline
+// between checking watchdogSpendSeeded and delivering ObserveSpend.
 func (a *Agent) observeSpendForWatchdog() bool {
 	if a == nil || a.tracker == nil {
 		return false
 	}
-	a.mu.Lock()
-	seeded := a.watchdogSpendSeeded
-	w := a.watchdog
-	lastCost := a.watchdogLastCostUSD
-	lastTurns := a.watchdogLastTurns
-	a.mu.Unlock()
-	if !seeded {
+	a.watchdogSpendMu.Lock()
+	defer a.watchdogSpendMu.Unlock()
+	if !a.watchdogSpendSeeded {
 		return false
 	}
+	a.mu.Lock()
+	w := a.watchdog
+	a.mu.Unlock()
 
 	so, ok := w.(watchdog.SpendObserver)
 	if !ok {
 		return false
 	}
 	totals := a.tracker.Totals()
-	if totals.Turns == lastTurns && totals.CostUSD == lastCost {
+	if totals.Turns == a.watchdogLastTurns && totals.CostUSD == a.watchdogLastCostUSD {
 		return false
 	}
-	a.mu.Lock()
 	a.watchdogLastCostUSD = totals.CostUSD
 	a.watchdogLastTurns = totals.Turns
-	a.mu.Unlock()
 	so.ObserveSpend(watchdog.SpendObservation{
 		SessionCostUSD: totals.CostUSD,
 		Turns:          totals.Turns,
@@ -387,45 +392,26 @@ func (a *Agent) rebaselineWatchdogSpend() {
 	if a == nil || a.tracker == nil {
 		return
 	}
+	a.watchdogSpendMu.Lock()
+	defer a.watchdogSpendMu.Unlock()
+	if !a.watchdogSpendSeeded {
+		return
+	}
 	a.mu.Lock()
-	seeded := a.watchdogSpendSeeded
 	w := a.watchdog
 	a.mu.Unlock()
-	if !seeded {
-		return
-	}
-	so, ok := w.(watchdog.SpendObserver)
-	if !ok {
-		return
-	}
-	totals := a.tracker.Totals()
-	a.mu.Lock()
-	a.watchdogLastCostUSD = totals.CostUSD
-	a.watchdogLastTurns = totals.Turns
-	a.mu.Unlock()
-	so.ObserveSpend(watchdog.SpendObservation{
-		SessionCostUSD: totals.CostUSD,
-		Turns:          totals.Turns,
-		Baseline:       true,
-	})
+	a.anchorWatchdogSpendLocked(w)
 }
 
 // settleWatchdogSpend is the pre-turn settle pass mirroring
 // settle-cost-ceiling (#362, #713). In harness-driven deployments the
 // harness commits the just-finished turn's main-model spend after Run's
-// post-turn cleanup; observing and draining here (only after this process
-// has already seeded a turn baseline, so a resumed session's historical
-// spend never trips before its first turn) ensures both early warnings and
-// opt-in no-progress cuts fire before the next turn starts.
+// post-turn cleanup; observing and draining here (before turn-boundary
+// re-anchors the next turn, and only when a prior turn already seeded a
+// baseline) ensures both early warnings and opt-in no-progress cuts fire
+// before the next turn starts.
 func (a *Agent) settleWatchdogSpend() {
 	if a == nil || a.tracker == nil {
-		return
-	}
-	a.mu.Lock()
-	seeded := a.watchdogSpendSeeded
-	w := a.watchdog
-	a.mu.Unlock()
-	if !seeded || w == nil {
 		return
 	}
 	if a.observeSpendForWatchdog() {
@@ -629,11 +615,11 @@ func toolResponseUpdatedArtifact(resp map[string]any) string {
 	return strings.TrimSpace(s)
 }
 
-// ToolResultProgressKey is the reserved response key a custom tool may set
-// to declare that an invocation made substantive forward progress (#713).
-// Mirrors ToolResultNoOpKey and ToolResultUpdatedArtifactKey: only a
-// literal true (or "true") counts, so garbled values fail safe (do not
-// spuriously reset no-progress tracking).
+// ToolResultProgressKey is the reserved response key a custom tool (or
+// built-in delete_file on actual removal) sets to declare that an invocation
+// made substantive forward progress (#713). Strictly requires a JSON boolean
+// true so unrelated tools emitting string/numeric/object "progress" fields
+// (e.g. "50%", 0.75, 0) never silently disarm no-progress guardrails.
 const ToolResultProgressKey = "progress"
 
 func toolResponseProgress(resp map[string]any) bool {
@@ -641,14 +627,8 @@ func toolResponseProgress(resp map[string]any) bool {
 	if !ok || v == nil {
 		return false
 	}
-	switch b := v.(type) {
-	case bool:
-		return b
-	case string:
-		return b == "true"
-	default:
-		return false
-	}
+	b, ok := v.(bool)
+	return ok && b
 }
 
 // toolResponseDigest fingerprints what a tool call actually returned,
@@ -1006,19 +986,21 @@ func (a *Agent) ResetWatchdog() {
 	if a == nil {
 		return
 	}
+	a.watchdogSpendMu.Lock()
 	a.mu.Lock()
 	a.watchdogTripped = false
 	a.watchdogReason = ""
 	a.watchdogTurnCut = false
 	a.watchdogTurnCutStreak = 0
+	w := a.watchdog
+	a.mu.Unlock()
 	a.watchdogSpendSeeded = false
 	a.watchdogLastCostUSD = 0
 	a.watchdogLastTurns = 0
-	w := a.watchdog
-	a.mu.Unlock()
 	if w != nil {
 		w.Reset()
 	}
+	a.watchdogSpendMu.Unlock()
 	// Release any wake the halt swallowed, so input queued behind the
 	// trip drives the next turn instead of waiting for the next inject
 	// to arrive (#1040). No-op when the cost ceiling is also tripped —
@@ -1042,15 +1024,17 @@ func (a *Agent) resetWatchdogSignals() {
 	if a == nil {
 		return
 	}
+	a.watchdogSpendMu.Lock()
 	a.mu.Lock()
+	w := a.watchdog
+	a.mu.Unlock()
 	a.watchdogSpendSeeded = false
 	a.watchdogLastCostUSD = 0
 	a.watchdogLastTurns = 0
-	w := a.watchdog
-	a.mu.Unlock()
 	if w != nil {
 		w.Reset()
 	}
+	a.watchdogSpendMu.Unlock()
 }
 
 // WatchdogTripped reports whether the agent is currently blocking new

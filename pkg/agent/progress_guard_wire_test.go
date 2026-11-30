@@ -53,6 +53,7 @@ type spendSpinLLM struct {
 	billOnCall   bool // if false, caller bills after Run (settle-time test)
 	progressOnAt int  // if > 0, emits progressTool on this call number
 	progressTool string
+	altToolName  string // if non-empty, alternates onto this tool on even calls
 	answerNext   bool
 	requests     []*adkmodel.LLMRequest
 }
@@ -78,6 +79,8 @@ func (l *spendSpinLLM) GenerateContent(_ context.Context, req *adkmodel.LLMReque
 	toolName := l.toolName
 	if l.progressOnAt > 0 && n == l.progressOnAt && l.progressTool != "" {
 		toolName = l.progressTool
+	} else if l.altToolName != "" && n%2 == 0 {
+		toolName = l.altToolName
 	}
 	if l.billOnCall && l.tracker != nil && l.perCallUSD > 0 {
 		// Append 1k input tokens at (perCallUSD*1000)/1M so CostUSD == perCallUSD
@@ -169,9 +172,13 @@ func TestToolResponseProgress(t *testing.T) {
 		{"nil map", nil, false},
 		{"bool true", map[string]any{"progress": true}, true},
 		{"bool false", map[string]any{"progress": false}, false},
-		{"string true", map[string]any{"progress": "true"}, true},
-		{"string yes", map[string]any{"progress": "yes"}, false},
-		{"number 1", map[string]any{"progress": 1}, false},
+		{"string true rejected", map[string]any{"progress": "true"}, false},
+		{"string percent rejected", map[string]any{"progress": "50%"}, false},
+		{"string yes rejected", map[string]any{"progress": "yes"}, false},
+		{"number 0 rejected", map[string]any{"progress": 0}, false},
+		{"number 1 rejected", map[string]any{"progress": 1}, false},
+		{"float rejected", map[string]any{"progress": 0.75}, false},
+		{"object rejected", map[string]any{"progress": map[string]any{"done": 1}}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -692,5 +699,231 @@ func TestSpendWithoutProgress_HarnessYieldBillingOnProgressToolDoesNotFalseTrip(
 	}
 	if len(alerts) != 0 {
 		t.Errorf("progress tool call leaked its own cost into next window; got alerts %+v", alerts)
+	}
+}
+
+// TestSpendWithoutProgress_ConcurrentResetWatchdogRace hammers
+// observeSpendForWatchdog, rebaselineWatchdogSpend, and ResetWatchdog
+// concurrently under -race with $2.00 / 20 turns of historical spend,
+// proving a concurrent ResetWatchdog cannot cause stale cumulative totals
+// to evaluate against a zeroed (0, 0) baseline and emit spurious alerts.
+func TestSpendWithoutProgress_ConcurrentResetWatchdogRace(t *testing.T) {
+	t.Parallel()
+
+	tracker := usage.NewTracker()
+	for i := 0; i < 20; i++ {
+		tracker.AppendUsage("model", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 100.0})
+	} // $2.00 across 20 turns
+
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.40, 0.80, 4)
+
+	a, err := New(&spendSpinLLM{answerNext: true},
+		WithUsageTracker(tracker),
+		WithWatchdog(w, nil),
+		WithWatchdogEnforce(),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	const iters = 300
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iters; i++ {
+			a.observeTurnStartForWatchdog()
+			a.observeSpendForWatchdog()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iters; i++ {
+			a.rebaselineWatchdogSpend()
+			a.observeSpendForWatchdog()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iters; i++ {
+			a.ResetWatchdog()
+		}
+	}()
+	wg.Wait()
+
+	if alerts := w.Check(); len(alerts) != 0 {
+		t.Fatalf("concurrent ResetWatchdog race produced spurious alert(s): %+v", alerts)
+	}
+}
+
+// TestSpendWithoutProgress_DeleteFileMissingDoesNotResetProgress proves that
+// delete_file returning {"status":"no-op (not found): ..."} (no progress:true)
+// does NOT reset no-progress guardrails, while actual deletion (progress:true)
+// does.
+func TestSpendWithoutProgress_DeleteFileMissingDoesNotResetProgress(t *testing.T) {
+	t.Parallel()
+
+	type in struct {
+		Cluster       string `json:"cluster"`
+		Namespace     string `json:"namespace"`
+		LabelSelector string `json:"label_selector"`
+		Limit         int    `json:"limit"`
+	}
+	type deleteOut struct {
+		Status   string `json:"status"`
+		Progress bool   `json:"progress,omitempty"`
+	}
+	makeDeleteStub := func(t *testing.T, existed bool) adktool.Tool {
+		t.Helper()
+		tl, err := functiontool.New(
+			functiontool.Config{Name: "delete_file", Description: "delete file"},
+			func(_ adkagent.Context, _ in) (deleteOut, error) {
+				if existed {
+					return deleteOut{Status: "deleted /tmp/a.txt", Progress: true}, nil
+				}
+				return deleteOut{Status: "no-op (not found): /tmp/missing.txt"}, nil
+			},
+		)
+		if err != nil {
+			t.Fatalf("functiontool.New(delete_file): %v", err)
+		}
+		return tl
+	}
+
+	t.Run("missing file no-op does not reset spend-without-progress", func(t *testing.T) {
+		t.Parallel()
+		tracker := usage.NewTracker()
+		llm := &spendSpinLLM{
+			toolName:     "gke_list_pods",
+			maxCalls:     6,
+			perCallUSD:   0.10,
+			tracker:      tracker,
+			billOnCall:   true,
+			progressOnAt: 3,
+			progressTool: "delete_file",
+		}
+		w := watchdog.NewDefaultWatchdog()
+		w.ConfigureSpendWithoutProgress(0.50, 0, 5)
+		var alerts []watchdog.Alert
+		a, err := New(llm,
+			WithTools([]adktool.Tool{makeListPodsStub(t), makeDeleteStub(t, false)}),
+			WithUsageTracker(tracker),
+			WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for _, err := range a.Run(context.Background(), "scan") {
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+		}
+		var sawSpendWarn bool
+		for _, al := range alerts {
+			if al.Signal == "spend-without-progress" && al.Severity == watchdog.SeverityWarn {
+				sawSpendWarn = true
+			}
+		}
+		if !sawSpendWarn {
+			t.Errorf("delete_file(not found) reset spend-without-progress; got alerts %+v", alerts)
+		}
+	})
+
+	t.Run("real file deletion resets spend-without-progress", func(t *testing.T) {
+		t.Parallel()
+		tracker := usage.NewTracker()
+		llm := &spendSpinLLM{
+			toolName:     "gke_list_pods",
+			maxCalls:     6,
+			perCallUSD:   0.10,
+			tracker:      tracker,
+			billOnCall:   true,
+			progressOnAt: 3,
+			progressTool: "delete_file",
+		}
+		w := watchdog.NewDefaultWatchdog()
+		w.ConfigureSpendWithoutProgress(0.50, 0, 5)
+		var alerts []watchdog.Alert
+		a, err := New(llm,
+			WithTools([]adktool.Tool{makeListPodsStub(t), makeDeleteStub(t, true)}),
+			WithUsageTracker(tracker),
+			WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for _, err := range a.Run(context.Background(), "scan and delete") {
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+		}
+		if len(alerts) != 0 {
+			t.Errorf("real delete_file(Progress:true) should have reset window; got alerts %+v", alerts)
+		}
+	})
+}
+
+// TestSpendWithoutProgress_PeriodicWakesDoNotFalseHalt proves that a healthy
+// monitoring daemon waking 10 times to run 2 read-only calls ($0.15/wake =
+// $1.50 / 20 calls total) never trips Warn ($0.50) or Max ($1.00) or halts.
+func TestSpendWithoutProgress_PeriodicWakesDoNotFalseHalt(t *testing.T) {
+	t.Parallel()
+
+	tracker := usage.NewTracker()
+	llm := &spendSpinLLM{
+		toolName:    "gke_list_pods",
+		altToolName: "gke_list_events",
+		maxCalls:    2,
+		perCallUSD:  0.075,
+		tracker:     tracker,
+		billOnCall:  true,
+	}
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.50, 1.00, 4)
+
+	type eventsIn struct {
+		Cluster       string `json:"cluster"`
+		Namespace     string `json:"namespace"`
+		LabelSelector string `json:"label_selector"`
+		Limit         int    `json:"limit"`
+	}
+	type eventsOut struct {
+		Count int `json:"count"`
+	}
+	eventsTool, err := functiontool.New(
+		functiontool.Config{Name: "gke_list_events", Description: "list events"},
+		func(_ adkagent.Context, a eventsIn) (eventsOut, error) { return eventsOut{Count: a.Limit}, nil },
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New(gke_list_events): %v", err)
+	}
+
+	var alerts []watchdog.Alert
+	a, err := New(llm,
+		WithTools([]adktool.Tool{makeListPodsStub(t), eventsTool}),
+		WithUsageTracker(tracker),
+		WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+		WithWatchdogEnforce(),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for wake := 1; wake <= 10; wake++ {
+		llm.mu.Lock()
+		llm.maxCalls = llm.calls + 2
+		llm.mu.Unlock()
+		for _, err := range a.Run(context.Background(), fmt.Sprintf("periodic check %d", wake)) {
+			if err != nil {
+				t.Fatalf("wake %d falsely failed/cut: %v", wake, err)
+			}
+		}
+	}
+	if len(alerts) != 0 {
+		t.Errorf("10 quiet periodic wakes raised false alerts: %+v", alerts)
+	}
+	if tripped, reason := a.WatchdogTripped(); tripped {
+		t.Errorf("10 quiet periodic wakes halted session: %q", reason)
 	}
 }

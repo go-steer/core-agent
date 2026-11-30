@@ -15,6 +15,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -327,6 +328,9 @@ func TestDeleteFile_RemovesRegularFile(t *testing.T) {
 	if !strings.HasPrefix(res.Status, "deleted ") {
 		t.Errorf("status = %q, want 'deleted ...'", res.Status)
 	}
+	if !res.Progress {
+		t.Errorf("Progress = false on actual deletion, want true")
+	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Errorf("file should be gone, got err=%v", err)
 	}
@@ -342,6 +346,16 @@ func TestDeleteFile_MissingIsIdempotent(t *testing.T) {
 	}
 	if !strings.Contains(res.Status, "no-op") {
 		t.Errorf("status = %q, want a no-op message", res.Status)
+	}
+	if res.Progress {
+		t.Errorf("Progress = true on missing-file no-op, want false")
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal deleteFileResult: %v", err)
+	}
+	if strings.Contains(string(raw), `"progress"`) {
+		t.Errorf("missing-file deleteFileResult marshalled progress key: %s", raw)
 	}
 }
 

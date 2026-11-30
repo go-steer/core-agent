@@ -54,9 +54,28 @@ import (
 // turns and $1.29 / 46 turns) while they are still cheap — long before
 // the $5-$10 session ceiling. Hard turn-cutting (MaxCostUSD) defaults to
 // 0 (opt-in) so existing deployments are never unexpectedly halted.
+//
+// Scope & side-usage contract: SpendWithoutProgressSignal implements
+// SignalTurnObserver so each fresh operator/wake turn (Agent.Run) anchors
+// a new baseline, matching NoNewStateSignal and PlanChurnSignal. A quiet
+// monitoring daemon waking every N minutes to run 2-4 read-only checks
+// therefore never accumulates spend across independent wakes into a false
+// Warn or 3-cut session halt, while a single runaway wake/turn burning
+// dollars across many inner model calls without progress still trips.
+// SessionCostUSD includes side usage (delegated subagents, agentic
+// subtasks) rolled up into usage.Tracker.Totals(): subagent work that
+// returns a progress-marked result ("progress": true) or leads this agent
+// to write an artifact/alert/checkpoint resets the baseline; unproductive
+// delegated read loops count toward the turn's no-progress budget.
 const (
 	DefaultNoProgressWarnCostUSD = 0.50
 	DefaultNoProgressMinTurns    = 8
+
+	// spendEpsilonUSD absorbs IEEE-754 binary subtraction rounding at
+	// exact dollar thresholds with nonzero baselines (for example
+	// 0.30 - 0.20 = 0.09999999999999998 against a 0.10 limit) while
+	// still rejecting materially below-threshold spend (e.g. $0.0999).
+	spendEpsilonUSD = 1e-9
 )
 
 // SpendObservation carries cumulative session spend and billed model-turn
@@ -182,6 +201,18 @@ func (s *SpendWithoutProgressSignal) Reset() {
 	s.tripped = false
 }
 
+// ObserveTurnStart implements SignalTurnObserver. Anchors the progress
+// baseline to the most recently observed cumulative totals and re-arms both
+// stages at each turn/wake boundary so periodic read-only monitoring wakes
+// never accumulate spend across turns into a false alert or 3-cut halt
+// (#713, matching NoNewStateSignal and PlanChurnSignal).
+func (s *SpendWithoutProgressSignal) ObserveTurnStart() {
+	s.baselineCost = s.lastCost
+	s.baselineTurns = s.lastTurns
+	s.warned = false
+	s.tripped = false
+}
+
 // ObserveToolResult implements SignalResultObserver. Substantive progress
 // advances the cost/turn baseline to the most recently observed totals and
 // re-arms both warning and enforcement stages.
@@ -229,7 +260,7 @@ func (s *SpendWithoutProgressSignal) ObserveSpend(obs SpendObservation) *Alert {
 		return nil
 	}
 
-	if s.MaxCostUSD > 0 && deltaCost >= s.MaxCostUSD && !s.tripped {
+	if s.MaxCostUSD > 0 && deltaCost+spendEpsilonUSD >= s.MaxCostUSD && !s.tripped {
 		s.tripped = true
 		s.warned = true
 		return &Alert{
@@ -247,7 +278,7 @@ func (s *SpendWithoutProgressSignal) ObserveSpend(obs SpendObservation) *Alert {
 		}
 	}
 
-	if s.WarnCostUSD > 0 && deltaCost >= s.WarnCostUSD && !s.warned {
+	if s.WarnCostUSD > 0 && deltaCost+spendEpsilonUSD >= s.WarnCostUSD && !s.warned {
 		s.warned = true
 		return &Alert{
 			Signal:   s.Name(),

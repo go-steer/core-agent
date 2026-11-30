@@ -30,6 +30,16 @@ type serializeTestCtx struct {
 	ctx context.Context
 }
 
+type nilReturningToolCtx struct {
+	adkagent.Context
+}
+
+func (nilReturningToolCtx) WithAgentContext(context.Context) adkagent.Context { return nil }
+func (nilReturningToolCtx) WithAgentTimeout(time.Duration) (adkagent.Context, context.CancelFunc) {
+	return nil, nil
+}
+func (nilReturningToolCtx) WithContext(context.Context) adkagent.InvocationContext { return nil }
+
 func (c serializeTestCtx) Deadline() (time.Time, bool) { return c.ctx.Deadline() }
 func (c serializeTestCtx) Done() <-chan struct{}       { return c.ctx.Done() }
 func (c serializeTestCtx) Err() error                  { return c.ctx.Err() }
@@ -235,6 +245,12 @@ func TestWithoutMutationLock_PreventsChildUnlock(t *testing.T) {
 		name: "parent_mut",
 		run: func(ctx adkagent.Context, _ any) (map[string]any, error) {
 			childCtx := WithoutMutationLock(ctx)
+			if _, ok := childCtx.(adkagent.Context); !ok {
+				t.Errorf("WithoutMutationLock dropped adkagent.Context type-assertability: got %T", childCtx)
+			}
+			if _, ok := childCtx.(adkagent.InvocationContext); !ok {
+				t.Errorf("WithoutMutationLock dropped adkagent.InvocationContext type-assertability: got %T", childCtx)
+			}
 			if got := childCtx.Value(ctxKey{}); got != parentVal {
 				t.Errorf("WithoutMutationLock dropped unrelated value: got %v, want %v", got, parentVal)
 			}
@@ -243,6 +259,49 @@ func TestWithoutMutationLock_PreventsChildUnlock(t *testing.T) {
 			if mu.TryLock() {
 				mu.Unlock()
 				t.Fatal("child context unlocked parent's mutation lock despite WithoutMutationLock")
+			}
+			// Re-promoting ctx (which holds the live release hook) inside an ADK
+			// commonContext, masking it via WithoutMutationLock, and deriving via
+			// ADK's context-producing methods must never drop the mask (#1563).
+			promoted := adkagent.Promote(ctx)
+			maskedPromoted := WithoutMutationLock(promoted).(adkagent.Context)
+			derivedCancel, cancelFn := maskedPromoted.WithAgentCancel()
+			defer cancelFn()
+			derivedTimeout, timeoutFn := maskedPromoted.WithAgentTimeout(time.Second)
+			defer timeoutFn()
+			derivedBase := context.WithValue(promoted, ctxKey{}, "derived")
+			derived := []struct {
+				name string
+				ctx  context.Context
+			}{
+				{"WithAgentCancel", derivedCancel},
+				{"WithAgentTimeout", derivedTimeout},
+				{"WithDelta", maskedPromoted.WithDelta(nil)},
+				{"WithAgentContext", maskedPromoted.WithAgentContext(derivedBase)},
+				{"WithContext", maskedPromoted.WithContext(derivedBase)},
+				{"WithICDelta", maskedPromoted.WithICDelta(nil)},
+				{"InvocationContext.WithContext", maskedPromoted.WithContext(derivedBase).WithContext(derivedBase)},
+				{"InvocationContext.WithICDelta", maskedPromoted.WithICDelta(nil).WithICDelta(nil)},
+			}
+			for _, d := range derived {
+				ReleaseMutationLock(d.ctx)
+				if mu.TryLock() {
+					mu.Unlock()
+					t.Fatalf("%s dropped WithoutMutationLock mask and unlocked parent's mutation lock", d.name)
+				}
+			}
+			// Nil-returning context-producing methods (such as ADK's
+			// toolContextWrapper.WithAgentContext / WithAgentTimeout / WithContext)
+			// must stay nil rather than returning a non-nil wrapper around nil.
+			maskedNil := WithoutMutationLock(nilReturningToolCtx{}).(adkagent.Context)
+			if got := maskedNil.WithAgentContext(context.Background()); got != nil {
+				t.Errorf("maskedNil.WithAgentContext = %v, want nil", got)
+			}
+			if got, _ := maskedNil.WithAgentTimeout(time.Second); got != nil {
+				t.Errorf("maskedNil.WithAgentTimeout = %v, want nil", got)
+			}
+			if got := maskedNil.WithContext(context.Background()); got != nil {
+				t.Errorf("maskedNil.WithContext = %v, want nil", got)
 			}
 			// Original context still releases the lock cleanly.
 			ReleaseMutationLock(ctx)

@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 	coretools "github.com/go-steer/core-agent/v3/pkg/tools"
@@ -182,6 +183,9 @@ func sanitizeWorktreeName(name string) string {
 //     field is optional, so an empty one means "unknown surface", and
 //     unknown resolves the fail-safe way.
 func spawnWritesSharedFilesystem(rs resolvedSpawn) bool {
+	if rs.subagentMode == agent.SubagentModeSingleTurn {
+		return false
+	}
 	if coretools.AnyWritesSharedFilesystem(rs.tools) {
 		return true
 	}
@@ -202,14 +206,19 @@ func spawnWritesSharedFilesystem(rs resolvedSpawn) bool {
 	return false
 }
 
-// spawnHasInProcessSpawner reports whether rs grants the in-process
-// spawn_agent tool. A child holding spawn_agent is not itself a
-// filesystem writer (so runningWriterLocked does not count it and it
-// may still spawn a writer grandchild under "refuse"), but under any
-// non-worktree policy a waiting parent must keep holding its mutation
-// lock because the child can launch a writer grandchild into the
-// parent's shared working tree (#1563).
+// spawnHasInProcessSpawner reports whether rs's effective tool grant
+// includes the in-process spawn_agent tool. A child holding spawn_agent
+// is not itself a filesystem writer (so runningWriterLocked does not
+// count it and it may still spawn a writer grandchild under "refuse"),
+// but under any non-worktree policy a waiting parent must keep holding
+// its mutation lock because the child can launch a writer grandchild
+// into the parent's shared working tree (#1563). Single-turn templates
+// receive no tools at all (buildSpawnTools discards baseTools), so they
+// cannot invoke spawn_agent.
 func spawnHasInProcessSpawner(rs resolvedSpawn) bool {
+	if rs.subagentMode == agent.SubagentModeSingleTurn {
+		return false
+	}
 	for _, t := range rs.tools {
 		if t != nil && t.Name() == SpawnAgentToolName {
 			return true

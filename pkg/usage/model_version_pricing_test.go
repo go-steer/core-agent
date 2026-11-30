@@ -215,12 +215,25 @@ func TestTurnTap_CapturesModelVersionAndResetsBetweenTurns(t *testing.T) {
 	if _, ok := tap.Commit(eventBare(true)); ok {
 		t.Fatal("zero-token Commit = true, want false")
 	}
+	// Turn 3: token-bearing event with neither ModelVersion nor CustomMetadata
+	// must observe an empty ModelVersion (proving the zero-token Commit cleared "stale-model").
 	ev3 := eventWithUsage(400, 50, true)
-	ev3.CustomMetadata = map[string]any{ModelVersionMetadataKey: "gemini-4-hydrogen"}
 	tap.Observe(ev3)
 	u3, ok := tap.Commit(ev3)
-	if !ok || u3.ModelVersion != "gemini-4-hydrogen" {
-		t.Errorf("turn 3 = (%+v, %v), want ModelVersion=gemini-4-hydrogen from CustomMetadata", u3, ok)
+	if !ok {
+		t.Fatal("turn 3 Commit = false, want true")
+	}
+	if u3.ModelVersion != "" {
+		t.Errorf("turn 3 ModelVersion = %q, want empty after zero-token Commit reset", u3.ModelVersion)
+	}
+
+	// Turn 4: CustomMetadata[ModelVersionMetadataKey] is captured independently.
+	ev4 := eventWithUsage(400, 50, true)
+	ev4.CustomMetadata = map[string]any{ModelVersionMetadataKey: "gemini-4-hydrogen"}
+	tap.Observe(ev4)
+	u4, ok := tap.Commit(ev4)
+	if !ok || u4.ModelVersion != "gemini-4-hydrogen" {
+		t.Errorf("turn 4 = (%+v, %v), want ModelVersion=gemini-4-hydrogen from CustomMetadata", u4, ok)
 	}
 }
 
@@ -840,6 +853,212 @@ func TestRebuildTrackerFromEvents_PreservesCallerPinnedRateOnDatedSnapshot(t *te
 		wantOpus45 := PriceFor("claude-opus-4-5-20251101", nil).CostUSD(inTok, outTok)
 		if got := trMinor.Totals().CostUSD; !almostEqualUSD(got, wantOpus45) {
 			t.Errorf("dated minor release CostUSD = %.6f, want opus45 %.6f", got, wantOpus45)
+		}
+	})
+}
+
+func TestResolvePricingRefreshed_NonZeroCacheOrLongContextDoesNotOptOut(t *testing.T) {
+	// Not parallel: clears process-wide globalCatalog.
+	SetCatalog(nil)
+	t.Cleanup(func() { SetCatalog(nil) })
+
+	carbon := PriceFor("gemini-4-carbon", nil)
+	if carbon.Unpriced {
+		t.Fatalf("expected builtin rate for gemini-4-carbon, got %+v", carbon)
+	}
+
+	// Each non-base rate field alone must keep Pricing.IsZero() unchanged
+	// while NOT triggering ResolvePricingRefreshed's all-zero opt-out.
+	cases := []struct {
+		name     string
+		fallback Pricing
+	}{
+		{"cached_read_only", Pricing{CachedInputPerMTok: 0.30}},
+		{"cache_write_only", Pricing{CacheCreationInputPerMTok: 1.50}},
+		{"cache_write_1h_only", Pricing{CacheCreation1hInputPerMTok: 2.50}},
+		{"long_context_only", Pricing{LongContext: &pricing.LongContext{ThresholdTokens: 200_000, InputPerMTok: 4.0}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.fallback.IsZero() {
+				t.Fatalf("Pricing.IsZero() = false for %s, want unchanged true", tc.name)
+			}
+			// Distinct served model resolves builtin rate rather than opting out.
+			m, p := ResolvePricingRefreshed("gemini-4-carbon", "custom-alias", tc.fallback)
+			if m != "gemini-4-carbon" || p.InputPerMTok != carbon.InputPerMTok {
+				t.Errorf("ResolvePricingRefreshed(distinct) = (%q, %+v), want gemini-4-carbon (%v)", m, p, carbon.InputPerMTok)
+			}
+			// Versioned snapshot keeps caller's fallback rate attributed to served.
+			m, p = ResolvePricingRefreshed("custom-alias-20260205", "custom-alias", tc.fallback)
+			if m != "custom-alias-20260205" || !samePricingRates(p, tc.fallback) {
+				t.Errorf("ResolvePricingRefreshed(versioned) = (%q, %+v), want custom-alias-20260205 with fallback %+v", m, p, tc.fallback)
+			}
+		})
+	}
+
+	// All-zero !Unpriced fallback still opts out cleanly.
+	m, p := ResolvePricingRefreshed("gemini-4-carbon", "custom-alias", Pricing{})
+	if m != "custom-alias" || !hasZeroRates(p) || p.Unpriced {
+		t.Errorf("all-zero opt-out = (%q, %+v), want (custom-alias, zero !Unpriced)", m, p)
+	}
+}
+
+func TestIsVersionedVariant_HyphenatedDateCalendarValidation(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		served    string
+		requested string
+		want      bool
+	}{
+		// Valid Gregorian YYYY-MM-DD (including leap years).
+		{"gpt-5-2025-08-07", "gpt-5", true},
+		{"gpt-5-2024-02-29", "gpt-5", true},
+		{"gpt-5-2000-02-29", "gpt-5", true},
+		{"gpt-5-2025-02-28", "gpt-5", true},
+		{"gpt-5-2025-04-30", "gpt-5", true},
+		// Invalid Gregorian YYYY-MM-DD.
+		{"gpt-5-2025-02-29", "gpt-5", false},
+		{"gpt-5-1900-02-29", "gpt-5", false},
+		{"gpt-5-2025-04-31", "gpt-5", false},
+		{"gpt-5-2025-06-31", "gpt-5", false},
+		{"gpt-5-2025-09-31", "gpt-5", false},
+		{"gpt-5-2025-11-31", "gpt-5", false},
+		{"gpt-5-2025-02-30", "gpt-5", false},
+		{"gpt-5-2025-01-00", "gpt-5", false},
+		// Year-less MM-DD: 02-29 allowed explicitly; impossible dates rejected.
+		{"gemini-2.5-pro-02-29", "gemini-2.5-pro", true},
+		{"gemini-2.5-pro-05-06", "gemini-2.5-pro", true},
+		{"gemini-2.5-pro-02-30", "gemini-2.5-pro", false},
+		{"gemini-2.5-pro-04-31", "gemini-2.5-pro", false},
+		{"gemini-2.5-pro-01-00", "gemini-2.5-pro", false},
+		// YYYY-MM and MM-YYYY unchanged.
+		{"gpt-5-2025-08", "gpt-5", true},
+		{"gpt-5-08-2025", "gpt-5", true},
+	}
+	for _, tc := range cases {
+		if got := IsVersionedVariant(tc.served, tc.requested); got != tc.want {
+			t.Errorf("IsVersionedVariant(%q, %q) = %v, want %v", tc.served, tc.requested, got, tc.want)
+		}
+	}
+}
+
+func TestRebuildTrackerFromEvents_FreeAliasOverrideAndLongContextValueCompare(t *testing.T) {
+	// Not parallel: clears/restores process-wide globalCatalog.
+	SetCatalog(nil)
+	t.Cleanup(func() { SetCatalog(nil) })
+
+	const (
+		requested = "claude-opus-4-6"
+		served    = "claude-opus-4-6-20260205"
+		inTok     = 300_000 // above 200K long-context threshold
+		outTok    = 10_000
+	)
+
+	// 1. Explicit $0 free alias rate from pricingFor(requested) must be preserved
+	// on a versioned served snapshot rather than falling back to builtin rates.
+	t.Run("explicit free alias override preserved", func(t *testing.T) {
+		SetCatalog(nil)
+		tr := NewTracker()
+		ev := mkEvent(inTok, outTok, false, served)
+		ev.ID = "ev-free"
+		err := RebuildTrackerFromEvents(t.Context(), tr, seqFromEvents([]*session.Event{ev}), requested,
+			func(m string) Pricing {
+				if m == requested {
+					return Pricing{InputPerMTok: 0, OutputPerMTok: 0, Unpriced: false}
+				}
+				return PriceFor(m, nil)
+			})
+		if err != nil {
+			t.Fatalf("RebuildTrackerFromEvents: %v", err)
+		}
+		turns := tr.All()
+		if len(turns) != 1 || turns[0].Model != served || turns[0].RequestedModel != requested || turns[0].CostUSD != 0 || turns[0].Unpriced {
+			t.Fatalf("turn = %+v, want Model=%q Requested=%q CostUSD=0 Unpriced=false", turns, served, requested)
+		}
+	})
+
+	// 2. nil pricingFor callback still defaults to $0 (and is not hijacked by globalCatalog).
+	t.Run("nil pricingFor stays zero", func(t *testing.T) {
+		cat, err := NewCatalogFromConfig(&config.Config{
+			Model: config.ModelConfig{Name: requested, Pricing: config.PricingMap{
+				requested: {InputPerMTok: 99, OutputPerMTok: 199},
+			}},
+		}, "", "")
+		if err != nil {
+			t.Fatalf("NewCatalogFromConfig: %v", err)
+		}
+		SetCatalog(cat)
+		defer SetCatalog(nil)
+
+		tr := NewTracker()
+		ev := mkEvent(inTok, outTok, false, served)
+		ev.ID = "ev-nil-cb"
+		if err := RebuildTrackerFromEvents(t.Context(), tr, seqFromEvents([]*session.Event{ev}), requested, nil); err != nil {
+			t.Fatalf("RebuildTrackerFromEvents(nil): %v", err)
+		}
+		if got := tr.Totals().CostUSD; got != 0 {
+			t.Errorf("nil pricingFor CostUSD = %.6f, want 0", got)
+		}
+	})
+
+	// 3. samePricingRates compares LongContext by value (threshold + rates), not pointer identity.
+	t.Run("long context compared by value", func(t *testing.T) {
+		SetCatalog(nil)
+		base := PriceFor(served, nil)
+		lcA := &pricing.LongContext{ThresholdTokens: 200_000, InputPerMTok: 10, OutputPerMTok: 30}
+		lcSameVal := &pricing.LongContext{ThresholdTokens: 200_000, InputPerMTok: 10, OutputPerMTok: 30}
+		lcDiffRate := &pricing.LongContext{ThresholdTokens: 200_000, InputPerMTok: 50, OutputPerMTok: 100}
+		lcDiffThresh := &pricing.LongContext{ThresholdTokens: 100_000, InputPerMTok: 10, OutputPerMTok: 30}
+
+		pA := base
+		pA.LongContext = lcA
+		pSame := base
+		pSame.LongContext = lcSameVal
+		pDiffRate := base
+		pDiffRate.LongContext = lcDiffRate
+		pDiffThresh := base
+		pDiffThresh.LongContext = lcDiffThresh
+
+		if !samePricingRates(pA, pSame) {
+			t.Error("samePricingRates = false for distinct LongContext pointers with identical values, want true")
+		}
+		if samePricingRates(pA, pDiffRate) {
+			t.Error("samePricingRates = true for differing LongContext rates, want false")
+		}
+		if samePricingRates(pA, pDiffThresh) {
+			t.Error("samePricingRates = true for differing LongContext thresholds, want false")
+		}
+		pNilLC := base
+		pNilLC.LongContext = nil
+		if samePricingRates(pA, pNilLC) {
+			t.Error("samePricingRates = true when one LongContext is nil and the other is non-nil, want false")
+		}
+
+		// End-to-end rebuild: a LongContext-only override on requested must beat
+		// builtin's served snapshot rates for a >200K prompt turn.
+		reqWithLCOverride := PriceFor(requested, nil)
+		reqWithLCOverride.LongContext = &pricing.LongContext{
+			ThresholdTokens: 200_000,
+			InputPerMTok:    75,
+			OutputPerMTok:   150,
+		}
+		wantCost := reqWithLCOverride.CostUSD(inTok, outTok)
+
+		tr := NewTracker()
+		ev := mkEvent(inTok, outTok, false, served)
+		ev.ID = "ev-lc"
+		err := RebuildTrackerFromEvents(t.Context(), tr, seqFromEvents([]*session.Event{ev}), requested,
+			func(m string) Pricing {
+				if m == requested {
+					return reqWithLCOverride
+				}
+				return PriceFor(m, nil)
+			})
+		if err != nil {
+			t.Fatalf("RebuildTrackerFromEvents(lc): %v", err)
+		}
+		if got := tr.Totals().CostUSD; !almostEqualUSD(got, wantCost) {
+			t.Errorf("LongContext override CostUSD = %.6f, want %.6f", got, wantCost)
 		}
 	})
 }

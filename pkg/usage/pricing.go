@@ -314,9 +314,12 @@ func PriceForRefreshed(modelID string, fallback Pricing) Pricing {
 //     (served, pServed) so an unpriced served ID is preserved rather
 //     than dropped.
 //
-// Both live billing sites and RebuildTrackerFromEvents route through
-// ResolvePricing so live spend and event-stream replay agree on both
-// cost and model attribution.
+// RebuildTrackerFromEvents routes custom single-model pricing callbacks
+// through ResolvePricing, while catalog-backed live billing sites and
+// RebuildTrackerFromEventsWithResolver use the layer-aware siblings
+// ResolvePricingFor, ResolvePricingOn, ResolvePricingOnCatalog, and
+// ResolvePricingRefreshed so live spend and event-stream replay agree
+// on both cost and model attribution.
 func ResolvePricing(served, requested string, lookup func(model string) Pricing) (billedModel string, price Pricing) {
 	served = strings.TrimSpace(served)
 	requested = strings.TrimSpace(requested)
@@ -412,6 +415,11 @@ func isRevisionSuffix(s string) bool {
 //   - "YYYY-MM"    (4-2 digits, e.g. "2025-08")
 //   - "MM-YYYY"    (2-4 digits, e.g. "08-2025")
 //
+// Day-of-month is validated against the Gregorian calendar (including
+// leap-year rules for "YYYY-MM-DD"). Year-less "MM-DD" allows "02-29"
+// because the year is unspecified while still rejecting impossible
+// month/day pairs such as "02-30" or "04-31".
+//
 // Strict segment lengths reject minor-release-plus-date suffixes such
 // as "5-20251101" ("claude-opus-4" vs "claude-opus-4-5-20251101") or
 // "10-20260205".
@@ -424,11 +432,18 @@ func isHyphenatedDate(s string) bool {
 	}
 	switch len(parts) {
 	case 3:
-		return len(parts[0]) == 4 && isMonth(parts[1]) && isDay(parts[2])
+		if len(parts[0]) != 4 || !isMonth(parts[1]) || len(parts[2]) != 2 {
+			return false
+		}
+		return isDayOfMonth(parseASCIIDigits(parts[0]), parseASCIIDigits(parts[1]), parseASCIIDigits(parts[2]))
 	case 2:
 		a, b := parts[0], parts[1]
-		return (isMonth(a) && isDay(b)) ||
-			(len(a) == 4 && isMonth(b)) ||
+		if isMonth(a) && len(b) == 2 {
+			// Year-less MM-DD: evaluate against a leap year (2024) so
+			// 02-29 is accepted while 02-30 and 04-31 are rejected.
+			return isDayOfMonth(2024, parseASCIIDigits(a), parseASCIIDigits(b))
+		}
+		return (len(a) == 4 && isMonth(b)) ||
 			(isMonth(a) && len(b) == 4)
 	default:
 		return false
@@ -436,7 +451,37 @@ func isHyphenatedDate(s string) bool {
 }
 
 func isMonth(s string) bool { return len(s) == 2 && s >= "01" && s <= "12" }
-func isDay(s string) bool   { return len(s) == 2 && s >= "01" && s <= "31" }
+
+func parseASCIIDigits(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		n = n*10 + int(s[i]-'0')
+	}
+	return n
+}
+
+func isLeapYear(year int) bool {
+	return (year%4 == 0 && year%100 != 0) || year%400 == 0
+}
+
+func isDayOfMonth(year, month, day int) bool {
+	if day < 1 {
+		return false
+	}
+	switch month {
+	case 1, 3, 5, 7, 8, 10, 12:
+		return day <= 31
+	case 4, 6, 9, 11:
+		return day <= 30
+	case 2:
+		if isLeapYear(year) {
+			return day <= 29
+		}
+		return day <= 28
+	default:
+		return false
+	}
+}
 
 // operatorSourceRank returns a positive rank (lower = higher
 // precedence) for operator-authored pricing layers, and 0 for
@@ -543,8 +588,8 @@ func ResolvePricingOnCatalog(c *pricing.Catalog, backend, served, requested stri
 // (#930, #1548).
 //
 // When no process catalog is installed:
-//   - deliberately unconfigured zero pricing (IsZero && !Unpriced) stays
-//     zero rather than opting into builtin billing;
+//   - deliberately unconfigured zero pricing (all rate fields zero and
+//     !Unpriced) stays zero rather than opting into builtin billing;
 //   - when served is a dated/versioned snapshot of requested
 //     (IsVersionedVariant) and fallback is priced (!Unpriced), the
 //     caller's pinned fallback rate is preserved (attributed to served)
@@ -565,7 +610,7 @@ func ResolvePricingRefreshed(served, requested string, fallback Pricing) (billed
 		return resolveCatalogPricing(c, backend, served, requested)
 	}
 	if served != "" && served != requested {
-		if fallback.IsZero() && !fallback.Unpriced {
+		if hasZeroRates(fallback) && !fallback.Unpriced {
 			if requested == "" {
 				return served, Pricing{Unpriced: true, Backend: fallback.Backend}
 			}
@@ -590,6 +635,29 @@ func ResolvePricingRefreshed(served, requested string, fallback Pricing) (billed
 		return "", Pricing{Unpriced: true, Backend: fallback.Backend}
 	}
 	return model, fallback
+}
+
+// hasZeroRates reports whether every rate field on p (including cache
+// read/write/1h rates and LongContext rates) is zero. Unlike
+// Pricing.IsZero, which keeps its historical InputPerMTok/OutputPerMTok
+// contract, this distinguishes a cache-only or long-context-only rate
+// from an unconfigured zero Pricing.
+func hasZeroRates(p Pricing) bool {
+	if p.InputPerMTok != 0 ||
+		p.CachedInputPerMTok != 0 ||
+		p.CacheCreationInputPerMTok != 0 ||
+		p.CacheCreation1hInputPerMTok != 0 ||
+		p.OutputPerMTok != 0 {
+		return false
+	}
+	if lc := p.LongContext; lc != nil {
+		return lc.InputPerMTok == 0 &&
+			lc.CachedInputPerMTok == 0 &&
+			lc.CacheCreationInputPerMTok == 0 &&
+			lc.CacheCreation1hInputPerMTok == 0 &&
+			lc.OutputPerMTok == 0
+	}
+	return true
 }
 
 // ratesToPricing projects pkg/pricing.Rates into the public

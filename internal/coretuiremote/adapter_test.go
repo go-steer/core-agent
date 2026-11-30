@@ -949,3 +949,133 @@ func TestParseSubagentSpec(t *testing.T) {
 		t.Error("expected error on empty args")
 	}
 }
+
+// TestAdapter_BranchedEventsDoNotClobberLastTurn pins #1203 across both
+// streaming loops (Run and Events): a non-partial event carrying a non-empty
+// Branch (background or delegated subagent sharing the session log) must not
+// overwrite a.lastTurn, keeping LastTurn() and ContextWindowUsed() anchored on
+// the parent conversation.
+func TestAdapter_BranchedEventsDoNotClobberLastTurn(t *testing.T) {
+	t.Parallel()
+
+	makeFrames := func() []attach.Frame {
+		now := time.Now()
+		return []attach.Frame{
+			{Seq: 1, Event: &session.Event{
+				Author:    "model",
+				Branch:    "",
+				Timestamp: now,
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{Parts: []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{Name: "spawn_agent", Args: map[string]any{"agent": "worker"}},
+					}}},
+					UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+						PromptTokenCount:     40_000,
+						CandidatesTokenCount: 300,
+					},
+					Partial: false,
+				},
+			}},
+			{Seq: 2, Event: &session.Event{
+				Author:    "worker",
+				Branch:    "bg.worker",
+				Timestamp: now,
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{Parts: []*genai.Part{{Text: "child finished"}}},
+					CustomMetadata: map[string]any{
+						"usage": map[string]any{
+							"input_tokens":  float64(180_000),
+							"output_tokens": float64(900),
+							"cost_usd":      float64(0.42),
+							"model":         "claude-haiku-4-5",
+						},
+					},
+					Partial:      false,
+					TurnComplete: true,
+				},
+			}},
+			{Seq: 3, Event: &session.Event{
+				Author:    "model",
+				Branch:    "",
+				Timestamp: now,
+				LLMResponse: model.LLMResponse{
+					Content:      &genai.Content{Parts: []*genai.Part{{Text: "all done"}}},
+					Partial:      false,
+					TurnComplete: true,
+				},
+			}},
+		}
+	}
+
+	t.Run("Run", func(t *testing.T) {
+		t.Parallel()
+		fs := startFakeServer(t)
+		fs.streamFrames = makeFrames()
+
+		parsed, _ := attachclient.ParseURL(fs.URL + "/sessions/s1")
+		client := attachclient.New(parsed, "", 0)
+		a := New(client, "/sessions/s1")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var events []coretui.Event
+		for ev, err := range a.Run(ctx, "go") {
+			if err != nil {
+				t.Fatalf("Run error: %v", err)
+			}
+			events = append(events, ev)
+		}
+		// Must not terminate early on the branched child's TurnComplete=true frame.
+		if len(events) != 3 {
+			t.Fatalf("Run yielded %d events, want 3 (parent call + branched child + parent final): %+v", len(events), events)
+		}
+		if events[1].Usage != nil || events[1].CostUSD != 0 || events[1].Model != "" {
+			t.Errorf("Run: branched event carried usage/cost/model (%+v, $%v, %q), want stripped so core-tui footer stays on parent",
+				events[1].Usage, events[1].CostUSD, events[1].Model)
+		}
+		last, _ := a.LastTurn()
+		if last.InputTokens != 40_000 || last.OutputTokens != 300 {
+			t.Errorf("Run: LastTurn = %+v, want parent turn (40000/300)", last)
+		}
+		if got := a.ContextWindowUsed(); got != 40_000 {
+			t.Errorf("Run: ContextWindowUsed = %d, want parent's 40000", got)
+		}
+	})
+
+	t.Run("Events", func(t *testing.T) {
+		t.Parallel()
+		fs := startFakeServer(t)
+		fs.streamFrames = makeFrames()
+
+		parsed, _ := attachclient.ParseURL(fs.URL + "/sessions/s1")
+		client := attachclient.New(parsed, "", 0)
+		a := New(client, "/sessions/s1")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var events []coretui.Event
+		for ev, err := range a.Events(ctx) {
+			if err != nil {
+				t.Fatalf("Events error: %v", err)
+			}
+			events = append(events, ev)
+			if len(events) == 3 {
+				cancel()
+			}
+		}
+		if len(events) != 3 {
+			t.Fatalf("Events yielded %d events, want 3", len(events))
+		}
+		if events[1].Usage != nil || events[1].CostUSD != 0 || events[1].Model != "" {
+			t.Errorf("Events: branched event carried usage/cost/model (%+v, $%v, %q), want stripped so core-tui footer stays on parent",
+				events[1].Usage, events[1].CostUSD, events[1].Model)
+		}
+		last, _ := a.LastTurn()
+		if last.InputTokens != 40_000 || last.OutputTokens != 300 {
+			t.Errorf("Events: LastTurn = %+v, want parent turn (40000/300)", last)
+		}
+		if got := a.ContextWindowUsed(); got != 40_000 {
+			t.Errorf("Events: ContextWindowUsed = %d, want parent's 40000", got)
+		}
+	})
+}

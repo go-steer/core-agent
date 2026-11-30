@@ -1,0 +1,1 @@
+- **Fix side-usage, served-model pricing, and background lock/alert edge cases.** Keep remote `lastTurn` on root events, tag `[side]` in `/usage`, preserve side-pricing backends and free/cache-only rates, and serialize alert reclaim. ([#1203](https://github.com/go-steer/core-agent/issues/1203))

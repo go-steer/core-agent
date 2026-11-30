@@ -19,6 +19,7 @@ import (
 	"iter"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -517,6 +518,7 @@ func TestSpawn_BackgroundSubagentDuringActiveParentTurnSettlesPreflightExplicitl
 	}
 	defer mgr.Close()
 
+	var bg1Done atomic.Bool
 	// Tool executes during parent's active turn, so tctx carries parent's
 	// turnPreflight() check (and spawn.go propagates it via contextWithoutCancel).
 	spawnAndWait, err := functiontool.New(
@@ -535,6 +537,7 @@ func TestSpawn_BackgroundSubagentDuringActiveParentTurnSettlesPreflightExplicitl
 			}
 			select {
 			case <-h.Done():
+				bg1Done.Store(true)
 			case <-time.After(5 * time.Second):
 				t.Error("bg-1 did not finish")
 			}
@@ -564,6 +567,9 @@ func TestSpawn_BackgroundSubagentDuringActiveParentTurnSettlesPreflightExplicitl
 		if runErr != nil {
 			t.Fatalf("parent.Run failed (bg reservation not retired atomically on recordTurnUsage): %v", runErr)
 		}
+	}
+	if !bg1Done.Load() {
+		t.Fatal("bg-1 did not finish before parent.Run returned")
 	}
 	if bg2Err != nil {
 		t.Fatalf("bg-2 spawn failed: %v", bg2Err)

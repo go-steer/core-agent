@@ -386,7 +386,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 	// transport, so it's cheap); for a template it calls the declarative
 	// builder's factory (same provider.Model underneath). Done after the
 	// reservation so a Stop during its I/O cancels cleanly (#366).
-	subModel, err := rs.buildModel(ctx)
+	subModel, err := rs.buildModel(coretools.WithoutMutationLock(ctx))
 	if err != nil {
 		// Undo the reservation since the goroutine never launches, and
 		// release the goroutine context we registered up front (#366).

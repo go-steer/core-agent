@@ -588,6 +588,31 @@ func resolveAutonomousPricing(a *agent.Agent, fallback usage.Pricing, served, re
 // trackers, each receives its respective append and CostUSD is returned
 // once so RunResult.CostUSD and WithMaxCost never double-count. Both
 // arms resolve served-first pricing on the configured backend (#1548).
+func hasAnyPricingRate(p usage.Pricing) bool {
+	if p.InputPerMTok != 0 ||
+		p.CachedInputPerMTok != 0 ||
+		p.CacheCreationInputPerMTok != 0 ||
+		p.CacheCreation1hInputPerMTok != 0 ||
+		p.OutputPerMTok != 0 {
+		return true
+	}
+	if lc := p.LongContext; lc != nil {
+		return lc.InputPerMTok != 0 ||
+			lc.CachedInputPerMTok != 0 ||
+			lc.CacheCreationInputPerMTok != 0 ||
+			lc.CacheCreation1hInputPerMTok != 0 ||
+			lc.OutputPerMTok != 0
+	}
+	return false
+}
+
+func mergeFallbackPricing(primary, fallback usage.Pricing) usage.Pricing {
+	if !hasAnyPricingRate(primary) && !primary.Unpriced && primary.Backend == "" {
+		return fallback
+	}
+	return primary
+}
+
 func recordTurnUsage(a *agent.Agent, cfg *autoConfig, sideSettler *agent.SideUsageSettler, modelName string, turnUsage usage.TurnUsage) float64 {
 	turnUsage.RequestedModel = modelName
 	var (
@@ -595,20 +620,14 @@ func recordTurnUsage(a *agent.Agent, cfg *autoConfig, sideSettler *agent.SideUsa
 		billed bool
 	)
 	if cfg.tracker != nil {
-		base := cfg.pricing
-		if base.IsZero() && !base.Unpriced {
-			base = cfg.sidePricing
-		}
+		base := mergeFallbackPricing(cfg.pricing, cfg.sidePricing)
 		billedModel, rate := resolveAutonomousPricing(a, base, turnUsage.ModelVersion, modelName)
 		rec := cfg.tracker.AppendUsage(billedModel, turnUsage, rate)
 		cost = rec.CostUSD
 		billed = true
 	}
 	if cfg.sideTracker != nil && cfg.sideTracker != cfg.tracker {
-		base := cfg.sidePricing
-		if base.IsZero() && !base.Unpriced {
-			base = cfg.pricing
-		}
+		base := mergeFallbackPricing(cfg.sidePricing, cfg.pricing)
 		billedModel, rate := resolveAutonomousPricing(a, base, turnUsage.ModelVersion, modelName)
 		rec := sideSettler.AppendSideUsage(cfg.sideTracker, billedModel, turnUsage, rate)
 		if !billed {
@@ -617,18 +636,17 @@ func recordTurnUsage(a *agent.Agent, cfg *autoConfig, sideSettler *agent.SideUsa
 		}
 	}
 	if !billed {
-		base := cfg.pricing
-		if base.IsZero() && !base.Unpriced {
-			base = cfg.sidePricing
-		}
+		base := mergeFallbackPricing(cfg.pricing, cfg.sidePricing)
 		// Same pricing function the tracker applies, so a cache-warming
-		// turn costs the same whether or not a tracker happens to be
-		// wired. Checking base (not rate) preserves the "caller wired no
-		// pricing" signal when WithPricing was omitted (zero Pricing with
-		// Unpriced==false), while still billing when WithPricing was
-		// supplied for an unpriced requested alias (Unpriced==true) whose
-		// served ModelVersion resolved to a priced model (#1548).
-		if !base.IsZero() || base.Unpriced {
+		// or cache-only-priced turn costs the same whether or not a
+		// tracker happens to be wired. Checking any rate field /
+		// Unpriced / Backend preserves the "caller wired no pricing"
+		// signal when WithPricing was omitted (or zero Pricing{}), while
+		// still billing cache-only rates, LongContext-only rates,
+		// explicit backend-scoped catalog lookups, and unpriced
+		// requested aliases whose served ModelVersion resolved to a
+		// priced model (#1548).
+		if hasAnyPricingRate(base) || base.Unpriced || base.Backend != "" {
 			_, rate := resolveAutonomousPricing(a, base, turnUsage.ModelVersion, modelName)
 			cost = rate.CostUSDForTurn(turnUsage)
 		}

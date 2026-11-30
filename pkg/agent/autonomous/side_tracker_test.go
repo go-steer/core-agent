@@ -255,3 +255,138 @@ func TestRunAutonomous_WithSideTrackerPreservesChildBackendPricing(t *testing.T)
 		t.Errorf("parentTr turns = %+v, want 1 Side turn on Backend=house-b", turns)
 	}
 }
+
+// TestRunAutonomous_SidePricingPreservesBackendWhenRatesZero proves that a
+// zero-rate sidePricing carrying an explicit Backend (e.g.
+// Pricing{Backend: "house-b"}) keeps that backend after falling back to an
+// empty cfg.pricing instead of dropping it and falling back to the agent's
+// BillingBackend (#1203, #1548).
+func TestRunAutonomous_SidePricingPreservesBackendWhenRatesZero(t *testing.T) {
+	t.Parallel()
+	cfg := &config.Config{
+		Model: config.ModelConfig{Provider: "house-a"},
+		Providers: []profile.Profile{
+			{
+				Name: "house-a", Extends: "vllm", BaseURL: "http://10.0.0.2:8000/v1",
+				Models: []profile.Model{{ID: "shared-model", Rates: &profile.Rates{InputPerMTok: 1, OutputPerMTok: 2}}},
+			},
+			{
+				Name: "house-b", Extends: "vllm", BaseURL: "http://10.0.0.3:8000/v1",
+				Models: []profile.Model{{ID: "shared-model", Rates: &profile.Rates{InputPerMTok: 5, OutputPerMTok: 10}}},
+			},
+		},
+	}
+	cat, err := pricing.NewCatalog(pricing.Options{Declared: usage.DeclaredRates(cfg)})
+	if err != nil {
+		t.Fatalf("NewCatalog: %v", err)
+	}
+
+	parentTr := usage.NewTracker()
+	llm := &versionedStubLLM{
+		requested: "shared-model",
+		served:    []string{"shared-model"},
+		inTok:     1_000_000,
+	}
+	build := func(extras []tool.Tool) (*agent.Agent, error) {
+		return agent.New(llm,
+			agent.WithMode(agent.ModeAutonomous),
+			agent.WithTools(extras),
+			agent.WithBillingBackend("house-a"),
+			agent.WithPricingCatalog(cat),
+		)
+	}
+	res, err := Run(context.Background(), build, "work",
+		WithMaxTurns(1),
+		WithSideTracker(parentTr, usage.Pricing{Backend: "house-b"}),
+	)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if math.Abs(res.CostUSD-5.0) > 1e-9 || math.Abs(parentTr.Totals().CostUSD-5.0) > 1e-9 {
+		t.Errorf("billed cost: RunResult=%.4f parentTr=%.4f, want 5.0000 (house-b rate)", res.CostUSD, parentTr.Totals().CostUSD)
+	}
+	if turns := parentTr.All(); len(turns) != 1 || !turns[0].Side || turns[0].Backend != "house-b" {
+		t.Errorf("parentTr turns = %+v, want 1 Side turn on Backend=house-b", turns)
+	}
+
+	// Also verify paired WithTracker(ownTr, houseARate) + WithSideTracker(parentTr, Pricing{Backend: "house-b"})
+	// keeps each tracker on its own backend rather than clobbering house-b with house-a.
+	houseARate := usage.PriceOnCatalog(cat, "house-a", "shared-model")
+	ownTr := usage.NewTracker()
+	parentTr2 := usage.NewTracker()
+	llm2 := &versionedStubLLM{
+		requested: "shared-model",
+		served:    []string{"shared-model"},
+		inTok:     1_000_000,
+	}
+	build2 := func(extras []tool.Tool) (*agent.Agent, error) {
+		return agent.New(llm2,
+			agent.WithMode(agent.ModeAutonomous),
+			agent.WithTools(extras),
+			agent.WithBillingBackend("house-a"),
+			agent.WithPricingCatalog(cat),
+		)
+	}
+	if _, err := Run(context.Background(), build2, "work",
+		WithMaxTurns(1),
+		WithTracker(ownTr, houseARate),
+		WithSideTracker(parentTr2, usage.Pricing{Backend: "house-b"}),
+	); err != nil {
+		t.Fatalf("Run(paired): %v", err)
+	}
+	if math.Abs(ownTr.Totals().CostUSD-1.0) > 1e-9 {
+		t.Errorf("ownTr CostUSD = %.4f, want 1.0000 (house-a)", ownTr.Totals().CostUSD)
+	}
+	if math.Abs(parentTr2.Totals().CostUSD-5.0) > 1e-9 {
+		t.Errorf("parentTr2 CostUSD = %.4f, want 5.0000 (house-b preserved over own house-a)", parentTr2.Totals().CostUSD)
+	}
+	if turns := parentTr2.All(); len(turns) != 1 || !turns[0].Side || turns[0].Backend != "house-b" {
+		t.Errorf("parentTr2 turns = %+v, want 1 Side turn on Backend=house-b", turns)
+	}
+}
+
+// TestRunAutonomous_CacheOnlyPricingTrackerLessMatchesTracked pins that a
+// caller supplying cache-only pricing (InputPerMTok=0, OutputPerMTok=0,
+// CachedInputPerMTok>0) gets identical cost accounting on tracker-less and
+// tracked runs while omitting WithPricing stays unbilled (#1203, #1548).
+func TestRunAutonomous_CacheOnlyPricingTrackerLessMatchesTracked(t *testing.T) {
+	// Not parallel: verifies behavior with no process-wide catalog installed.
+	usage.SetCatalog(nil)
+	t.Cleanup(func() { usage.SetCatalog(nil) })
+
+	cacheOnly := usage.Pricing{CachedInputPerMTok: 0.30}
+	wantCost := 0.30 // 1,000,000 cached tokens @ $0.30/MTok
+
+	runWith := func(opts ...Option) RunResult {
+		t.Helper()
+		llm := &versionedStubLLM{
+			requested: "custom-cache-model",
+			served:    []string{"custom-cache-model"},
+			inTok:     1_000_000,
+			cachedTok: 1_000_000,
+		}
+		build := func(extras []tool.Tool) (*agent.Agent, error) {
+			return agent.New(llm, agent.WithMode(agent.ModeAutonomous), agent.WithTools(extras))
+		}
+		res, err := Run(context.Background(), build, "work", append([]Option{WithMaxTurns(1)}, opts...)...)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		return res
+	}
+
+	tr := usage.NewTracker()
+	tracked := runWith(WithTracker(tr, cacheOnly))
+	untracked := runWith(WithPricing(cacheOnly))
+	omitted := runWith()
+
+	if math.Abs(tracked.CostUSD-wantCost) > 1e-9 {
+		t.Errorf("tracked CostUSD = %.6f, want %.6f", tracked.CostUSD, wantCost)
+	}
+	if math.Abs(untracked.CostUSD-wantCost) > 1e-9 {
+		t.Errorf("tracker-less WithPricing(cacheOnly) CostUSD = %.6f, want %.6f (must match tracked)", untracked.CostUSD, wantCost)
+	}
+	if omitted.CostUSD != 0 {
+		t.Errorf("omitted WithPricing CostUSD = %.6f, want 0", omitted.CostUSD)
+	}
+}

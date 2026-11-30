@@ -17,6 +17,7 @@ package tools
 import (
 	"context"
 	"sync"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
@@ -210,24 +211,48 @@ func ReleaseMutationLock(ctx context.Context) {
 }
 
 // WithoutMutationLock returns a derived context with any active
-// mutation-lock release hook cleared, so a spawned child agent or
-// background goroutine inheriting ctx's values cannot accidentally
-// release the caller's mutation lock (#1563).
+// mutation-lock release hook cleared, so a spawned child agent,
+// remote spawner, or background goroutine inheriting ctx's values
+// cannot accidentally release the caller's mutation lock (#1563).
+// When ctx implements agent.Context or agent.InvocationContext, the
+// returned context preserves that interface type-assertability while
+// masking the mutation-lock key.
 func WithoutMutationLock(ctx context.Context) context.Context {
 	if ctx == nil {
 		return nil
 	}
+	if actx, ok := ctx.(agent.Context); ok {
+		return releaseLockToolContext{Context: actx, release: nil}
+	}
+	if ictx, ok := ctx.(agent.InvocationContext); ok {
+		return releaseLockInvocationContext{InvocationContext: ictx, release: nil}
+	}
 	return context.WithValue(ctx, mutationLockReleaseKey{}, (func())(nil))
 }
 
-// releaseLockToolContext wraps an agent.Context to attach the current
-// serialized call's once-guarded unlock hook without calling
+// releaseLockToolContext wraps an agent.Context to attach (or mask)
+// the current serialized call's once-guarded unlock hook without calling
 // WithAgentContext (which ADK's toolContextWrapper rejects and returns
-// nil for). Only Value is overridden; all other agent.Context methods
-// forward directly to the embedded context.
+// nil for). Every context-producing method on agent.Context and
+// agent.InvocationContext is overridden to re-wrap its non-nil result
+// so derived contexts cannot drop the hook or bypass a nil mask (#1563).
 type releaseLockToolContext struct {
 	agent.Context
 	release func()
+}
+
+func wrapReleaseLockToolContext(next agent.Context, release func()) agent.Context {
+	if next == nil {
+		return nil
+	}
+	return releaseLockToolContext{Context: next, release: release}
+}
+
+func wrapReleaseLockInvocationContext(next agent.InvocationContext, release func()) agent.InvocationContext {
+	if next == nil {
+		return nil
+	}
+	return releaseLockInvocationContext{InvocationContext: next, release: release}
 }
 
 func (c releaseLockToolContext) Value(key any) any {
@@ -238,6 +263,79 @@ func (c releaseLockToolContext) Value(key any) any {
 		return nil
 	}
 	return c.Context.Value(key)
+}
+
+func (c releaseLockToolContext) WithAgentContext(ctx context.Context) agent.Context {
+	if c.Context == nil {
+		return nil
+	}
+	return wrapReleaseLockToolContext(c.Context.WithAgentContext(ctx), c.release)
+}
+
+func (c releaseLockToolContext) WithAgentTimeout(timeout time.Duration) (agent.Context, context.CancelFunc) {
+	if c.Context == nil {
+		return nil, nil
+	}
+	next, cancel := c.Context.WithAgentTimeout(timeout)
+	return wrapReleaseLockToolContext(next, c.release), cancel
+}
+
+func (c releaseLockToolContext) WithAgentCancel() (agent.Context, context.CancelFunc) {
+	if c.Context == nil {
+		return nil, nil
+	}
+	next, cancel := c.Context.WithAgentCancel()
+	return wrapReleaseLockToolContext(next, c.release), cancel
+}
+
+func (c releaseLockToolContext) WithDelta(d *agent.CommonContextDelta) agent.Context {
+	if c.Context == nil {
+		return nil
+	}
+	return wrapReleaseLockToolContext(c.Context.WithDelta(d), c.release)
+}
+
+func (c releaseLockToolContext) WithContext(ctx context.Context) agent.InvocationContext {
+	if c.Context == nil {
+		return nil
+	}
+	return wrapReleaseLockInvocationContext(c.Context.WithContext(ctx), c.release)
+}
+
+func (c releaseLockToolContext) WithICDelta(d *agent.InvocationContextDelta) agent.InvocationContext {
+	if c.Context == nil {
+		return nil
+	}
+	return wrapReleaseLockInvocationContext(c.Context.WithICDelta(d), c.release)
+}
+
+type releaseLockInvocationContext struct {
+	agent.InvocationContext
+	release func()
+}
+
+func (c releaseLockInvocationContext) Value(key any) any {
+	if key == (mutationLockReleaseKey{}) {
+		return c.release
+	}
+	if c.InvocationContext == nil {
+		return nil
+	}
+	return c.InvocationContext.Value(key)
+}
+
+func (c releaseLockInvocationContext) WithContext(ctx context.Context) agent.InvocationContext {
+	if c.InvocationContext == nil {
+		return nil
+	}
+	return wrapReleaseLockInvocationContext(c.InvocationContext.WithContext(ctx), c.release)
+}
+
+func (c releaseLockInvocationContext) WithICDelta(d *agent.InvocationContextDelta) agent.InvocationContext {
+	if c.InvocationContext == nil {
+		return nil
+	}
+	return wrapReleaseLockInvocationContext(c.InvocationContext.WithICDelta(d), c.release)
 }
 
 func (st *serializedTool) Name() string         { return st.inner.Name() }

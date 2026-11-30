@@ -1,0 +1,27 @@
+# surveyor review routing (https://github.com/go-steer/surveyor/blob/main/docs/surveyor-app.md#routing).
+# Read from the base branch: a pull request's own changes here apply only
+# after it merges.
+#
+# Built in, before these: deep for paths matching *auth*, *permission*,
+# *sandbox*, *secret*, *credential*, *token* and the like, and for
+# .github/workflows/**; deep for over 1000 changed lines or 8 directories,
+# or the review:deep label; light when every file is docs, tests or
+# generated.
+routing:
+  deep_paths:
+    # Approval decides which tool calls run without a person.
+    - pkg/approval/**
+    - pkg/approver/**
+    - internal/approvereval/**
+    # Hooks run commands; child and agent environments decide what a
+    # subprocess inherits, secrets included.
+    - pkg/hooks/**
+    - pkg/childenv/**
+    - pkg/agentenv/**
+    # Provider wire formats: thinking blocks, tool-call pairing and
+    # history replay, where a defect breaks every session on a model.
+    - pkg/models/**
+  light_paths:
+    - examples/**
+    - SKILLS/**
+    - .agents/**

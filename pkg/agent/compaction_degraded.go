@@ -268,17 +268,27 @@ const mechanicalFallbackTimeout = 5 * time.Second
 // already the fallback path; a fallback that can fail the turn it was
 // added to protect is not a fallback.
 func (a *Agent) fallBackToMechanicalCompaction(ctx context.Context, summarizerErr error) {
-	// If the caller's deadline expired while waiting on the summarizer,
-	// ctx is already expired and a ctx-aware session store would reject
-	// the local mechanical persistence too, defeating #974 on repeated
-	// turn timeouts. Detach only DeadlineExceeded into a short bounded
-	// context; explicit cancellation (context.Canceled) stays wired so
-	// an operator interrupt aborts cleanly below.
+	// Detach any caller deadline — whether already expired during the
+	// summarizer call or about to expire while mechanicalCompact runs —
+	// into a bounded mechanicalFallbackTimeout so a turn timeout (e.g.
+	// perTurnTimeout) does not abort local fallback persistence against
+	// a ctx-aware session store (#974, #1234). Explicit cancellation
+	// (context.Canceled) stays wired so an operator interrupt still
+	// aborts cleanly below.
 	mechCtx := ctx
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		var cancel context.CancelFunc
 		mechCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), mechanicalFallbackTimeout)
 		defer cancel()
+		stopCancel := context.AfterFunc(ctx, func() {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				cancel()
+			}
+		})
+		defer stopCancel()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			cancel()
+		}
 	}
 	res, err := a.mechanicalCompact(mechCtx)
 	switch {
@@ -290,12 +300,15 @@ func (a *Agent) fallBackToMechanicalCompaction(ctx context.Context, summarizerEr
 		a.compactionCooldown = 0
 		a.mu.Unlock()
 		return
-	case err != nil && errors.Is(ctx.Err(), context.Canceled):
+	case err != nil && errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled):
 		// The caller explicitly cancelled while the mechanical fallback
 		// was reading/appending to the session store — storage did not
-		// fail. Restore the prior failure count, clear the armed
-		// backoff, and re-arm pending so the next turn tries cleanly
-		// without logging or writing a spurious fallback-failure row.
+		// fail. Requiring both ctx.Err() and err to report Canceled
+		// keeps an unrelated storage error that coincides with
+		// cancellation visible on the failure branch below. Restore the
+		// prior failure count, clear the armed backoff, and re-arm
+		// pending so the next turn tries cleanly without logging or
+		// writing a spurious fallback-failure row.
 		a.mu.Lock()
 		if a.compactionFailures > 0 {
 			a.compactionFailures--

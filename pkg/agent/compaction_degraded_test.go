@@ -934,6 +934,52 @@ func TestCancelledContext_DoesNotTriggerMechanicalFallback(t *testing.T) {
 	}
 }
 
+// triggerDeadlineCtx is a deterministic deadline-bearing context whose
+// DeadlineExceeded fires only when expire() is called, avoiding wall-clock
+// races against SQLite pre-summarizer reads under load.
+type triggerDeadlineCtx struct {
+	context.Context
+	once sync.Once
+	done chan struct{}
+	mu   sync.Mutex
+	err  error
+	dl   time.Time
+}
+
+func newTriggerDeadlineCtx(parent context.Context) *triggerDeadlineCtx {
+	return &triggerDeadlineCtx{
+		Context: parent,
+		done:    make(chan struct{}),
+		dl:      time.Now().Add(time.Hour),
+	}
+}
+
+func (c *triggerDeadlineCtx) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	dl := c.dl
+	c.mu.Unlock()
+	return dl, true
+}
+
+func (c *triggerDeadlineCtx) Done() <-chan struct{} { return c.done }
+
+func (c *triggerDeadlineCtx) Err() error {
+	c.mu.Lock()
+	err := c.err
+	c.mu.Unlock()
+	return err
+}
+
+func (c *triggerDeadlineCtx) expire() {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = context.DeadlineExceeded
+		c.dl = time.Now()
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
 // Unlike explicit context.Canceled, a caller deadline expiry (e.g. the
 // autonomous loop's perTurnTimeout) during a slow summarizer call IS a
 // real timeout: turn 1 must NOT silently re-arm and must NOT
@@ -948,13 +994,13 @@ func TestDeadlineExceeded_CountsAsTransientFailureAndEscalatesMechanically(t *te
 	createTestSession(t, h, "core-agent", "u", "s-1234-deadline")
 
 	var curCtxMu sync.Mutex
-	var curCtx context.Context
+	var curCtx *triggerDeadlineCtx
 	llm := &cancelOnCallLLM{
 		cancel: func() {
 			curCtxMu.Lock()
 			c := curCtx
 			curCtxMu.Unlock()
-			<-c.Done()
+			c.expire()
 		},
 		resp: textlessStop(),
 	}
@@ -969,8 +1015,7 @@ func TestDeadlineExceeded_CountsAsTransientFailureAndEscalatesMechanically(t *te
 	plantEvent(t, a, genai.RoleUser, "history over threshold during slow summarizer")
 
 	runTimedOutTurn := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-		defer cancel()
+		ctx := newTriggerDeadlineCtx(context.Background())
 		curCtxMu.Lock()
 		curCtx = ctx
 		curCtxMu.Unlock()
@@ -1121,6 +1166,191 @@ func TestCancelledDuringMechanicalFallback_RestoresStateAndRearmsPending(t *test
 		if op, reason, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction && strings.Contains(reason, "mechanicalCompact") {
 			t.Errorf("cancelled fallback wrote spurious fallback failure row: %q", reason)
 		}
+	}
+}
+
+// hookAppendService intercepts AppendEvent calls for mechanical
+// compaction boundaries so tests can simulate deadline expiry, explicit
+// cancellation, or storage errors occurring mid-fallback.
+type hookAppendService struct {
+	session.Service
+	mu     sync.Mutex
+	onMech func(ctx context.Context, next func(context.Context) error) error
+}
+
+func (s *hookAppendService) AppendEvent(ctx context.Context, sess session.Session, ev *session.Event) error {
+	s.mu.Lock()
+	fn := s.onMech
+	s.mu.Unlock()
+	if fn != nil && ev != nil && ev.CustomMetadata != nil && ev.CustomMetadata[MechanicalCompactionKey] == true {
+		return fn(ctx, func(c context.Context) error {
+			return s.Service.AppendEvent(c, sess, ev)
+		})
+	}
+	return s.Service.AppendEvent(ctx, sess, ev)
+}
+
+// If the caller's turn deadline is still live on entry to
+// fallBackToMechanicalCompaction and expires mid-mechanicalCompact,
+// the detached mechanicalFallbackTimeout context must still persist
+// the mechanical boundary against the ctx-aware SQLite store.
+func TestDeadlineExpiresDuringMechanicalFallback_StillPersistsBoundary(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-dl-mid")
+
+	callerCtx := newTriggerDeadlineCtx(context.Background())
+	svc := &hookAppendService{
+		Service: h.Service,
+		onMech: func(mechCtx context.Context, next func(context.Context) error) error {
+			callerCtx.expire()
+			if !errors.Is(callerCtx.Err(), context.DeadlineExceeded) {
+				return errors.New("expected callerCtx to be expired")
+			}
+			if mechCtx.Err() != nil {
+				return fmt.Errorf("mechCtx expired with caller deadline: %w", mechCtx.Err())
+			}
+			return next(mechCtx)
+		},
+	}
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1234-dl-mid"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history with shrinking turn deadline")
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(callerCtx)
+
+	b := latestBoundaryEvent(t, a)
+	if b == nil || b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Fatalf("boundary = %v, want persisted mechanical boundary despite caller deadline expiry", b)
+	}
+	a.mu.Lock()
+	cooldown := a.compactionCooldown
+	a.mu.Unlock()
+	if cooldown != 0 {
+		t.Errorf("compactionCooldown = %d, want 0 after successful mechanical fallback", cooldown)
+	}
+	for _, ev := range allEventLogEvents(t, a) {
+		if op, reason, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction && strings.Contains(reason, "mechanicalCompact") {
+			t.Errorf("unexpected fallback failure row: %q", reason)
+		}
+	}
+}
+
+// A deadline-bearing caller context that is explicitly canceled while
+// mechanicalCompact runs must propagate cancellation to mechCtx via
+// AfterFunc and roll back cleanly without logging a storage failure.
+func TestDeadlineContextCanceledDuringMechanicalFallback_StillAborts(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-dl-cancel")
+
+	parent, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	callerCtx, cancelTimeout := context.WithTimeout(parent, time.Hour)
+	defer cancelTimeout()
+
+	svc := &hookAppendService{
+		Service: h.Service,
+		onMech: func(mechCtx context.Context, next func(context.Context) error) error {
+			cancelParent()
+			select {
+			case <-mechCtx.Done():
+			case <-time.After(2 * time.Second):
+				return errors.New("mechCtx did not observe parent cancellation")
+			}
+			return next(mechCtx)
+		},
+	}
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1234-dl-cancel"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history interrupted while deadline active")
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(callerCtx)
+
+	if b := latestBoundaryEvent(t, a); b != nil {
+		t.Fatalf("canceled deadline fallback wrote boundary: %v", b)
+	}
+	a.mu.Lock()
+	pending, failures, cooldown := a.compactionPending, a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if !pending || failures != 0 || cooldown != 0 {
+		t.Errorf("after canceled fallback: pending=%v failures=%d cooldown=%d, want true/0/0", pending, failures, cooldown)
+	}
+}
+
+// If a non-cancellation storage error coincides with caller cancellation,
+// fallBackToMechanicalCompaction must NOT discard the storage failure.
+func TestStorageErrorCoincidingWithCancel_ReportsFailureNotSwallowed(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-cancel-storage-err")
+
+	callerCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc := &hookAppendService{
+		Service: h.Service,
+		onMech: func(_ context.Context, _ func(context.Context) error) error {
+			cancel()
+			return errors.New("simulated disk full")
+		},
+	}
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1234-cancel-storage-err"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history hitting disk error at cancel")
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(callerCtx)
+
+	a.mu.Lock()
+	failures, cooldown := a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if failures != 1 || cooldown != 2 {
+		t.Errorf("after storage error at cancel: failures=%d cooldown=%d, want 1/2", failures, cooldown)
+	}
+	var sawStorageRow bool
+	for _, ev := range allEventLogEvents(t, a) {
+		if op, reason, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction && strings.Contains(reason, "simulated disk full") {
+			sawStorageRow = true
+		}
+	}
+	if !sawStorageRow {
+		t.Errorf("expected fallback storage error row to be recorded, not swallowed by concurrent cancel")
 	}
 }
 

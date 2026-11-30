@@ -76,6 +76,9 @@ func RenderGuardrails(info GuardrailInfo) string {
 	} else {
 		parts = append(parts, fmt.Sprintf("session $%.4f spent, no cap", cc.SessionCostUSD))
 	}
+	if cc.MaxDailyUSD > 0 {
+		parts = append(parts, fmt.Sprintf("daily $%.4f of $%.2f", cc.DailyCostUSD, cc.MaxDailyUSD))
+	}
 	if cc.Tripped {
 		parts = append(parts, "TRIPPED")
 	}
@@ -85,12 +88,23 @@ func RenderGuardrails(info GuardrailInfo) string {
 	}
 
 	// The actionable line. Only rendered when something is actually
-	// halted — telling a healthy session how to reset invites the
-	// reflex reset that hides why a later halt happened.
+	// halted or blocked — telling a healthy session how to reset
+	// invites the reflex reset that hides why a later halt happened.
 	switch {
 	case cc.Tripped && cc.WouldRetrip:
+		if cc.MaxDailyUSD > 0 && cc.DailyCostUSD >= cc.MaxDailyUSD && (cc.MaxSessionUSD <= 0 || cc.SessionCostUSD < cc.MaxSessionUSD) {
+			fmt.Fprintf(&sb,
+				"  Reset with: /guardrail reset +<usd>   (raises this session's daily ceiling; a bare reset would re-trip)\n")
+		} else {
+			fmt.Fprintf(&sb,
+				"  Reset with: /guardrail reset +<usd>   (spend is already at the ceiling; a bare reset would re-trip)\n")
+		}
+	case !cc.Tripped && cc.MaxDailyUSD > 0 && cc.DailyCostUSD >= cc.MaxDailyUSD:
+		if info.Halted {
+			sb.WriteString("  Reset with: /guardrail reset\n")
+		}
 		fmt.Fprintf(&sb,
-			"  Reset with: /guardrail reset +<usd>   (spend is already at the ceiling; a bare reset would re-trip)\n")
+			"  Daily cap reached — turns are refused until spend ages out of the 24h window or you run /guardrail reset +<usd> (raises this session's daily ceiling)\n")
 	case info.Halted:
 		sb.WriteString("  Reset with: /guardrail reset\n")
 	}

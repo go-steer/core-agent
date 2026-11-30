@@ -140,7 +140,7 @@ func (l *roleSanitizingLLM) GenerateContent(ctx context.Context, req *adkmodel.L
 // never come.
 func (l *roleSanitizingLLM) screened(ctx context.Context, check costPreflightCheck, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
-		release, err := check(preflightCall{req: req, model: l.Name(), backend: l.backend, owner: l.owner})
+		release, err := check(preflightCall{ctx: ctx, req: req, model: l.Name(), backend: l.backend, owner: l.owner})
 		if err != nil {
 			yield(nil, err)
 			return

@@ -125,15 +125,16 @@ type GuardrailPersistedState = wire.GuardrailPersistedState
 // Guardrail and turn-error row constructors and readers. See the wire
 // package for each function's contract.
 var (
-	NewGuardrailTripEvent       = wire.NewGuardrailTripEvent
-	NewGuardrailResetAuditEvent = wire.NewGuardrailResetAuditEvent
-	FoldGuardrailEvents         = wire.FoldGuardrailEvents
-	NewGuardrailTurnTripEvent   = wire.NewGuardrailTurnTripEvent
-	NewGuardrailHaltEvent       = wire.NewGuardrailHaltEvent
-	GuardrailTurnTrip           = wire.GuardrailTurnTrip
-	GuardrailHaltRow            = wire.GuardrailHaltRow
-	NewTurnErrorEvent           = wire.NewTurnErrorEvent
-	TurnErrorRow                = wire.TurnErrorRow
+	NewGuardrailTripEvent                = wire.NewGuardrailTripEvent
+	NewGuardrailResetAuditEvent          = wire.NewGuardrailResetAuditEvent
+	NewGuardrailResetAuditEventWithDaily = wire.NewGuardrailResetAuditEventWithDaily
+	FoldGuardrailEvents                  = wire.FoldGuardrailEvents
+	NewGuardrailTurnTripEvent            = wire.NewGuardrailTurnTripEvent
+	NewGuardrailHaltEvent                = wire.NewGuardrailHaltEvent
+	GuardrailTurnTrip                    = wire.GuardrailTurnTrip
+	GuardrailHaltRow                     = wire.GuardrailHaltRow
+	NewTurnErrorEvent                    = wire.NewTurnErrorEvent
+	TurnErrorRow                         = wire.TurnErrorRow
 )
 
 // Context-reduction rows (#908, #974). See the wire package.

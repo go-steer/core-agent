@@ -172,6 +172,9 @@ func RebuildTrackerFromEventsWithResolver(
 		backend := eventBillingBackend(ev)
 		if model, u, ok := sideUsageFrom(ev.CustomMetadata); ok {
 			u.EventID = ev.ID
+			if !ev.Timestamp.IsZero() {
+				u.At = ev.Timestamp.UTC()
+			}
 			billedModel, price := resolve(backend, model, u.RequestedModel)
 			t.AppendSideUsage(billedModel, u, price)
 			continue
@@ -189,10 +192,15 @@ func RebuildTrackerFromEventsWithResolver(
 			// would inflate the turn count without adding real cost.
 			continue
 		}
-		// The replayed turn keeps its event's identity, so a spend
-		// ledger seeded from this replay keys each row on the same
-		// event ID the live TurnTap would have (#1433).
+		// The replayed turn keeps its event's identity and historical
+		// timestamp, so a spend ledger seeded from this replay keys each
+		// row on the same event ID the live TurnTap would have (#1433)
+		// and never counts weeks-old spend against today's rolling 24h
+		// daily cost cap (#1275).
 		u.EventID = ev.ID
+		if !ev.Timestamp.IsZero() {
+			u.At = ev.Timestamp.UTC()
+		}
 		served := eventModelVersion(ev)
 		u.ModelVersion = served
 		requested := resolveRebuildRequestedModel(ev, served, defaultModel)
@@ -346,6 +354,9 @@ func replayToolSavings(t *Tracker, ev *session.Event, backend string, resolve fu
 			// keeps each one's ledger key distinct (#1433).
 			if ev.ID != "" {
 				u.EventID = fmt.Sprintf("%s:savings:%d", ev.ID, i)
+			}
+			if !ev.Timestamp.IsZero() {
+				u.At = ev.Timestamp.UTC()
 			}
 			billedModel, price := resolve(backend, rec.SubagentModel, rec.SubagentRequestedModel)
 			u.RequestedModel = rec.SubagentRequestedModel

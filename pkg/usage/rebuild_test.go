@@ -19,6 +19,7 @@ import (
 	"errors"
 	"iter"
 	"testing"
+	"time"
 
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -482,6 +483,73 @@ func TestRebuildTrackerFromEvents_ChildBranchesPreserveLastTurn(t *testing.T) {
 	for i := 1; i < len(turns); i++ {
 		if !turns[i].Side {
 			t.Errorf("child turn[%d] (%s) Side = false, want true", i, turns[i].Model)
+		}
+	}
+}
+
+func TestRebuildTrackerFromEvents_PreservesHistoricalTimestamps(t *testing.T) {
+	t.Parallel()
+	oldAt := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	sideAt := oldAt.Add(time.Minute)
+	savAt := oldAt.Add(2 * time.Minute)
+
+	rootEv := mkEvent(1_000_000, 0, true, "m")
+	rootEv.ID = "ev-old-root"
+	rootEv.Timestamp = oldAt
+
+	sideEv := &session.Event{
+		ID:        "ev-old-side",
+		Timestamp: sideAt,
+	}
+	sideEv.CustomMetadata = map[string]any{
+		"side_usage": map[string]any{
+			"model":         "m",
+			"input_tokens":  500_000,
+			"output_tokens": 0,
+		},
+	}
+
+	savEv := &session.Event{
+		ID:        "ev-old-sav",
+		Timestamp: savAt,
+		LLMResponse: model.LLMResponse{
+			Content: &genai.Content{
+				Role: genai.RoleUser,
+				Parts: []*genai.Part{{
+					FunctionResponse: &genai.FunctionResponse{
+						Name: "read_file",
+						Response: map[string]any{
+							"savings": map[string]any{
+								"path":                  "a.go",
+								"original_tokens_est":   2000,
+								"digest_tokens_est":     200,
+								"subagent_model":        "m",
+								"subagent_input_tokens": 1000,
+							},
+						},
+					},
+				}},
+			},
+		},
+	}
+
+	tr := NewTracker()
+	if err := RebuildTrackerFromEvents(
+		t.Context(), tr,
+		seqFromEvents([]*session.Event{rootEv, sideEv, savEv}),
+		"m",
+		func(string) Pricing { return Pricing{InputPerMTok: 10} },
+	); err != nil {
+		t.Fatalf("RebuildTrackerFromEvents: %v", err)
+	}
+	turns := tr.All()
+	if len(turns) != 3 {
+		t.Fatalf("len(All()) = %d, want 3", len(turns))
+	}
+	wantTimes := []time.Time{oldAt, sideAt, savAt}
+	for i, want := range wantTimes {
+		if !turns[i].At.Equal(want) {
+			t.Errorf("turn[%d].At = %s, want historical %s", i, turns[i].At, want)
 		}
 	}
 }

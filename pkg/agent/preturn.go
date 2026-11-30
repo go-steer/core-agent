@@ -132,7 +132,21 @@ var preTurnSteps = []preTurnStep{
 			"turn's baseline, is what lets a single runaway turn trip the per-turn cap " +
 			"at all. Transposed with the snapshot, the delta is always ~0 and the cap " +
 			"never fires.",
-		run: func(a *Agent, tp *turnPrep) error { a.maybeEnforceCostCeiling(false); return nil },
+		run: func(a *Agent, tp *turnPrep) error {
+			// Only latch a durable daily halt in settle when this session has
+			// unsettled turns added since its last daily check (late-billed
+			// harness spend, #362). An untouched or already-settled sibling
+			// session whose daily cap was blown by another session is refused
+			// cleanly by preflight-cost-ceiling without writing an orphan halt
+			// row (#1275).
+			a.mu.Lock()
+			ranPriorTurn := a.turnStartCostSet
+			prevDailyTurns := a.lastDailyCheckTurns
+			a.mu.Unlock()
+			hasUnsettledTurns := ranPriorTurn && a.tracker != nil && a.tracker.Totals().Turns != prevDailyTurns
+			a.maybeEnforceCostCeilingWithContext(tp.ctx, false, hasUnsettledTurns)
+			return nil
+		},
 	},
 	{
 		name: "settle-watchdog-spend",
@@ -161,7 +175,7 @@ var preTurnSteps = []preTurnStep{
 		enforces: "#145: refuses the turn before any tracker write, model call or " +
 			"pending-cleanup work. Position is the enforcement — a ceiling checked after " +
 			"the work has been done is a report, not a cap.",
-		run: func(a *Agent, tp *turnPrep) error { return a.preflightCostCeiling() },
+		run: func(a *Agent, tp *turnPrep) error { return a.preflightCostCeilingWithContext(tp.ctx) },
 	},
 	{
 		name: "preflight-watchdog",

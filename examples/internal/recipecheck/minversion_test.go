@@ -194,6 +194,14 @@ func TestRequiredVersion(t *testing.T) {
 			cfg:  config.Config{Safety: config.SafetyConfig{ProgressGuard: &config.ProgressGuardConfig{}}},
 			want: "3.3.0-dev.2",
 		},
+		{
+			name: "max_daily_cost_usd requires the release that enforces rolling 24h caps",
+			cfg: func() config.Config {
+				v := 50.0
+				return config.Config{Agent: config.AgentConfig{MaxDailyCostUSD: &v}}
+			}(),
+			want: "3.3.0-dev.2",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

@@ -468,6 +468,8 @@ type Agent struct {
 	// streaks, preflight books, durability queue, and wake-fence state
 	// live on the embedded guardrailState (#1389; see turn_outcome.go).
 	costCeiling      CostCeiling
+	dailySpendSource func(context.Context) (float64, error)
+	dailyClock       func() time.Time
 	watchdog         watchdog.Watchdog
 	onWatchdogAlert  func(watchdog.Alert)
 	watchdogEnforce  bool
@@ -586,6 +588,7 @@ type options struct {
 	checkpointer      Checkpointer
 	noMarkTaskDone    bool
 	costCeiling       CostCeiling
+	dailySpendSource  func(context.Context) (float64, error)
 	maxWallclock      time.Duration
 	maxSteps          int
 	finalReport       bool
@@ -1324,6 +1327,7 @@ func New(model adkmodel.LLM, opts ...Option) (*Agent, error) {
 		compactor:            o.compactor,
 		checkpointer:         o.checkpointer,
 		costCeiling:          o.costCeiling,
+		dailySpendSource:     o.dailySpendSource,
 		maxWallclock:         o.maxWallclock,
 		maxSteps:             o.maxSteps,
 		finalReport:          o.finalReport,
@@ -2180,7 +2184,7 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 			// the top of the next Run) both sit idle through exactly
 			// the spend they exist to cap. No-op when no ceiling is
 			// configured.
-			a.enforceCostCeilingInTurn()
+			a.enforceCostCeilingInTurn(runCtx, ev)
 			if err != nil {
 				turnErr = err
 			}

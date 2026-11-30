@@ -266,7 +266,13 @@ func (a *Agent) logDroppedOutOfBandEvent(item queuedOutOfBandEvent, err error) {
 // that cleared nothing and added nothing writes nothing: a defensive
 // reset against a healthy session is not an event.
 func (a *Agent) RecordGuardrailReset(reset []string, budgetUSD float64, caller string) {
-	if a == nil || (len(reset) == 0 && budgetUSD <= 0) {
+	a.RecordGuardrailResetWithDaily(reset, budgetUSD, 0, caller)
+}
+
+// RecordGuardrailResetWithDaily persists an operator guardrail reset along
+// with any per-session and per-day budget extensions (#643, #1275).
+func (a *Agent) RecordGuardrailResetWithDaily(reset []string, sessionBudgetUSD, dailyBudgetUSD float64, caller string) {
+	if a == nil || (len(reset) == 0 && sessionBudgetUSD <= 0 && dailyBudgetUSD <= 0) {
 		return
 	}
 	// Ensure pre-existing guardrail state (including any pre-upgrade
@@ -292,7 +298,7 @@ func (a *Agent) RecordGuardrailReset(reset []string, budgetUSD float64, caller s
 		}
 		a.mu.Unlock()
 	}
-	a.queueOutOfBandEvent(wire.NewGuardrailResetAuditEvent(caller, reset, budgetUSD))
+	a.queueOutOfBandEvent(wire.NewGuardrailResetAuditEventWithDaily(caller, reset, sessionBudgetUSD, dailyBudgetUSD))
 }
 
 // RestoreGuardrails folds this session's durable guardrail rows and
@@ -357,14 +363,15 @@ func (a *Agent) RestoreGuardrails(ctx context.Context) error {
 			}
 			st = wire.FoldGuardrailEvents(eventSeq(getResp.Session))
 			if err := a.eventLog.Guardrail.SaveState(ctx, eventlog.GuardrailState{
-				AppName:            a.appName,
-				UserID:             a.userID,
-				SessionID:          a.sessionID,
-				WatchdogTripped:    st.WatchdogTripped,
-				WatchdogReason:     st.WatchdogReason,
-				CostTripped:        st.CostTripped,
-				CostReason:         st.CostReason,
-				BudgetExtensionUSD: st.BudgetAddedUSD,
+				AppName:                 a.appName,
+				UserID:                  a.userID,
+				SessionID:               a.sessionID,
+				WatchdogTripped:         st.WatchdogTripped,
+				WatchdogReason:          st.WatchdogReason,
+				CostTripped:             st.CostTripped,
+				CostReason:              st.CostReason,
+				BudgetExtensionUSD:      st.BudgetAddedUSD,
+				DailyBudgetExtensionUSD: st.DailyBudgetAddedUSD,
 			}); err != nil {
 				slog.Warn("agent: failed to backfill guardrail state from legacy eventlog",
 					"session_id", a.sessionID,
@@ -373,11 +380,12 @@ func (a *Agent) RestoreGuardrails(ctx context.Context) error {
 			}
 		} else {
 			st = wire.GuardrailPersistedState{
-				WatchdogTripped: gs.WatchdogTripped,
-				WatchdogReason:  gs.WatchdogReason,
-				CostTripped:     gs.CostTripped,
-				CostReason:      gs.CostReason,
-				BudgetAddedUSD:  gs.BudgetExtensionUSD,
+				WatchdogTripped:     gs.WatchdogTripped,
+				WatchdogReason:      gs.WatchdogReason,
+				CostTripped:         gs.CostTripped,
+				CostReason:          gs.CostReason,
+				BudgetAddedUSD:      gs.BudgetExtensionUSD,
+				DailyBudgetAddedUSD: gs.DailyBudgetExtensionUSD,
 			}
 		}
 	} else {
@@ -428,6 +436,9 @@ func (a *Agent) applyGuardrailStateLocked(st wire.GuardrailPersistedState) {
 	// refusal AddSessionCostBudget makes.
 	if st.BudgetAddedUSD > 0 && a.costCeiling.MaxSessionUSD > 0 {
 		a.costCeiling.MaxSessionUSD += st.BudgetAddedUSD
+	}
+	if st.DailyBudgetAddedUSD > 0 && a.costCeiling.MaxDailyUSD > 0 {
+		a.costCeiling.MaxDailyUSD += st.DailyBudgetAddedUSD
 	}
 	if st.WatchdogTripped && a.watchdogEnforce && a.watchdog != nil {
 		a.watchdogTripped = true

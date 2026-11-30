@@ -40,6 +40,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 	"github.com/go-steer/core-agent/v3/pkg/mcp"
 	"github.com/go-steer/core-agent/v3/pkg/tools"
+	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
 
 type excludedSelfRunToolset struct {
@@ -388,7 +389,8 @@ func runMultiSessionScheduledTurn(
 		}
 		ag = ad.Agent()
 	}
-	fullText, turnErr := consumeScheduledTurnEvents(ag.Run(fireCtx, fire.Payload))
+	customized := deps.Model == nil || ag.ModelName() != deps.Model.Name()
+	fullText, turnErr := consumeScheduledTurnEvents(ag, deps.Cfg, scheduledSessionPricingRate(deps, ag), customized, ag.Run(fireCtx, fire.Payload))
 	if notifier != nil {
 		var parsed *monitor.Set
 		if collector != nil {
@@ -399,10 +401,51 @@ func runMultiSessionScheduledTurn(
 	return turnErr
 }
 
-func consumeScheduledTurnEvents(seq iter.Seq2[*session.Event, error]) (string, error) {
+// scheduledSessionPricingRate returns the effective fallback pricing rate for
+// ag: deps.PricingRate when ag uses the daemon-wide model, or re-resolved from
+// deps.Cfg + the layered catalog when deps.Customize swapped the session model
+// (matching compose.ReproduceAgent, #1275).
+func scheduledSessionPricingRate(deps compose.SessionFactoryDeps, ag *agent.Agent) usage.Pricing {
+	if ag == nil {
+		return deps.PricingRate
+	}
+	modelName := ag.ModelName()
+	if deps.Model != nil && modelName == deps.Model.Name() {
+		return deps.PricingRate
+	}
+	if modelName != "" {
+		return usage.PriceFor(modelName, deps.Cfg)
+	}
+	return deps.PricingRate
+}
+
+func consumeScheduledTurnEvents(ag *agent.Agent, cfg *config.Config, pricingRate usage.Pricing, customized bool, seq iter.Seq2[*session.Event, error]) (string, error) {
+	var tap usage.TurnTap
 	var nonPartial strings.Builder
 	var partial strings.Builder
 	for ev, err := range seq {
+		tap.Observe(ev)
+		if u, ok := tap.Commit(ev); ok && ag != nil && ag.Tracker() != nil {
+			requestedModel := ag.ModelName()
+			fallback := pricingRate
+			if fallback.Backend == "" {
+				fallback.Backend = ag.BillingBackend()
+			}
+			var (
+				billedModel string
+				rate        usage.Pricing
+			)
+			switch {
+			case ag.PricingCatalog() != nil:
+				billedModel, rate = usage.ResolvePricingOnCatalog(ag.PricingCatalog(), fallback.Backend, u.ModelVersion, requestedModel)
+			case customized && cfg != nil:
+				billedModel, rate = usage.ResolvePricingFor(u.ModelVersion, requestedModel, cfg)
+			default:
+				billedModel, rate = usage.ResolvePricingRefreshed(u.ModelVersion, requestedModel, fallback)
+			}
+			u.RequestedModel = requestedModel
+			ag.Tracker().AppendUsage(billedModel, u, rate)
+		}
 		if err != nil {
 			if nonPartial.Len() > 0 {
 				return nonPartial.String(), err

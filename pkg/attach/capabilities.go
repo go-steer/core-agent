@@ -83,9 +83,9 @@ type CapabilityReport struct {
 	// Guardrails: GET /guardrails + POST /guardrails/reset are
 	// serviceable (#666).
 	Guardrails bool
-	// CostCeiling: a per-turn or per-session spend cap is armed, so
-	// a turn can actually be refused for spend. Not "the endpoint
-	// exists" — "the bound is on."
+	// CostCeiling: a per-turn, per-session, or per-day spend cap is
+	// armed, so a turn can actually be refused for spend. Not "the
+	// endpoint exists" — "the bound is on."
 	CostCeiling bool
 	// SlashCommands is the set of slash names actually serviceable
 	// ("compact", "done", "btw", "subagent", "replan"). Order is
@@ -169,10 +169,15 @@ func buildFeatures(entry *Entry, serverFeatures map[string]bool) map[string]bool
 		if p, ok := entry.Agent.(GuardrailProvider); ok {
 			out[featureGuardrails] = true
 			// cost_ceiling asks whether a bound is ARMED, which only
-			// the live state can answer — read it rather than
-			// inferring it from interface presence.
-			cc := p.AttachGuardrails().CostCeiling
-			out[featureCostCeiling] = cc.MaxTurnUSD > 0 || cc.MaxSessionUSD > 0
+			// the live state can answer — prefer the lightweight
+			// CostCeilingArmedProvider probe when available so
+			// capabilities frames avoid AttachGuardrails' store queries (#1275).
+			if armed, ok := entry.Agent.(CostCeilingArmedProvider); ok {
+				out[featureCostCeiling] = armed.AttachCostCeilingArmed()
+			} else {
+				cc := p.AttachGuardrails().CostCeiling
+				out[featureCostCeiling] = cc.MaxTurnUSD > 0 || cc.MaxSessionUSD > 0 || cc.MaxDailyUSD > 0
+			}
 		}
 	}
 	return out

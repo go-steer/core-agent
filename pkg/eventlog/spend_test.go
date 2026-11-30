@@ -480,3 +480,156 @@ func TestSpendStorePersistsRequestedModel(t *testing.T) {
 		t.Errorf("restored row = %+v, want Model=gemini-4-carbon RequestedModel=gemini-4-hydrogen", hist[0])
 	}
 }
+
+func TestSpendStore_FoldSincePaginatesLegacyRowsAcrossBatches(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, db := openSpendStore(t)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	const totalRows = spendBackfillBatchSize + 35
+	rows := make([]budgetSpendRow, 0, totalRows)
+	for i := 0; i < totalRows; i++ {
+		at := now.Add(-time.Hour)
+		if i < 20 {
+			at = now.Add(-48 * time.Hour) // outside 24h window
+		}
+		rows = append(rows, budgetSpendRow{
+			AppName:    spendTestApp,
+			UserID:     spendTestUser,
+			SessionID:  spendTestSID,
+			Author:     "legacy-model",
+			Tokens:     10,
+			CostUSD:    1.0,
+			At:         at,
+			AtUnixNano: 0, // simulate unbackfilled legacy rows from an older replica
+		})
+	}
+	if err := db.WithContext(ctx).CreateInBatches(&rows, 100).Error; err != nil {
+		t.Fatalf("seed legacy rows: %v", err)
+	}
+
+	st, err := s.FoldSince(ctx, spendTestApp, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("FoldSince: %v", err)
+	}
+	wantCalls := totalRows - 20
+	if st.Session.Calls != wantCalls || st.Session.CostUSD != float64(wantCalls) {
+		t.Fatalf("FoldSince paginated legacy rows = (%d calls, $%.2f), want (%d calls, $%.2f)",
+			st.Session.Calls, st.Session.CostUSD, wantCalls, float64(wantCalls))
+	}
+}
+
+func TestSpendStore_FoldSinceNegativeCutoffDoesNotDoubleCountLegacyRow(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s, db := openSpendStore(t)
+
+	row := budgetSpendRow{
+		AppName:    spendTestApp,
+		UserID:     spendTestUser,
+		SessionID:  spendTestSID,
+		Author:     "legacy-model",
+		Tokens:     100,
+		CostUSD:    7.0,
+		At:         time.Now().UTC().Add(-time.Hour),
+		AtUnixNano: 0,
+	}
+	if err := db.WithContext(ctx).Create(&row).Error; err != nil {
+		t.Fatalf("seed legacy row: %v", err)
+	}
+	// Negative UnixNano cutoff (pre-1970) must NOT double-count at_unix_nano = 0.
+	st, err := s.FoldSince(ctx, spendTestApp, time.Date(1969, 1, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("FoldSince: %v", err)
+	}
+	if st.Session.Calls != 1 || st.Session.CostUSD != 7.0 {
+		t.Fatalf("FoldSince with pre-1970 cutoff = (%d calls, $%.2f), want (1, $7.00)", st.Session.Calls, st.Session.CostUSD)
+	}
+}
+
+func TestServiceDelete_PrunesExpiredRowsAndReclaimsAgedAnonymizedSpend(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "prune-anon.db")
+	h, err := Open(ctx, sqlite.Open(dbPath))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	for _, sid := range []string{"s-del-1", "s-del-2"} {
+		if _, err := h.Service.Create(ctx, &session.CreateRequest{
+			AppName: spendTestApp, UserID: spendTestUser, SessionID: sid,
+		}); err != nil {
+			t.Fatalf("Create %s: %v", sid, err)
+		}
+	}
+	now := time.Now().UTC()
+	// s-del-1 has one 48h-old row ($40) and one 1h-old row ($15).
+	if err := h.Spend.Append(ctx, spendTestApp, spendTestUser, "s-del-1", SpendRecord{
+		Author: "m", Tokens: 10, CostUSD: 40.0, At: now.Add(-48 * time.Hour),
+	}); err != nil {
+		t.Fatalf("Append old: %v", err)
+	}
+	if err := h.Spend.Append(ctx, spendTestApp, spendTestUser, "s-del-1", SpendRecord{
+		Author: "m", Tokens: 10, CostUSD: 15.0, At: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("Append recent: %v", err)
+	}
+
+	if err := h.Service.Delete(ctx, &session.DeleteRequest{
+		AppName: spendTestApp, UserID: spendTestUser, SessionID: "s-del-1",
+	}); err != nil {
+		t.Fatalf("Delete s-del-1: %v", err)
+	}
+	// The 48h-old row must have been hard-deleted immediately; only the 1h-old row
+	// remains anonymized and still counts toward FoldSince ($15).
+	var rowCount int64
+	if err := h.DB.Model(&budgetSpendRow{}).Count(&rowCount).Error; err != nil {
+		t.Fatalf("count rows: %v", err)
+	}
+	if rowCount != 1 {
+		t.Fatalf("rows after Delete s-del-1 = %d, want 1 (48h-old row hard-deleted, 1h-old row anonymized)", rowCount)
+	}
+	st, err := h.Spend.FoldSince(ctx, spendTestApp, now.Add(-24*time.Hour))
+	if err != nil || st.Session.CostUSD != 15.0 {
+		t.Fatalf("FoldSince after Delete = (%+v, %v), want $15.00", st.Session, err)
+	}
+
+	// Age the anonymized row past 24h -> next Delete reclaims it.
+	oldTime := now.Add(-30 * time.Hour)
+	if err := h.DB.Model(&budgetSpendRow{}).
+		Where("user_id = ? AND session_id = ?", "", "").
+		Updates(map[string]any{"at": oldTime, "at_unix_nano": oldTime.UnixNano()}).Error; err != nil {
+		t.Fatalf("age anonymized row: %v", err)
+	}
+	if err := h.Service.Delete(ctx, &session.DeleteRequest{
+		AppName: spendTestApp, UserID: spendTestUser, SessionID: "s-del-2",
+	}); err != nil {
+		t.Fatalf("Delete s-del-2: %v", err)
+	}
+	if err := h.DB.Model(&budgetSpendRow{}).Count(&rowCount).Error; err != nil {
+		t.Fatalf("count rows after reclaim: %v", err)
+	}
+	if rowCount != 0 {
+		t.Fatalf("rows after aged anonymized reclaim = %d, want 0", rowCount)
+	}
+
+	// Also verify NewSpendStore startup reclaims aged anonymized rows without any new Delete.
+	if err := h.DB.Create(&budgetSpendRow{
+		AppName: spendTestApp, UserID: "", SessionID: "", Author: "m",
+		Tokens: 10, CostUSD: 9.0, At: oldTime, AtUnixNano: oldTime.UnixNano(),
+	}).Error; err != nil {
+		t.Fatalf("seed aged anonymized row: %v", err)
+	}
+	if _, err := NewSpendStore(ctx, h.DB); err != nil {
+		t.Fatalf("NewSpendStore reopen: %v", err)
+	}
+	if err := h.DB.Model(&budgetSpendRow{}).Count(&rowCount).Error; err != nil {
+		t.Fatalf("count rows after reopen: %v", err)
+	}
+	if rowCount != 0 {
+		t.Fatalf("rows after NewSpendStore startup prune = %d, want 0", rowCount)
+	}
+}

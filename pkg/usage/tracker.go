@@ -137,6 +137,11 @@ type TurnUsage struct {
 	// stored Turn whenever it matches the billed model. Not priced, not
 	// clamped.
 	RequestedModel string
+	// At, when non-zero, preserves the historical timestamp of a
+	// replayed event (RebuildTrackerFromEvents*, #1275) instead of
+	// stamping wall-clock time.Now(). Zero uses time.Now(). Ignored
+	// by arithmetic methods.
+	At time.Time
 }
 
 // Clamped returns u with the two cache buckets forced inside
@@ -268,6 +273,12 @@ type Tracker struct {
 	// observer, not a conversation-progress one: it sees side calls
 	// and it does not fire for RestoreTurns (#1433).
 	onTurn func(Turn)
+
+	// onTurnSeq parallels turns: 0 while Append*Deferred's onTurn observer has
+	// not yet finished; stamped with ++nextOnTurnSeq once onTurn returns (or
+	// with restoredOnTurnSeq by RestoreTurns for already-persisted spend).
+	onTurnSeq     []uint64
+	nextOnTurnSeq uint64
 
 	// Digest-savings counters (#223 Phase 4). Cumulative across the
 	// session; rendered by /context. Populated via
@@ -425,6 +436,38 @@ func (t *Tracker) SetOnTurn(f func(Turn)) {
 	t.mu.Unlock()
 }
 
+const restoredOnTurnSeq uint64 = 1
+
+func (t *Tracker) markOnTurnDone(idx int) {
+	t.mu.Lock()
+	if t.nextOnTurnSeq < restoredOnTurnSeq {
+		t.nextOnTurnSeq = restoredOnTurnSeq
+	}
+	t.nextOnTurnSeq++
+	if idx >= 0 && idx < len(t.onTurnSeq) {
+		t.onTurnSeq[idx] = t.nextOnTurnSeq
+	}
+	t.mu.Unlock()
+}
+
+// OnTurnWatermark returns the monotonic sequence number of the most recently
+// completed SetOnTurn observer. Comparing per-turn sequences from
+// AllWithOnTurnSeq against watermarks captured before and after an external
+// spend-store read distinguishes already-committed turns (<= before),
+// concurrently finishing turns (before < seq <= after), and in-flight or
+// post-read turns (seq == 0 or seq > after) (#1275).
+func (t *Tracker) OnTurnWatermark() uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.nextOnTurnSeq < restoredOnTurnSeq {
+		return restoredOnTurnSeq
+	}
+	return t.nextOnTurnSeq
+}
+
 // RestoreTurns appends turns that were already billed — read back
 // from the durable spend ledger on session resume (#1433) — exactly as
 // stored: CostUSD, At, Side, EventID and the rest are kept, nothing is
@@ -437,6 +480,9 @@ func (t *Tracker) RestoreTurns(turns ...Turn) {
 	}
 	t.mu.Lock()
 	t.turns = append(t.turns, turns...)
+	for range turns {
+		t.onTurnSeq = append(t.onTurnSeq, restoredOnTurnSeq)
+	}
 	for _, turn := range turns {
 		if !turn.Side {
 			t.pendingContextBytes = 0
@@ -457,6 +503,10 @@ func newTurn(model string, u TurnUsage, p Pricing, side bool) Turn {
 	if requested == model {
 		requested = ""
 	}
+	at := u.At
+	if at.IsZero() {
+		at = time.Now()
+	}
 	return Turn{
 		Model:                    model,
 		RequestedModel:           requested,
@@ -467,7 +517,7 @@ func newTurn(model string, u TurnUsage, p Pricing, side bool) Turn {
 		ThoughtsTokens:           u.ThoughtsTokens,
 		ToolUseTokens:            u.ToolUseTokens,
 		CostUSD:                  p.CostUSDForTurn(u),
-		At:                       time.Now(),
+		At:                       at,
 		Unpriced:                 p.Unpriced,
 		Backend:                  p.Backend,
 		Side:                     side,
@@ -513,7 +563,9 @@ func (t *Tracker) AppendUsage(model string, u TurnUsage, p Pricing) Turn {
 func (t *Tracker) AppendUsageDeferred(model string, u TurnUsage, p Pricing) (Turn, func()) {
 	turn := newTurn(model, u, p, false)
 	t.mu.Lock()
+	idx := len(t.turns)
 	t.turns = append(t.turns, turn)
+	t.onTurnSeq = append(t.onTurnSeq, 0)
 	// This call's InputTokens is a measurement of the whole conversation
 	// as sent, so whatever was appended since the last one is now counted
 	// for real and the estimate standing in for it is spent (#975).
@@ -525,9 +577,12 @@ func (t *Tracker) AppendUsageDeferred(model string, u TurnUsage, p Pricing) (Tur
 	cb, onTurn := t.onAppend, t.onTurn
 	t.mu.Unlock()
 	return turn, func() {
-		if onTurn != nil {
-			onTurn(turn)
-		}
+		func() {
+			defer t.markOnTurnDone(idx)
+			if onTurn != nil {
+				onTurn(turn)
+			}
+		}()
 		if cb != nil {
 			cb()
 		}
@@ -578,13 +633,18 @@ func (t *Tracker) AppendSideUsage(model string, u TurnUsage, p Pricing) Turn {
 func (t *Tracker) AppendSideUsageDeferred(model string, u TurnUsage, p Pricing) (Turn, func()) {
 	turn := newTurn(model, u, p, true)
 	t.mu.Lock()
+	idx := len(t.turns)
 	t.turns = append(t.turns, turn)
+	t.onTurnSeq = append(t.onTurnSeq, 0)
 	onTurn, onSideAppend := t.onTurn, t.onSideAppend
 	t.mu.Unlock()
 	return turn, func() {
-		if onTurn != nil {
-			onTurn(turn)
-		}
+		func() {
+			defer t.markOnTurnDone(idx)
+			if onTurn != nil {
+				onTurn(turn)
+			}
+		}()
 		if onSideAppend != nil {
 			onSideAppend()
 		}
@@ -649,6 +709,19 @@ func (t *Tracker) All() []Turn {
 	out := make([]Turn, len(t.turns))
 	copy(out, t.turns)
 	return out
+}
+
+// AllWithOnTurnSeq returns a consistent copy of every recorded turn alongside
+// each turn's SetOnTurn completion sequence (0 while onTurn has not yet
+// completed, > 0 once onTurn has returned or for RestoreTurns, #1275).
+func (t *Tracker) AllWithOnTurnSeq() ([]Turn, []uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	turns := make([]Turn, len(t.turns))
+	copy(turns, t.turns)
+	seqs := make([]uint64, len(t.turns))
+	copy(seqs, t.onTurnSeq)
+	return turns, seqs
 }
 
 // Duration reports wall-clock time since NewTracker was called.

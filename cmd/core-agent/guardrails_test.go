@@ -15,18 +15,29 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
+	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/genai"
+
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/agent/background"
+	"github.com/go-steer/core-agent/v3/pkg/attach"
+	"github.com/go-steer/core-agent/v3/pkg/auth"
 	"github.com/go-steer/core-agent/v3/pkg/compose"
 	"github.com/go-steer/core-agent/v3/pkg/config"
+	"github.com/go-steer/core-agent/v3/pkg/eventlog"
+	"github.com/go-steer/core-agent/v3/pkg/permissions"
 	"github.com/go-steer/core-agent/v3/pkg/pricing"
 	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
@@ -603,5 +614,263 @@ func TestResolveGuardrails_ApprovalTimeout(t *testing.T) {
 	}
 	if _, err := resolveGuardrails(guardrailInputs{ApprovalTimeoutFlag: "not-a-duration"}); err == nil {
 		t.Error("malformed --approval-timeout: got nil error, want error")
+	}
+}
+
+func TestResolveGuardrails_DailyCostPrecedence(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		in         guardrailInputs
+		want       float64
+		wantSource string
+	}{
+		{
+			name:       "unset stays 0 even when unattended",
+			in:         guardrailInputs{Unattended: true},
+			want:       0,
+			wantSource: sourceDailyCostUnset,
+		},
+		{
+			name:       "config sets daily cap",
+			in:         guardrailInputs{DailyCostConfig: f64(50)},
+			want:       50,
+			wantSource: sourceDailyCostConfig,
+		},
+		{
+			name:       "flag overrides config",
+			in:         guardrailInputs{DailyCostFlag: 25, DailyCostFlagSet: true, DailyCostConfig: f64(50)},
+			want:       25,
+			wantSource: sourceDailyCostFlag,
+		},
+		{
+			name:       "explicit flag 0 disables config",
+			in:         guardrailInputs{DailyCostFlag: 0, DailyCostFlagSet: true, DailyCostConfig: f64(50)},
+			want:       0,
+			wantSource: sourceDailyCostFlag,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := resolveGuardrails(tc.in)
+			if err != nil {
+				t.Fatalf("resolveGuardrails: %v", err)
+			}
+			if got.DailyCostUSD != tc.want || got.DailyCostSource != tc.wantSource {
+				t.Errorf("DailyCost = (%v, %q), want (%v, %q)", got.DailyCostUSD, got.DailyCostSource, tc.want, tc.wantSource)
+			}
+		})
+	}
+	if _, err := resolveGuardrails(guardrailInputs{DailyCostFlag: -1, DailyCostFlagSet: true}); err == nil {
+		t.Error("negative --max-daily-cost-usd: got nil error, want error")
+	}
+}
+
+func TestWireDailySpendLedger_InstallsWriterEvenWithDurableStore(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, err := eventlog.Open(ctx, sqlite.Open(filepath.Join(t.TempDir(), "cli-daily.db")))
+	if err != nil {
+		t.Fatalf("eventlog.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	s := &runState{
+		ctx:            ctx,
+		tracker:        usage.NewTracker(),
+		eventlogHandle: h,
+	}
+	s.wireDailySpendLedger(defaultCLISessionID)
+	s.tracker.Append("gemini-2.5-pro", 1_000_000, 0, usage.Pricing{InputPerMTok: 10.0})
+
+	got, err := s.dailySpend.Total(ctx)
+	if err != nil {
+		t.Fatalf("dailySpend.Total: %v", err)
+	}
+	if got < 9.99 || got > 10.01 {
+		t.Fatalf("dailySpend.Total = %v, want 10.0 (primary tracker must write to SpendStore)", got)
+	}
+}
+
+func TestConsumeScheduledTurnEvents_BillsSpendLedger(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tr := usage.NewTracker()
+	ledger := compose.NewDailySpendLedger(nil, "")
+	ledger.InstallOnTracker(ctx, tr, "scheduler", "sched-1")
+
+	ag, err := agent.New(&scheduledUsageLLM{name: "gemini-2.5-pro", inTokens: 1_000_000},
+		agent.WithSession("scheduler", "sched-1"),
+		agent.WithUsageTracker(tr),
+	)
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	text, err := consumeScheduledTurnEvents(ag, nil, usage.Pricing{InputPerMTok: 2.0}, false, ag.Run(ctx, "tick"))
+	if err != nil {
+		t.Fatalf("consumeScheduledTurnEvents: %v", err)
+	}
+	if text != "scheduled-ok" {
+		t.Fatalf("text = %q, want scheduled-ok", text)
+	}
+	got, err := ledger.Total(ctx)
+	if err != nil {
+		t.Fatalf("ledger.Total: %v", err)
+	}
+	if got <= 0 {
+		t.Fatalf("ledger.Total = %v, want > 0 after scheduled turn", got)
+	}
+}
+
+func TestRunMultiSessionScheduledTurn_UsesCustomizedModelPricing(t *testing.T) {
+	// Not parallel: clears the process-global pricing catalog to exercise the
+	// no-global-catalog customized-model path without racing TestCLIBinary_*.
+	usage.SetCatalog(nil)
+	t.Cleanup(func() { usage.SetCatalog(nil) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	wakeLoops := &compose.WakeLoopGroup{}
+	t.Cleanup(func() {
+		cancel()
+		wakeLoops.WaitFor(5 * time.Second)
+	})
+
+	cfg := config.DefaultConfig()
+	cfg.Model.Name = "custom-default-model"
+	cfg.Model.Pricing = config.PricingMap{
+		"custom-swapped-model": {InputPerMTok: 12.0, OutputPerMTok: 0},
+	}
+
+	ledger := compose.NewDailySpendLedger(nil, "")
+	deps := compose.SessionFactoryDeps{
+		DaemonCtx:   ctx,
+		WakeLoops:   wakeLoops,
+		Model:       &scheduledUsageLLM{name: "custom-default-model", inTokens: 1_000_000},
+		PricingRate: usage.Pricing{InputPerMTok: 1.0}, // default model rate ($1/MTok)
+		Template:    permissions.New(permissions.Options{Mode: permissions.ModeYolo}),
+		DailySpend:  ledger,
+		Cfg:         cfg,
+		Customize: func(_ context.Context, _ auth.Caller, c *compose.SessionCustomization) error {
+			c.Model = &scheduledUsageLLM{name: "custom-swapped-model", inTokens: 1_000_000}
+			return nil
+		},
+	}
+
+	err := runMultiSessionScheduledTurn(ctx, deps, compose.ScheduledFire{
+		Workload:  "check",
+		SessionID: "sched-custom-1",
+		Payload:   "run tick",
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("runMultiSessionScheduledTurn: %v", err)
+	}
+	// Must bill at customized model's $12/MTok rate, NOT default model's $1/MTok rate.
+	got, err := ledger.Total(ctx)
+	if err != nil {
+		t.Fatalf("ledger.Total: %v", err)
+	}
+	if got < 11.99 || got > 12.01 {
+		t.Fatalf("ledger.Total = %v, want $12.00 (customized model rate, not $1.00 default rate)", got)
+	}
+}
+
+func TestWireMultiSessionFactory_PropagatesDailyCapToBootAutoContinue(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	h, err := eventlog.Open(ctx, sqlite.Open(filepath.Join(t.TempDir(), "ms-daily-wire.db")))
+	if err != nil {
+		t.Fatalf("eventlog.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	cfg := config.DefaultConfig()
+	cfg.Attach.MultiSession.Enabled = true
+	dailyCap := 25.0
+	cfg.Agent.MaxDailyCostUSD = &dailyCap
+
+	ledger := compose.NewDailySpendLedger(h.Spend, agent.DefaultAppName)
+	s := &runState{
+		ctx:                 ctx,
+		cfg:                 cfg,
+		model:               &scheduledUsageLLM{name: "gemini-2.5-pro", inTokens: 1000},
+		template:            permissions.New(permissions.Options{Mode: permissions.ModeYolo}),
+		eventlogHandle:      h,
+		dailySpend:          ledger,
+		autoContinueEnabled: true,
+	}
+	aclStore, err := attach.NewSessionACLStore(ctx, h.DB)
+	if err != nil {
+		t.Fatalf("NewSessionACLStore: %v", err)
+	}
+	reg := attach.NewSessionRegistryWithStore(aclStore)
+	_, _, _ = s.wireMultiSessionFactory(reg, aclStore, nil, "tok")
+	for i := len(s.cleanups) - 1; i >= 0; i-- {
+		fn := s.cleanups[i]
+		t.Cleanup(fn)
+	}
+	if s.multiSessionFactoryDeps == nil {
+		t.Fatal("wireMultiSessionFactory did not populate multiSessionFactoryDeps")
+	}
+	if s.multiSessionFactoryDeps.DailySpend != ledger {
+		t.Fatal("multiSessionFactoryDeps.DailySpend was not wired to runState.dailySpend")
+	}
+	if s.multiSessionFactoryDeps.Cfg == nil || s.multiSessionFactoryDeps.Cfg.Agent.MaxDailyCostUSD == nil || *s.multiSessionFactoryDeps.Cfg.Agent.MaxDailyCostUSD != 25.0 {
+		t.Fatalf("multiSessionFactoryDeps.Cfg.Agent.MaxDailyCostUSD = %v, want 25.0", s.multiSessionFactoryDeps.Cfg)
+	}
+
+	// End-to-end check: seed an interrupted session plus $30 (> $25 cap) spend
+	// and verify the wired AutoContinueBootScan stands down upfront with 0 boots.
+	created, err := h.Service.Create(ctx, &session.CreateRequest{
+		AppName: agent.DefaultAppName, UserID: "alice", SessionID: "sid-wired-boot",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	ev := session.NewEvent(ctx, "inv-1")
+	ev.Author = "user"
+	ev.Timestamp = time.Now().UTC().Add(-time.Minute)
+	ev.Content = genai.NewContentFromText("unfinished", genai.RoleUser)
+	if err := h.Service.AppendEvent(ctx, created.Session, ev); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+	if err := aclStore.Put(ctx, attach.SessionACLRow{
+		AppName: agent.DefaultAppName, UserID: "alice", SessionID: "sid-wired-boot", Owner: "alice",
+	}); err != nil {
+		t.Fatalf("aclStore.Put: %v", err)
+	}
+	if err := h.Spend.Append(ctx, agent.DefaultAppName, "bob", "sid-big", eventlog.SpendRecord{
+		Author: "gemini-2.5-pro", Tokens: 1000, CostUSD: 30.0, At: time.Now().UTC().Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("Spend.Append: %v", err)
+	}
+	compose.AutoContinueBootScan(*s.multiSessionFactoryDeps, 10)
+	boots, err := h.RecentBoots(ctx, time.Now().Add(-time.Minute))
+	if err != nil || len(boots) != 0 {
+		t.Fatalf("RecentBoots under wired daily cap = (%+v, %v), want empty", boots, err)
+	}
+}
+
+type scheduledUsageLLM struct {
+	name     string
+	inTokens int32
+}
+
+func (l *scheduledUsageLLM) Name() string { return l.name }
+
+func (l *scheduledUsageLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		yield(&adkmodel.LLMResponse{
+			Content: genai.NewContentFromText("scheduled-ok", genai.RoleModel),
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount: l.inTokens,
+				TotalTokenCount:  l.inTokens,
+			},
+			TurnComplete: true,
+		}, nil)
 	}
 }

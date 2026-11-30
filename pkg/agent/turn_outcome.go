@@ -61,13 +61,16 @@ type guardrailState struct {
 	// the duration of one turn.
 	contextBudgetCut bool
 
-	// Cost-ceiling runtime state (#145, #643, #1049, #1299).
+	// Cost-ceiling runtime state (#145, #643, #1049, #1299, #1275).
 	turnStartCost              float64
 	costCeilingExceeded        bool
 	costCeilingReason          string
 	turnStartCostSet           bool
 	turnCeilingTripped         bool
+	dailyPreflightCut          bool
+	dailyStreakIncremented     bool
 	turnCeilingStreak          int
+	lastDailyCheckTurns        int
 	turnPreflightReservedUSD   float64
 	turnPreflightInFlight      map[preflightTurnKey]int
 	turnPreflightEstimates     []costPreflightEstimate
@@ -137,46 +140,56 @@ const (
 type turnSignalKind string
 
 const (
-	signalCostCeilingTurn      turnSignalKind = "cost_ceiling_turn"
-	signalCostCeilingPreflight turnSignalKind = "cost_ceiling_preflight"
-	signalCostCeilingSession   turnSignalKind = "cost_ceiling_session"
-	signalWatchdogTurn         turnSignalKind = "watchdog_turn"
-	signalWatchdogSession      turnSignalKind = "watchdog_session"
-	signalRefusalStorm         turnSignalKind = "refusal_storm"
-	signalContextBudget        turnSignalKind = "context_budget"
+	signalCostCeilingTurn           turnSignalKind = "cost_ceiling_turn"
+	signalCostCeilingPreflight      turnSignalKind = "cost_ceiling_preflight"
+	signalCostCeilingSession        turnSignalKind = "cost_ceiling_session"
+	signalCostCeilingDaily          turnSignalKind = "cost_ceiling_daily"
+	signalCostCeilingDailySibling   turnSignalKind = "cost_ceiling_daily_sibling"
+	signalCostCeilingDailyPreflight turnSignalKind = "cost_ceiling_daily_preflight"
+	signalWatchdogTurn              turnSignalKind = "watchdog_turn"
+	signalWatchdogSession           turnSignalKind = "watchdog_session"
+	signalRefusalStorm              turnSignalKind = "refusal_storm"
+	signalContextBudget             turnSignalKind = "context_budget"
 )
 
 // turnSignal is the input a guardrail arm feeds into reduceTurnSignal.
 type turnSignal struct {
-	kind           turnSignalKind
-	inTurn         bool
-	gen            uint64
-	turnCost       float64
-	inputCost      float64
-	ceilingUSD     float64
-	sessionCost    float64
-	watchdogSignal string
-	rawReason      string
-	repeats        int
-	contextUsed    int
-	contextSize    int
-	contextLimit   int
-	contextTrigger int
+	kind               turnSignalKind
+	inTurn             bool
+	gen                uint64
+	turnCost           float64
+	inputCost          float64
+	ceilingUSD         float64
+	sessionCost        float64
+	dailyCost          float64
+	pendingUSD         float64
+	reservedUSD        float64
+	projectedUSD       float64
+	ownProjectedUSD    float64
+	preflightBeforeReq bool
+	watchdogSignal     string
+	rawReason          string
+	repeats            int
+	contextUsed        int
+	contextSize        int
+	contextLimit       int
+	contextTrigger     int
 }
 
 // turnOutcome is the verdict produced by reduceTurnSignal and executed by
 // applyTurnSignal.
 type turnOutcome struct {
-	action        turnAction
-	guardrail     string
-	haltKind      string
-	reason        string
-	streak        int
-	inTurn        bool
-	emitTrip      bool
-	scrubWatchdog bool
-	degradedKind  string
-	stale         bool
+	action         turnAction
+	guardrail      string
+	haltKind       string
+	reason         string
+	streak         int
+	inTurn         bool
+	emitTrip       bool
+	scrubWatchdog  bool
+	degradedKind   string
+	stale          bool
+	ceilingChanged bool
 }
 
 func (o turnOutcome) stoppedTurn() bool {
@@ -201,6 +214,12 @@ func (a *Agent) reduceTurnSignal(sig turnSignal) turnOutcome {
 		return a.reduceCostCeilingPreflight(sig)
 	case signalCostCeilingSession:
 		return a.reduceCostCeilingSession(sig)
+	case signalCostCeilingDaily:
+		return a.reduceCostCeilingDaily(sig)
+	case signalCostCeilingDailySibling:
+		return a.reduceCostCeilingDailySibling(sig)
+	case signalCostCeilingDailyPreflight:
+		return a.reduceCostCeilingDailyPreflight(sig)
 	case signalWatchdogTurn:
 		return a.reduceWatchdogTurn(sig)
 	case signalWatchdogSession:
@@ -306,6 +325,139 @@ func (a *Agent) reduceCostCeilingSession(sig turnSignal) turnOutcome {
 		guardrail: wire.GuardrailCostCeiling,
 		haltKind:  wire.TurnErrorCostCeiling,
 		reason:    reason,
+		inTurn:    sig.inTurn,
+		emitTrip:  true,
+	}
+}
+
+func (a *Agent) reduceCostCeilingDaily(sig turnSignal) turnOutcome {
+	a.mu.Lock()
+	if sig.gen != 0 && a.turnPreflightGen != sig.gen {
+		a.mu.Unlock()
+		return turnOutcome{action: turnActionContinue, stale: true}
+	}
+	if a.costCeilingExceeded {
+		a.mu.Unlock()
+		return turnOutcome{action: turnActionContinue}
+	}
+	// Revalidate against the live ceiling under a.mu using actual rolling
+	// spend (never an input estimate) so a concurrent AddDailyCostBudget
+	// raising the ceiling above actual spend does not latch a stale halt (#1275).
+	// Distinguished via ceilingChanged (not stale) so preflight retries
+	// admission against the raised ceiling instead of admitting unreserved.
+	liveCeiling := a.costCeiling.MaxDailyUSD
+	if liveCeiling <= 0 || sig.dailyCost < liveCeiling {
+		a.mu.Unlock()
+		return turnOutcome{action: turnActionContinue, ceilingChanged: true}
+	}
+	// Always construct the operator-facing message against liveCeiling so a
+	// concurrent raise that still keeps spend over the live cap reports the
+	// ceiling actually enforced rather than stale pre-check prose (#1275).
+	var reason string
+	if sig.preflightBeforeReq {
+		reason = dailyPreflightExceededReason(sig.dailyCost, liveCeiling)
+	} else {
+		reason = dailyCeilingExceededReason(sig.dailyCost, liveCeiling)
+	}
+	a.costCeilingExceeded = true
+	a.costCeilingReason = reason
+	a.mu.Unlock()
+	return turnOutcome{
+		action:    turnActionHalt,
+		guardrail: wire.GuardrailCostCeiling,
+		haltKind:  wire.TurnErrorCostCeiling,
+		reason:    reason,
+		inTurn:    sig.inTurn,
+		emitTrip:  true,
+	}
+}
+
+// reduceCostCeilingDailySibling cuts an active turn without latching a durable
+// session halt when rolling 24h spend reached MaxDailyUSD because another
+// session pushed shared spend over the cap while this session was mid-turn
+// (this session has not billed a new turn since its last clean daily check,
+// #1275). Does not increment turnCeilingStreak and writes only a non-restorable
+// guardrail-turn-trip row so this sibling resumes automatically after age-out.
+func (a *Agent) reduceCostCeilingDailySibling(sig turnSignal) turnOutcome {
+	a.mu.Lock()
+	if sig.gen != 0 && a.turnPreflightGen != sig.gen {
+		a.mu.Unlock()
+		return turnOutcome{action: turnActionContinue, stale: true}
+	}
+	if a.costCeilingExceeded || a.dailyPreflightCut {
+		a.mu.Unlock()
+		return turnOutcome{action: turnActionContinue}
+	}
+	liveCeiling := a.costCeiling.MaxDailyUSD
+	if liveCeiling <= 0 || sig.dailyCost < liveCeiling {
+		a.mu.Unlock()
+		return turnOutcome{action: turnActionContinue, ceilingChanged: true}
+	}
+	a.dailyPreflightCut = true
+	a.mu.Unlock()
+	return turnOutcome{
+		action:    turnActionCut,
+		guardrail: wire.GuardrailCostCeiling,
+		haltKind:  wire.TurnErrorCostCeiling,
+		reason:    dailySiblingCapReachedReason(sig.dailyCost, liveCeiling),
+		inTurn:    sig.inTurn,
+		emitTrip:  true,
+	}
+}
+
+// reduceCostCeilingDailyPreflight cuts the current turn without latching a
+// permanent session halt when actual rolling 24h spend is still below
+// MaxDailyUSD and only the estimated input/reserved spend would cross the cap.
+// When this session's own rolling 24h spend plus its own in-flight/input
+// estimate reaches MaxDailyUSD (sig.ownProjectedUSD >= liveCeiling), it
+// mirrors reduceCostCeilingPreflight (#1049) by escalating to a durable halt
+// after maxConsecutiveTurnCeilingTrips consecutive cuts so a self-oversized
+// session cannot spin a wake loop forever. When another session's spend is
+// what pushed the shared rolling 24h window near the cap
+// (sig.ownProjectedUSD < liveCeiling), this session is an innocent sibling:
+// it cuts only the active turn without incrementing turnCeilingStreak or
+// latching a durable halt so it resumes automatically once older spend rolls
+// out of the 24h window (#1275).
+func (a *Agent) reduceCostCeilingDailyPreflight(sig turnSignal) turnOutcome {
+	a.mu.Lock()
+	if sig.gen != 0 && a.turnPreflightGen != sig.gen {
+		a.mu.Unlock()
+		return turnOutcome{action: turnActionContinue, stale: true}
+	}
+	if a.costCeilingExceeded || a.dailyPreflightCut {
+		a.mu.Unlock()
+		return turnOutcome{action: turnActionContinue}
+	}
+	liveCeiling := a.costCeiling.MaxDailyUSD
+	if liveCeiling <= 0 || sig.projectedUSD < liveCeiling {
+		a.mu.Unlock()
+		return turnOutcome{action: turnActionContinue, ceilingChanged: true}
+	}
+	a.dailyPreflightCut = true
+	reason := dailyPreflightProjectedReason(sig.dailyCost, sig.pendingUSD, sig.reservedUSD, sig.inputCost, sig.projectedUSD, liveCeiling)
+	action := turnActionCut
+	streak := 0
+	if sig.ownProjectedUSD >= liveCeiling {
+		a.dailyStreakIncremented = true
+		a.turnCeilingStreak++
+		streak = a.turnCeilingStreak
+		if streak >= maxConsecutiveTurnCeilingTrips {
+			action = turnActionEscalate
+			reason = fmt.Sprintf(
+				"daily cost ceiling preflight halted the session: %d turns in a row were refused before sending because projected rolling 24h spend ($%.4f including $%.4f estimated input) would reach the $%.4f daily ceiling. Agent will refuse new turns until the operator resets it (/guardrail reset, or POST /sessions/{id}/guardrails/reset).",
+				streak, sig.projectedUSD, sig.inputCost, liveCeiling,
+			)
+			a.costCeilingExceeded = true
+			a.costCeilingReason = reason
+		}
+	}
+	a.mu.Unlock()
+	return turnOutcome{
+		action:    action,
+		guardrail: wire.GuardrailCostCeiling,
+		haltKind:  wire.TurnErrorCostCeiling,
+		reason:    reason,
+		streak:    streak,
 		inTurn:    sig.inTurn,
 		emitTrip:  true,
 	}

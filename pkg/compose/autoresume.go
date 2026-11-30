@@ -18,6 +18,7 @@ package compose
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -72,6 +73,14 @@ type AutoResumeConfig struct {
 	LeaseLost       <-chan struct{}
 	Logger          *slog.Logger
 	Resume          AutoResumeFunc
+	// MaxDailyCostUSD, when > 0, makes AutoResumer stand down whenever
+	// rolling 24-hour spend across AppName has reached or exceeded the
+	// daily cap (#1275). Queried via DailySpendSource when non-nil, else
+	// Handle.Spend.FoldSince. AutoResumer is the exported boot-resume
+	// helper for external embedders (core-agent's built-in daemon enforces
+	// the same stand-down via AutoContinueBootScan / AutoContinueStartupSession).
+	MaxDailyCostUSD  float64
+	DailySpendSource func(context.Context) (float64, error)
 	// BeforeResume is an optional test hook invoked after scan and before the
 	// M1 supersession check on each candidate.
 	BeforeResume func(sessionID string)
@@ -85,12 +94,13 @@ type AutoResumer struct {
 }
 
 type autoResumeCandidate struct {
-	userID        string
-	sessionID     string
-	interruptedAt time.Time
-	lastEventTime time.Time
-	eventCount    int
-	repairable    []effects.DanglingIntent
+	userID            string
+	sessionID         string
+	interruptedAt     time.Time
+	lastEventTime     time.Time
+	eventCount        int
+	repairable        []effects.DanglingIntent
+	dailyExtensionUSD float64
 }
 
 // NewAutoResumer constructs a boot-time AutoResumer.
@@ -125,7 +135,13 @@ func (a *AutoResumer) Run(ctx context.Context) int {
 	if a.stopped(ctx) {
 		return 0
 	}
-	candidates, err := a.scanCandidates(ctx)
+	dailySpent, err := a.queryDailySpend(ctx)
+	if err != nil {
+		a.cfg.Logger.Warn("auto-resume standing down: daily spend query failed (failing closed)",
+			"max_daily_cost_usd", a.cfg.MaxDailyCostUSD, "error", err.Error())
+		return 0
+	}
+	candidates, err := a.scanCandidates(ctx, dailySpent)
 	if err != nil {
 		a.cfg.Logger.Error("auto-resume boot scan failed", "error", err.Error())
 		return 0
@@ -149,11 +165,49 @@ func (a *AutoResumer) Run(ctx context.Context) int {
 			a.cfg.Logger.Info("auto-resume pass stopped by context or lease loss")
 			break
 		}
+		if a.cfg.MaxDailyCostUSD > 0 {
+			curSpent, derr := a.queryDailySpend(ctx)
+			if derr != nil {
+				a.cfg.Logger.Warn("auto-resume standing down: daily spend query failed (failing closed)",
+					"max_daily_cost_usd", a.cfg.MaxDailyCostUSD, "error", derr.Error())
+				break
+			}
+			effCap := a.cfg.MaxDailyCostUSD + c.dailyExtensionUSD
+			if curSpent >= effCap {
+				a.cfg.Logger.Info("auto-resume standing down for session: rolling 24h daily cost ceiling exceeded",
+					"session", c.sessionID, "daily_spend_usd", curSpent, "effective_max_daily_cost_usd", effCap)
+				continue
+			}
+		}
 		if a.resumeCandidate(ctx, c) {
 			resumed++
 		}
 	}
 	return resumed
+}
+
+func (a *AutoResumer) queryDailySpend(ctx context.Context) (float64, error) {
+	if a.cfg.MaxDailyCostUSD <= 0 {
+		return 0, nil
+	}
+	qctx, cancel := withDailySpendQueryTimeout(ctx)
+	defer cancel()
+	switch {
+	case a.cfg.DailySpendSource != nil:
+		return a.cfg.DailySpendSource(qctx)
+	case a.cfg.Handle != nil && a.cfg.Handle.Spend != nil:
+		if l := lookupDefaultDailySpendLedger(a.cfg.Handle.Spend, a.cfg.AppName); l != nil {
+			return l.Total(qctx)
+		}
+		cutoff := a.now().UTC().Add(-DailySpendWindow)
+		st, err := a.cfg.Handle.Spend.FoldSince(qctx, a.cfg.AppName, cutoff)
+		if err != nil {
+			return 0, err
+		}
+		return st.Session.CostUSD, nil
+	default:
+		return 0, errors.New("auto-resume: daily cost ceiling configured without spend source or durable spend store")
+	}
 }
 
 func (a *AutoResumer) stopped(ctx context.Context) bool {
@@ -168,7 +222,7 @@ func (a *AutoResumer) stopped(ctx context.Context) bool {
 	}
 }
 
-func (a *AutoResumer) scanCandidates(ctx context.Context) ([]autoResumeCandidate, error) {
+func (a *AutoResumer) scanCandidates(ctx context.Context, dailySpent float64) ([]autoResumeCandidate, error) {
 	resp, err := a.cfg.Handle.Service.List(ctx, &session.ListRequest{
 		AppName: a.cfg.AppName,
 		UserID:  a.cfg.UserID,
@@ -184,7 +238,7 @@ func (a *AutoResumer) scanCandidates(ctx context.Context) ([]autoResumeCandidate
 		if isSkippedSessionID(s.ID()) {
 			continue
 		}
-		if c, ok := a.inspectSession(ctx, s.UserID(), s.ID()); ok {
+		if c, ok := a.inspectSession(ctx, s.UserID(), s.ID(), dailySpent); ok {
 			out = append(out, c)
 		}
 	}
@@ -197,7 +251,7 @@ func isSkippedSessionID(sessionID string) bool {
 		sessionID == schedulingLeaseSessionID
 }
 
-func (a *AutoResumer) inspectSession(ctx context.Context, userID, sessionID string) (autoResumeCandidate, bool) {
+func (a *AutoResumer) inspectSession(ctx context.Context, userID, sessionID string, dailySpent float64) (autoResumeCandidate, bool) {
 	full, err := a.cfg.Handle.Service.Get(ctx, &session.GetRequest{
 		AppName:   a.cfg.AppName,
 		UserID:    userID,
@@ -210,8 +264,17 @@ func (a *AutoResumer) inspectSession(ctx context.Context, userID, sessionID stri
 	if len(eventlog.ScanPendingParks(events)) > 0 {
 		return autoResumeCandidate{}, false
 	}
-	if a.sessionGuardrailHalted(ctx, userID, sessionID, events) {
+	halted, dailyExt := a.sessionGuardrailState(ctx, userID, sessionID, events)
+	if halted {
 		return autoResumeCandidate{}, false
+	}
+	if a.cfg.MaxDailyCostUSD > 0 {
+		effCap := a.cfg.MaxDailyCostUSD + dailyExt
+		if dailySpent >= effCap {
+			a.cfg.Logger.Info("auto-resume standing down for session: rolling 24h daily cost ceiling exceeded",
+				"session", sessionID, "daily_spend_usd", dailySpent, "effective_max_daily_cost_usd", effCap)
+			return autoResumeCandidate{}, false
+		}
 	}
 	lastEv, unhandled := lastEventIsUnhandledCall(events, a.cfg.SubAgentNames)
 	if !unhandled {
@@ -253,12 +316,13 @@ func (a *AutoResumer) inspectSession(ctx context.Context, userID, sessionID stri
 	}
 	count, lastTime := snapshotCountAndTime(events)
 	return autoResumeCandidate{
-		userID:        userID,
-		sessionID:     sessionID,
-		interruptedAt: interruptedAt,
-		lastEventTime: lastTime,
-		eventCount:    count,
-		repairable:    repairable,
+		userID:            userID,
+		sessionID:         sessionID,
+		interruptedAt:     interruptedAt,
+		lastEventTime:     lastTime,
+		eventCount:        count,
+		repairable:        repairable,
+		dailyExtensionUSD: dailyExt,
 	}, true
 }
 
@@ -441,22 +505,23 @@ func (a *AutoResumer) recordAttempt(ctx context.Context, userID, sessionID strin
 	return a.cfg.Handle.Service.AppendEvent(ctx, sess, ev)
 }
 
-// sessionGuardrailHalted reports whether durable guardrail state leaves
-// sessionID halted. Mirrors Agent.RestoreGuardrails: reads GuardrailStore
-// first when present (falling back to FoldGuardrailEvents on legacy sessions
-// or read errors) so direct GuardrailStore mutations stay consistent with
-// eventlog-folded state (#1300).
-func (a *AutoResumer) sessionGuardrailHalted(ctx context.Context, userID, sessionID string, events session.Events) bool {
+// sessionGuardrailState reports whether durable guardrail state leaves
+// sessionID halted alongside any persisted per-session daily budget extension
+// (#1275, #1300). Mirrors Agent.RestoreGuardrails: reads GuardrailStore first
+// when present (falling back to FoldGuardrailEvents on legacy sessions or read
+// errors) so direct GuardrailStore mutations stay consistent with folded state.
+func (a *AutoResumer) sessionGuardrailState(ctx context.Context, userID, sessionID string, events session.Events) (halted bool, dailyExtUSD float64) {
 	if a.cfg.Handle != nil && a.cfg.Handle.Guardrail != nil {
 		gs, needsLegacy, err := a.cfg.Handle.Guardrail.LoadWithLegacyCheck(ctx, a.cfg.AppName, userID, sessionID)
 		if err == nil && !needsLegacy {
-			return gs.WatchdogTripped || gs.CostTripped
+			return gs.WatchdogTripped || gs.CostTripped, gs.DailyBudgetExtensionUSD
 		}
 	}
 	if events == nil {
-		return false
+		return false, 0
 	}
-	return wire.FoldGuardrailEvents(events.All()).Halted()
+	st := wire.FoldGuardrailEvents(events.All())
+	return st.Halted(), st.DailyBudgetAddedUSD
 }
 
 // lastEventIsUnhandledCall reports whether the trailing visible event in events

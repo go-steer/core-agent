@@ -255,12 +255,18 @@ type SessionFactoryDeps struct {
 	MemoryRouter   *memory.Router
 	MemorySettings agent.MemorySettings
 	EventlogHandle *eventlog.Handle
-	PricingRate    usage.Pricing
-	ProjectRoot    string
-	UserRoot       string
-	HomeAgentsDir  string
-	AgentsDir      string
-	UsersDir       string
+	// DailySpend is the shared daemon-wide rolling 24-hour spend ledger
+	// wired onto every created and resumed session (#1275). Optional:
+	// when left nil, BuildSessionFactory, BuildSessionResumer, direct
+	// ReproduceAgent calls, and AutoContinueBootScan share a process-wide
+	// default ledger keyed by (EventlogHandle.Spend, app).
+	DailySpend    *DailySpendLedger
+	PricingRate   usage.Pricing
+	ProjectRoot   string
+	UserRoot      string
+	HomeAgentsDir string
+	AgentsDir     string
+	UsersDir      string
 	// ContentRoots are operator-declared external directories trusted as
 	// additional instruction/skill scopes (config content_roots +
 	// --agents-content-dir), already resolved to absolute paths. Threaded
@@ -493,6 +499,7 @@ var newSessionTracker = usage.NewTracker
 // itself, because that would self-register via the legacy Register()
 // (no Owner stamp), losing the ACL ownership that's the whole point.
 func BuildSessionFactory(deps SessionFactoryDeps) attach.SessionFactory {
+	deps.DailySpend = deps.resolvedDailySpend()
 	return func(_ context.Context, caller auth.Caller) (attach.Registrant, context.CancelFunc, error) {
 		return ReproduceAgent(deps, caller, newSessionID(), "created")
 	}
@@ -692,17 +699,10 @@ func ReproduceAgent(deps SessionFactoryDeps, caller auth.Caller, sid string, ori
 		fmt.Fprintf(os.Stderr, "core-agent: session %s spend restored from %s (%d turns)\n", sid, path, n)
 	}
 
-	// Durable spend ledger (#1433): every subsequent Turn this tracker
-	// bills is appended to agent_budget_spend at the price it was billed.
-	// Installed after restoreResumedTracker so a mid-stream failure during
-	// event-fallback replay never commits a partial ledger. Nil Spend (no
-	// eventlog, or a non-SQL Handle) installs nothing and the session runs
-	// on the in-memory tracker alone.
-	if deps.EventlogHandle != nil {
-		installSpendLedger(deps.DaemonCtx, deps.EventlogHandle.Spend, sessionTracker, caller.Identity, sid)
-	}
-
-	opts = append(opts, agent.WithUsageTracker(sessionTracker))
+	// Durable spend ledger (#1433) and shared rolling 24h daily ledger
+	// (#1275): installed after restoreResumedTracker so a mid-stream
+	// failure during event-fallback replay never commits a partial ledger.
+	opts = wireSessionSpendLedger(deps, caller, sid, sessionTracker, opts)
 	// Context-window compaction (Mechanism A). Default-on unless
 	// --no-compact was passed. Without this wiring, /compact against
 	// session-created agents errored with agent.ErrNoCompactor even
@@ -724,33 +724,11 @@ func ReproduceAgent(deps SessionFactoryDeps, caller auth.Caller, sid string, ori
 			opts = append(opts, agent.WithoutMarkTaskDoneTool())
 		}
 	}
-	// Cost-ceiling kill switch (#145). The zero-value CostCeiling is
-	// a no-op, so this is safe to always append; enforcement runs
-	// only when either bound in Cfg.Agent is > 0. Config-driven
-	// only — the operator's --max-turn-cost-usd /
-	// --max-session-cost-usd CLI flags are already merged into
-	// Cfg.Agent before deps is built.
-	if deps.Cfg != nil {
-		ceiling := agent.CostCeiling{}
-		if deps.Cfg.Agent.MaxTurnCostUSD != nil {
-			ceiling.MaxTurnUSD = *deps.Cfg.Agent.MaxTurnCostUSD
-		}
-		if deps.Cfg.Agent.MaxSessionCostUSD != nil {
-			ceiling.MaxSessionUSD = *deps.Cfg.Agent.MaxSessionCostUSD
-		}
-		if ceiling.MaxTurnUSD > 0 || ceiling.MaxSessionUSD > 0 {
-			opts = append(opts, agent.WithCostCeiling(ceiling))
-		}
-		if deps.Cfg.Agent.MaxWallclockSeconds > 0 {
-			opts = append(opts, agent.WithMaxWallclock(time.Duration(deps.Cfg.Agent.MaxWallclockSeconds)*time.Second))
-		}
-		if deps.Cfg.Agent.MaxSteps > 0 {
-			opts = append(opts, agent.WithMaxSteps(deps.Cfg.Agent.MaxSteps))
-		}
-		if deps.Cfg.Agent.FinalReport {
-			opts = append(opts, agent.WithFinalReport(true))
-		}
-	}
+	// Cost-ceiling kill switch (#145, #1275) + wallclock/step limits.
+	// CLI flags (--max-turn-cost-usd / --max-session-cost-usd /
+	// --max-daily-cost-usd) are already merged into Cfg.Agent before
+	// deps is built.
+	opts = appendSessionCeilingAndLimits(deps.Cfg, opts)
 	// Behavioral watchdog (#123/#623), resolved once by the CLI and
 	// applied uniformly to every session-created agent (#642). Alerts
 	// carry the session ID so a pod log with many tenants stays
@@ -903,7 +881,82 @@ func BuildSessionResumer(deps SessionFactoryDeps) attach.SessionResumer {
 	if deps.ACLStore == nil {
 		return nil
 	}
+	deps.DailySpend = deps.resolvedDailySpend()
 	return &sessionResumer{deps: deps}
+}
+
+func (deps SessionFactoryDeps) resolvedDailySpend() *DailySpendLedger {
+	if deps.DailySpend != nil {
+		return deps.DailySpend
+	}
+	return defaultDailySpendLedger(spendStoreFromHandle(deps.EventlogHandle), spendLedgerApp)
+}
+
+func spendStoreFromHandle(h *eventlog.Handle) *eventlog.SpendStore {
+	if h == nil {
+		return nil
+	}
+	return h.Spend
+}
+
+func wireSessionSpendLedger(deps SessionFactoryDeps, caller auth.Caller, sid string, sessionTracker *usage.Tracker, opts []agent.Option) []agent.Option {
+	durableStore := spendStoreFromHandle(deps.EventlogHandle)
+	daily := deps.resolvedDailySpend()
+	switch {
+	case durableStore != nil && daily != nil && daily.store == durableStore && daily.app == spendLedgerApp:
+		// DailySpend shares the exact same (store, app): installing its writer
+		// feeds both per-session durable resume (#1433) and FoldSince without
+		// duplicate DB writes.
+		daily.InstallOnTracker(deps.DaemonCtx, sessionTracker, caller.Identity, sid)
+	case durableStore != nil && daily != nil:
+		// DailySpend is in-memory or scoped to a different store/app: compose
+		// both writers so per-session durable persistence (#1433) is never lost.
+		durableWrite := newSpendLedgerTurnWriter(deps.DaemonCtx, durableStore, spendLedgerApp, caller.Identity, sid)
+		dailyWrite := daily.turnWriter(deps.DaemonCtx, caller.Identity, sid)
+		sessionTracker.SetOnTurn(func(turn usage.Turn) {
+			durableWrite(turn)
+			if dailyWrite != nil {
+				dailyWrite(turn)
+			}
+		})
+	case durableStore != nil:
+		installSpendLedger(deps.DaemonCtx, durableStore, sessionTracker, caller.Identity, sid)
+	case daily != nil:
+		daily.InstallOnTracker(deps.DaemonCtx, sessionTracker, caller.Identity, sid)
+	}
+	if daily != nil {
+		opts = append(opts, agent.WithDailySpendSource(daily.Total))
+	}
+	return append(opts, agent.WithUsageTracker(sessionTracker))
+}
+
+func appendSessionCeilingAndLimits(cfg *config.Config, opts []agent.Option) []agent.Option {
+	if cfg == nil {
+		return opts
+	}
+	ceiling := agent.CostCeiling{}
+	if cfg.Agent.MaxTurnCostUSD != nil {
+		ceiling.MaxTurnUSD = *cfg.Agent.MaxTurnCostUSD
+	}
+	if cfg.Agent.MaxSessionCostUSD != nil {
+		ceiling.MaxSessionUSD = *cfg.Agent.MaxSessionCostUSD
+	}
+	if cfg.Agent.MaxDailyCostUSD != nil {
+		ceiling.MaxDailyUSD = *cfg.Agent.MaxDailyCostUSD
+	}
+	if ceiling.MaxTurnUSD > 0 || ceiling.MaxSessionUSD > 0 || ceiling.MaxDailyUSD > 0 {
+		opts = append(opts, agent.WithCostCeiling(ceiling))
+	}
+	if cfg.Agent.MaxWallclockSeconds > 0 {
+		opts = append(opts, agent.WithMaxWallclock(time.Duration(cfg.Agent.MaxWallclockSeconds)*time.Second))
+	}
+	if cfg.Agent.MaxSteps > 0 {
+		opts = append(opts, agent.WithMaxSteps(cfg.Agent.MaxSteps))
+	}
+	if cfg.Agent.FinalReport {
+		opts = append(opts, agent.WithFinalReport(true))
+	}
+	return opts
 }
 
 // sessionResumer implements attach.SessionResumer using the shared

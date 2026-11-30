@@ -65,12 +65,13 @@ const (
 
 // Metadata keys carried on the durable guardrail rows.
 const (
-	guardrailMetaSource    = "source"
-	guardrailMetaGuardrail = "guardrail"
-	guardrailMetaReason    = "reason"
-	guardrailMetaReset     = "reset"
-	guardrailMetaCaller    = "caller"
-	guardrailMetaBudget    = "budget_added_usd"
+	guardrailMetaSource      = "source"
+	guardrailMetaGuardrail   = "guardrail"
+	guardrailMetaReason      = "reason"
+	guardrailMetaReset       = "reset"
+	guardrailMetaCaller      = "caller"
+	guardrailMetaBudget      = "budget_added_usd"
+	guardrailMetaDailyBudget = "daily_budget_added_usd"
 )
 
 // GuardrailPersistedState is the halt state folded out of a session's
@@ -89,6 +90,11 @@ type GuardrailPersistedState struct {
 	// per-session ceiling, so an operator who bought $5 of headroom
 	// doesn't lose it to a pod roll and re-halt at the old bar.
 	BudgetAddedUSD float64
+
+	// DailyBudgetAddedUSD is the total daily-ceiling runway operators
+	// granted across resets for this session (#1275). Applied on top of
+	// the configured MaxDailyUSD when that bound is enabled.
+	DailyBudgetAddedUSD float64
 }
 
 // Halted reports whether the folded state leaves the session refusing
@@ -119,6 +125,12 @@ func NewGuardrailTripEvent(guardrail, reason string) *session.Event {
 // restart (#643): CustomMetadata carries who did it, what was cleared,
 // and how much budget was added.
 func NewGuardrailResetAuditEvent(identity string, reset []string, budgetUSD float64) *session.Event {
+	return NewGuardrailResetAuditEventWithDaily(identity, reset, budgetUSD, 0)
+}
+
+// NewGuardrailResetAuditEventWithDaily builds the durable reset audit row
+// recording both per-session and per-day budget extensions (#1275).
+func NewGuardrailResetAuditEventWithDaily(identity string, reset []string, sessionBudgetUSD, dailyBudgetUSD float64) *session.Event {
 	ev := session.NewEvent(context.Background(), GuardrailResetEventName)
 	ev.Author = GuardrailResetEventAuthor
 	meta := map[string]any{
@@ -128,8 +140,11 @@ func NewGuardrailResetAuditEvent(identity string, reset []string, budgetUSD floa
 	if identity != "" {
 		meta[guardrailMetaCaller] = identity
 	}
-	if budgetUSD > 0 {
-		meta[guardrailMetaBudget] = budgetUSD
+	if sessionBudgetUSD > 0 {
+		meta[guardrailMetaBudget] = sessionBudgetUSD
+	}
+	if dailyBudgetUSD > 0 {
+		meta[guardrailMetaDailyBudget] = dailyBudgetUSD
 	}
 	ev.CustomMetadata = meta
 	return ev
@@ -170,6 +185,9 @@ func FoldGuardrailEvents(events iter.Seq[*session.Event]) GuardrailPersistedStat
 			}
 			if usd, ok := ev.CustomMetadata[guardrailMetaBudget].(float64); ok && usd > 0 {
 				out.BudgetAddedUSD += usd
+			}
+			if usd, ok := ev.CustomMetadata[guardrailMetaDailyBudget].(float64); ok && usd > 0 {
+				out.DailyBudgetAddedUSD += usd
 			}
 		}
 	}

@@ -26,25 +26,27 @@ import (
 )
 
 const (
-	guardrailTripAuthor   = "agent/guardrail-trip"
-	guardrailResetAuthor  = "attach/guardrail-reset"
-	guardrailKindWatchdog = "watchdog"
-	guardrailKindCost     = "cost_ceiling"
-	guardrailMetaBudget   = "budget_added_usd"
+	guardrailTripAuthor      = "agent/guardrail-trip"
+	guardrailResetAuthor     = "attach/guardrail-reset"
+	guardrailKindWatchdog    = "watchdog"
+	guardrailKindCost        = "cost_ceiling"
+	guardrailMetaBudget      = "budget_added_usd"
+	guardrailMetaDailyBudget = "daily_budget_added_usd"
 )
 
 // GuardrailState is the durable row in agent_guardrail_state tracking
 // whether a session's watchdog or cost ceiling has tripped and any
 // cumulative operator-granted budget extensions (#1360).
 type GuardrailState struct {
-	AppName            string  `gorm:"primaryKey;not null"`
-	UserID             string  `gorm:"primaryKey;not null"`
-	SessionID          string  `gorm:"primaryKey;not null"`
-	WatchdogTripped    bool    `gorm:"not null;default:false"`
-	WatchdogReason     string  `gorm:"type:text"`
-	CostTripped        bool    `gorm:"not null;default:false"`
-	CostReason         string  `gorm:"type:text"`
-	BudgetExtensionUSD float64 `gorm:"not null;default:0"`
+	AppName                 string  `gorm:"primaryKey;not null"`
+	UserID                  string  `gorm:"primaryKey;not null"`
+	SessionID               string  `gorm:"primaryKey;not null"`
+	WatchdogTripped         bool    `gorm:"not null;default:false"`
+	WatchdogReason          string  `gorm:"type:text"`
+	CostTripped             bool    `gorm:"not null;default:false"`
+	CostReason              string  `gorm:"type:text"`
+	BudgetExtensionUSD      float64 `gorm:"not null;default:0"`
+	DailyBudgetExtensionUSD float64 `gorm:"not null;default:0"`
 	// LastEventID records the most recent reset event ID that added to
 	// BudgetExtensionUSD so fallback retries cannot double-apply an
 	// additive budget extension (trip/clear assignments are naturally
@@ -214,12 +216,26 @@ func (s *GuardrailStore) AddBudgetExtension(ctx context.Context, appName, userID
 		return nil
 	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		return addBudgetExtensionOnDB(tx, appName, userID, sessionID, addUSD, "")
+		return addBudgetExtensionsOnDB(tx, appName, userID, sessionID, addUSD, 0, "")
 	})
 }
 
-func addBudgetExtensionOnDB(db *gorm.DB, appName, userID, sessionID string, addUSD float64, eventID string) error {
+// AddDailyBudgetExtension adds a positive USD daily-ceiling extension to the
+// session's durable guardrail state (#1275). Non-positive addUSD is a no-op.
+func (s *GuardrailStore) AddDailyBudgetExtension(ctx context.Context, appName, userID, sessionID string, addUSD float64) error {
+	if s == nil || s.db == nil {
+		return errors.New("eventlog: GuardrailStore is nil")
+	}
 	if addUSD <= 0 {
+		return nil
+	}
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return addBudgetExtensionsOnDB(tx, appName, userID, sessionID, 0, addUSD, "")
+	})
+}
+
+func addBudgetExtensionsOnDB(db *gorm.DB, appName, userID, sessionID string, addSessionUSD, addDailyUSD float64, eventID string) error {
+	if addSessionUSD <= 0 && addDailyUSD <= 0 {
 		return nil
 	}
 	if err := ensureStateOnDB(db, appName, userID, sessionID); err != nil {
@@ -227,8 +243,13 @@ func addBudgetExtensionOnDB(db *gorm.DB, appName, userID, sessionID string, addU
 	}
 	now := time.Now().UTC()
 	updates := map[string]any{
-		"budget_extension_usd": gorm.Expr("budget_extension_usd + ?", addUSD),
-		"updated_at":           now,
+		"updated_at": now,
+	}
+	if addSessionUSD > 0 {
+		updates["budget_extension_usd"] = gorm.Expr("budget_extension_usd + ?", addSessionUSD)
+	}
+	if addDailyUSD > 0 {
+		updates["daily_budget_extension_usd"] = gorm.Expr("daily_budget_extension_usd + ?", addDailyUSD)
 	}
 	q := db.Model(&GuardrailState{}).
 		Where("app_name = ? AND user_id = ? AND session_id = ?", appName, userID, sessionID)
@@ -254,12 +275,13 @@ func (s *GuardrailStore) SaveState(ctx context.Context, st GuardrailState) error
 	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "app_name"}, {Name: "user_id"}, {Name: "session_id"}},
 		DoUpdates: clause.Assignments(map[string]any{
-			"watchdog_tripped":     st.WatchdogTripped,
-			"watchdog_reason":      st.WatchdogReason,
-			"cost_tripped":         st.CostTripped,
-			"cost_reason":          st.CostReason,
-			"budget_extension_usd": st.BudgetExtensionUSD,
-			"updated_at":           now,
+			"watchdog_tripped":           st.WatchdogTripped,
+			"watchdog_reason":            st.WatchdogReason,
+			"cost_tripped":               st.CostTripped,
+			"cost_reason":                st.CostReason,
+			"budget_extension_usd":       st.BudgetExtensionUSD,
+			"daily_budget_extension_usd": st.DailyBudgetExtensionUSD,
+			"updated_at":                 now,
 		}),
 	}).Create(&st).Error; err != nil {
 		return fmt.Errorf("eventlog: save guardrail state: %w", err)
@@ -444,8 +466,10 @@ func applyGuardrailEventOnDB(db *gorm.DB, sess session.Session, ev *session.Even
 				}
 			}
 		}
-		if add := guardrailFloatMeta(ev.CustomMetadata[guardrailMetaBudget]); add > 0 {
-			return addBudgetExtensionOnDB(db.Session(&gorm.Session{NewDB: true}), appName, userID, sessionID, add, ev.ID)
+		addSession := guardrailFloatMeta(ev.CustomMetadata[guardrailMetaBudget])
+		addDaily := guardrailFloatMeta(ev.CustomMetadata[guardrailMetaDailyBudget])
+		if addSession > 0 || addDaily > 0 {
+			return addBudgetExtensionsOnDB(db.Session(&gorm.Session{NewDB: true}), appName, userID, sessionID, addSession, addDaily, ev.ID)
 		}
 	}
 	return nil

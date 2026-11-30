@@ -1351,6 +1351,13 @@ type AgentConfig struct {
 	// where individual turns are reasonable but the session adds up.
 	MaxSessionCostUSD *float64 `json:"max_session_cost_usd,omitempty"`
 
+	// MaxDailyCostUSD caps the process-wide rolling 24-hour spend across
+	// all sessions in the daemon (and standalone CLI runs sharing a
+	// session database) (#1275). Pointer so unset is distinguishable
+	// from an explicit 0 (disabled). Negative values are rejected at
+	// load time. Mirrored by --max-daily-cost-usd (flag beats config).
+	MaxDailyCostUSD *float64 `json:"max_daily_cost_usd,omitempty"`
+
 	// AutoContinue controls continuing restart-interrupted turns
 	// automatically (#539, #559, docs/auto-continue-design.md). Nil/absent
 	// leaves the feature at its precondition-gated default (on for a
@@ -3417,14 +3424,20 @@ func (c *Config) validateA2A() error {
 }
 
 func validateAgentBudgets(a *AgentConfig) error {
-	if a.MaxTurnCostUSD != nil {
-		if v := *a.MaxTurnCostUSD; v < 0 {
-			return fmt.Errorf("config: agent.max_turn_cost_usd=%v must be >= 0 (0 disables, positive enforces)", v)
+	for _, bound := range []struct {
+		name string
+		val  *float64
+	}{
+		{"agent.max_turn_cost_usd", a.MaxTurnCostUSD},
+		{"agent.max_session_cost_usd", a.MaxSessionCostUSD},
+		{"agent.max_daily_cost_usd", a.MaxDailyCostUSD},
+	} {
+		if bound.val == nil {
+			continue
 		}
-	}
-	if a.MaxSessionCostUSD != nil {
-		if v := *a.MaxSessionCostUSD; v < 0 {
-			return fmt.Errorf("config: agent.max_session_cost_usd=%v must be >= 0 (0 disables, positive enforces)", v)
+		v := *bound.val
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("config: %s=%v must be >= 0 (0 disables, positive enforces)", bound.name, v)
 		}
 	}
 	if a.MaxWallclockSeconds < 0 {

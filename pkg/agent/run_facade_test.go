@@ -904,7 +904,7 @@ func TestFacadeSubagents_MCPToolsServerMatchingAndSchemaScope(t *testing.T) {
 		_, _, err := buildSingleFacadeSubagent(
 			context.Background(), OneShotConfig{}, spec, config.DefaultConfig(),
 			&scriptedFacadeLLM{}, "", permissions.New(permissions.Options{Mode: permissions.ModeYolo}),
-			usage.NewTracker(), nil, nil, nil, nil, "", projectRoot, agentsDir, nil, MemorySettings{},
+			usage.NewTracker(), nil, nil, nil, nil, "", projectRoot, agentsDir, nil, MemorySettings{}, nil,
 		)
 		if err == nil || !strings.Contains(err.Error(), "path escapes scope root") {
 			t.Fatalf("buildSingleFacadeSubagent err = %v, want path escapes scope root", err)

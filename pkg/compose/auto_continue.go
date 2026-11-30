@@ -45,6 +45,7 @@ import (
 
 	"github.com/go-steer/core-agent/v3/internal/effects"
 	"github.com/go-steer/core-agent/v3/pkg/agent"
+	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/attachadapter"
 	"github.com/go-steer/core-agent/v3/pkg/auth"
 	"github.com/go-steer/core-agent/v3/pkg/eventlog"
@@ -531,6 +532,19 @@ func autoContinueStartupPass(ctx context.Context, cfg AutoContinueConfig, ag *ag
 		fmt.Fprintf(os.Stderr, "core-agent: session %s: auto-continue: unacknowledged mutating tool call in flight; standing down until operator acks effects\n", sid)
 		return
 	}
+	// Restore durable guardrail state (including any per-session daily budget
+	// extension from /guardrail reset +N) before checking the daily ceiling so
+	// an explicitly extended session resumes cleanly on restart (#1275).
+	_ = ag.RestoreGuardrails(ctx)
+	if ag.CostCeilingLimits().MaxDailyUSD > 0 {
+		if retrip, spent, maxDaily, derr := ag.WouldRetripDailyCostCeiling(ctx); derr != nil {
+			trig.logf("standing down: daily spend query failed (failing closed): %v", derr)
+			return
+		} else if retrip {
+			trig.logf("standing down: rolling 24h daily cost ceiling exceeded ($%.2f >= $%.2f)", spent, maxDaily)
+			return
+		}
+	}
 	bootID, err := h.RecordBoot(ctx, time.Now(), []string{sid})
 	if err != nil {
 		trig.logf("record boot intent: %v — skipping (guards must not be blind)", err)
@@ -626,8 +640,9 @@ func AutoContinueRetryScan(deps SessionFactoryDeps, maxPerBoot int) {
 }
 
 type autoContinueCandidate struct {
-	app, user, sid string
-	interruptedAt  time.Time
+	app, user, sid    string
+	interruptedAt     time.Time
+	dailyExtensionUSD float64
 }
 
 func autoContinueScanPass(deps SessionFactoryDeps, maxPerBoot int, trig autoContinueTrigger) {
@@ -660,12 +675,22 @@ func autoContinueScanPass(deps SessionFactoryDeps, maxPerBoot int, trig autoCont
 			guards.bootsWithAttempts, breakerWindow, trig.stood)
 		return
 	}
+	baseDailyCap, dailySpent, err := deps.queryDailySpend(ctx)
+	if err != nil {
+		trig.logf("standing down: daily spend query failed (failing closed): %v", err)
+		return
+	}
 
-	candidates, ok := collectAutoContinueCandidates(ctx, deps, guards, maxPerBoot, trig)
+	candidates, dailySkipped, ok := collectAutoContinueCandidates(ctx, deps, guards, maxPerBoot, baseDailyCap, dailySpent, trig)
 	if !ok {
 		return
 	}
 	if len(candidates) == 0 {
+		if dailySkipped > 0 {
+			trig.logf("standing down: rolling 24h daily cost ceiling exceeded ($%.2f >= $%.2f) for %d interrupted session(s)",
+				dailySpent, baseDailyCap, dailySkipped)
+			return
+		}
 		if _, err := h.RecordBoot(ctx, time.Now(), nil); err != nil {
 			trig.logf("record boot: %v", err)
 		}
@@ -684,9 +709,25 @@ func autoContinueScanPass(deps SessionFactoryDeps, maxPerBoot int, trig autoCont
 	refunded := make(map[string]bool, len(candidates))
 	injectedCount := 0
 	acCfg := deps.autoContinueConfig()
-	for _, c := range candidates {
+	for i, c := range candidates {
 		if ctx.Err() != nil || isLeaseLost(deps.LeaseLost) {
 			break // daemon shutting down or lost scheduling lease mid-scan
+		}
+		if baseDailyCap > 0 {
+			_, curSpent, derr := deps.queryDailySpend(ctx)
+			if derr != nil {
+				trig.logf("standing down mid-scan: daily spend query failed (failing closed): %v", derr)
+				for _, rest := range candidates[i:] {
+					refunded[rest.sid] = true
+				}
+				break
+			}
+			effCap := baseDailyCap + c.dailyExtensionUSD
+			if curSpent >= effCap {
+				trig.logf("session %s: standing down: rolling 24h daily cost ceiling exceeded ($%.2f >= $%.2f)", c.sid, curSpent, effCap)
+				refunded[c.sid] = true
+				continue
+			}
 		}
 		entry, err := deps.Registry.Lookup(withDeferAutoContinueInject(ctx), c.app, c.sid)
 		if err != nil {
@@ -712,17 +753,58 @@ func autoContinueScanPass(deps SessionFactoryDeps, maxPerBoot int, trig autoCont
 	}
 }
 
-func collectAutoContinueCandidates(ctx context.Context, deps SessionFactoryDeps, guards attemptGuards, maxPerBoot int, trig autoContinueTrigger) ([]autoContinueCandidate, bool) {
+// queryDailySpend returns the configured base daily cap (> 0 when armed) and
+// the current rolling 24h spend across all sessions (#1275). Returns (0, 0, nil)
+// when no daily cap is configured.
+func (deps SessionFactoryDeps) queryDailySpend(ctx context.Context) (baseCap, spent float64, err error) {
+	if deps.Cfg == nil || deps.Cfg.Agent.MaxDailyCostUSD == nil || *deps.Cfg.Agent.MaxDailyCostUSD <= 0 {
+		return 0, 0, nil
+	}
+	baseCap = *deps.Cfg.Agent.MaxDailyCostUSD
+	qctx, cancel := withDailySpendQueryTimeout(ctx)
+	defer cancel()
+	spent, err = deps.resolvedDailySpend().Total(qctx)
+	if err != nil {
+		return baseCap, 0, err
+	}
+	return baseCap, spent, nil
+}
+
+// sessionDailyBudgetExtension reads any durable per-session daily budget
+// extension granted via /guardrail reset +N so boot-time auto-continue honors
+// operator-raised ceilings across restarts (#1275).
+func sessionDailyBudgetExtension(ctx context.Context, h *eventlog.Handle, app, user, sid string, tail session.Events) float64 {
+	if h != nil && h.Guardrail != nil {
+		gs, needsLegacy, err := h.Guardrail.LoadWithLegacyCheck(ctx, app, user, sid)
+		if err == nil && !needsLegacy {
+			return gs.DailyBudgetExtensionUSD
+		}
+	}
+	if h != nil && h.Service != nil {
+		if full, err := h.Service.Get(ctx, &session.GetRequest{
+			AppName: app, UserID: user, SessionID: sid,
+		}); err == nil && full != nil && full.Session != nil {
+			return wire.FoldGuardrailEvents(full.Session.Events().All()).DailyBudgetAddedUSD
+		}
+	}
+	if tail != nil {
+		return wire.FoldGuardrailEvents(tail.All()).DailyBudgetAddedUSD
+	}
+	return 0
+}
+
+func collectAutoContinueCandidates(ctx context.Context, deps SessionFactoryDeps, guards attemptGuards, maxPerBoot int, baseDailyCap, dailySpent float64, trig autoContinueTrigger) ([]autoContinueCandidate, int, bool) {
 	rows, err := deps.ACLStore.ListVisibleTo(ctx, auth.Caller{Identity: agent.AutoContinueOriginator, Admin: true})
 	if err != nil {
 		trig.logf("list sessions: %v", err)
-		return nil, false
+		return nil, 0, false
 	}
 	acCfg := deps.autoContinueConfig()
 	var candidates []autoContinueCandidate
+	dailySkipped := 0
 	for _, row := range rows {
 		if ctx.Err() != nil || isLeaseLost(deps.LeaseLost) {
-			return nil, false
+			return nil, 0, false
 		}
 		if !guards.allow(row.SessionID) {
 			continue
@@ -737,7 +819,21 @@ func collectAutoContinueCandidates(ctx context.Context, deps SessionFactoryDeps,
 		if hasUnackedAmbiguousEffects(ctx, acCfg, row.AppName, row.UserID, row.SessionID, events) {
 			continue
 		}
-		candidates = append(candidates, autoContinueCandidate{app: row.AppName, user: row.UserID, sid: row.SessionID, interruptedAt: verdict.InterruptedAt})
+		var dailyExt float64
+		if baseDailyCap > 0 {
+			dailyExt = sessionDailyBudgetExtension(ctx, deps.EventlogHandle, row.AppName, row.UserID, row.SessionID, events)
+			if dailySpent >= baseDailyCap+dailyExt {
+				dailySkipped++
+				continue
+			}
+		}
+		candidates = append(candidates, autoContinueCandidate{
+			app:               row.AppName,
+			user:              row.UserID,
+			sid:               row.SessionID,
+			interruptedAt:     verdict.InterruptedAt,
+			dailyExtensionUSD: dailyExt,
+		})
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].interruptedAt.Before(candidates[j].interruptedAt) })
 	if len(candidates) > maxPerBoot {
@@ -745,7 +841,7 @@ func collectAutoContinueCandidates(ctx context.Context, deps SessionFactoryDeps,
 			len(candidates), maxPerBoot)
 		candidates = candidates[:maxPerBoot]
 	}
-	return candidates, true
+	return candidates, dailySkipped, true
 }
 
 func narrowRefundedBootRecord(ctx context.Context, h *eventlog.Handle, bootID uint, attempted []string, refunded map[string]bool, trig autoContinueTrigger) {

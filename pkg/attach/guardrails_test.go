@@ -423,3 +423,92 @@ func TestRenderGuardrails_TrippedNamesTheRecovery(t *testing.T) {
 		t.Errorf("healthy render shouldn't advertise a reset:\n%s", healthy)
 	}
 }
+
+func TestBuildFeatures_DailyCapFlipsCostCeilingAndRenderShowsDaily(t *testing.T) {
+	t.Parallel()
+	armed := &guardrailRegistrant{
+		stubRegistrant: stubRegistrant{app: "core-agent", user: "u", sid: "s1"},
+		info:           GuardrailInfo{CostCeiling: CostCeilingInfo{MaxDailyUSD: 50, DailyCostUSD: 51, WouldRetrip: true}},
+	}
+	got := buildFeatures(&Entry{AppName: "core-agent", SessionID: "s1", Agent: armed}, nil)
+	if !got[featureCostCeiling] {
+		t.Error("cost_ceiling = false with a $50 daily ceiling armed")
+	}
+
+	out := RenderGuardrails(armed.info)
+	if !strings.Contains(out, "daily $51.0000 of $50.00") {
+		t.Errorf("RenderGuardrails missing daily cost readout:\n%s", out)
+	}
+	if !strings.Contains(out, "Daily cap reached") {
+		t.Errorf("RenderGuardrails missing daily cap hint for unlatched sibling:\n%s", out)
+	}
+
+	// When the watchdog is ALSO tripped on an unlatched-cost session whose
+	// shared daily cap is exhausted, both the watchdog reset hint and the
+	// daily-cap notice must appear (#1275).
+	wdAndDaily := RenderGuardrails(GuardrailInfo{
+		Watchdog:    WatchdogInfo{Mode: "enforce", Tripped: true, Reason: "loop detected"},
+		CostCeiling: CostCeilingInfo{MaxDailyUSD: 50, DailyCostUSD: 51, WouldRetrip: true},
+		Halted:      true,
+	})
+	if !strings.Contains(wdAndDaily, "Reset with: /guardrail reset") {
+		t.Errorf("RenderGuardrails suppressed watchdog reset hint:\n%s", wdAndDaily)
+	}
+	if !strings.Contains(wdAndDaily, "Daily cap reached") {
+		t.Errorf("RenderGuardrails missing daily cap hint alongside watchdog:\n%s", wdAndDaily)
+	}
+}
+
+func TestGuardrailsReset_UnavailableMapsTo503(t *testing.T) {
+	t.Parallel()
+	ag := &guardrailRegistrant{
+		stubRegistrant: stubRegistrant{app: "core-agent", user: "u", sid: "s1"},
+		err:            fmt.Errorf("%w: sqlite busy", ErrGuardrailUnavailable),
+	}
+	base := serveGuardrails(t, ag)
+
+	resp, err := http.Post(base+"/sessions/core-agent/s1/guardrails/reset", "application/json", bytes.NewBufferString(`{"guardrail":"cost_ceiling"}`))
+	if err != nil {
+		t.Fatalf("POST reset: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 Service Unavailable", resp.StatusCode)
+	}
+}
+
+type armedProbeRegistrant struct {
+	stubRegistrant
+	armed           bool
+	guardrailsCalls int
+}
+
+func (r *armedProbeRegistrant) AttachGuardrails() GuardrailInfo {
+	r.guardrailsCalls++
+	return GuardrailInfo{}
+}
+
+func (r *armedProbeRegistrant) AttachCostCeilingArmed() bool {
+	return r.armed
+}
+
+func TestCapabilities_PrefersCostCeilingArmedProviderWithoutCallingAttachGuardrails(t *testing.T) {
+	t.Parallel()
+	build := capabilitiesBuilder(Options{})
+	for _, wantArmed := range []bool{true, false} {
+		ag := &armedProbeRegistrant{
+			stubRegistrant: stubRegistrant{app: "core-agent", user: "u", sid: "s1"},
+			armed:          wantArmed,
+		}
+		caps := build(context.Background(), &Entry{AppName: "core-agent", SessionID: "s1", Agent: ag})
+		if !caps.Features[featureGuardrails] {
+			t.Fatalf("features[guardrails] = false, want true")
+		}
+		if caps.Features[featureCostCeiling] != wantArmed {
+			t.Fatalf("features[cost_ceiling] = %v, want %v", caps.Features[featureCostCeiling], wantArmed)
+		}
+		if ag.guardrailsCalls != 0 {
+			t.Fatalf("capabilitiesBuilder called AttachGuardrails %d times, want 0 when CostCeilingArmedProvider is implemented", ag.guardrailsCalls)
+		}
+	}
+}

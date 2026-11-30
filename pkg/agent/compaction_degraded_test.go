@@ -948,6 +948,77 @@ func TestCancelledContext_DoesNotTriggerMechanicalFallback(t *testing.T) {
 	}
 }
 
+// Contrast guard: when the caller's context is still LIVE (ctx.Err() == nil)
+// and the provider/transport returns a wrapped context.Canceled (e.g.
+// cancelling an internal derived context), runPendingCompaction must
+// treat it as a normal transient failure with backoff and escalation —
+// NOT re-arm pending without backoff on every turn.
+func TestProviderCanceledError_WithLiveCallerContextStillBacksOffAndEscalates(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-provider-cancel")
+
+	llm := &captureLLM{err: fmt.Errorf("transport aborted internal stream: %w", context.Canceled)}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSession("u", "s-1234-provider-cancel"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history over threshold")
+
+	// Turn 1: live caller ctx + provider-internal context.Canceled ->
+	// normal transient failure (failures=1, cooldown=2, pending cleared,
+	// failure row written, no mechanical boundary yet).
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	if b := latestBoundaryEvent(t, a); b != nil {
+		t.Fatalf("turn 1 truncated mechanically on provider-internal cancel; want backoff first")
+	}
+	a.mu.Lock()
+	pending, failures, cooldown := a.compactionPending, a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if pending {
+		t.Errorf("compactionPending = true, want false (must not hot-loop without backoff)")
+	}
+	if failures != 1 || cooldown != 2 {
+		t.Errorf("after 1st provider cancel: failures=%d cooldown=%d, want 1/2", failures, cooldown)
+	}
+	if n := countContextReductionRows(t, a); n != 1 {
+		t.Errorf("failure rows = %d, want 1", n)
+	}
+
+	// Turns 2 and 3: skipped by cooldown (still 1 LLM call).
+	for range 2 {
+		a.mu.Lock()
+		a.compactionPending = true
+		a.mu.Unlock()
+		a.runPendingCompaction(context.Background())
+	}
+	llm.mu.Lock()
+	callsDuringCooldown := len(llm.reqs)
+	llm.mu.Unlock()
+	if callsDuringCooldown != 1 {
+		t.Errorf("LLM calls during 2-turn cooldown = %d, want 1", callsDuringCooldown)
+	}
+
+	// Turn 4: 2nd consecutive failure escalates to mechanical truncation.
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	if b := latestBoundaryEvent(t, a); b == nil || b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Fatalf("after %d consecutive provider cancels, boundary = %v, want mechanical boundary", MechanicalCompactionAfterFailures, b)
+	}
+}
+
 // ---------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------

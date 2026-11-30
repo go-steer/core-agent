@@ -212,10 +212,13 @@ func (a *Agent) summarizeWithRetry(ctx context.Context, operation string, req *a
 		attempts++
 		at, err := a.summarizeOnce(ctx, req)
 		if err != nil {
-			if errors.Is(err, models.ErrEmptyResponse) {
-				if ctx.Err() != nil {
-					return "", fmt.Errorf("agent: %s: generate: %w", operation, ctx.Err())
+			if ctx.Err() != nil {
+				if errors.Is(err, ctx.Err()) {
+					return "", fmt.Errorf("agent: %s: generate: %w", operation, err)
 				}
+				return "", fmt.Errorf("agent: %s: generate: %w", operation, ctx.Err())
+			}
+			if errors.Is(err, models.ErrEmptyResponse) {
 				// The provider adapter already synthesized and retried a
 				// bare empty response (#220, #1234). Classify it as
 				// ErrEmptySummary without burning another retry on top

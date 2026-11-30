@@ -933,6 +933,29 @@ func TestSummarizer_CancelledContextDuringEmptyAttemptReturnsContextError(t *tes
 		}
 	})
 
+	t.Run("unexpected EOF on cancelled context", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		llm := &cancelOnCallLLM{
+			cancel: cancel,
+			err:    io.ErrUnexpectedEOF,
+		}
+		a, err := New(llm, WithCompactor(NewDefaultCompactor()))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		plantEvent(t, a, genai.RoleUser, "history to summarize")
+
+		_, err = a.Compact(ctx, "")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Compact error = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, ErrEmptySummary) {
+			t.Errorf("cancelled unexpected EOF was misclassified as ErrEmptySummary: %v", err)
+		}
+	})
+
 	t.Run("silent empty stream on deadline exceeded", func(t *testing.T) {
 		t.Parallel()
 		var ctx context.Context

@@ -201,8 +201,9 @@ func retryableEmptySummary(at summarizerAttempt) bool {
 // real spend and the /stats total (and therefore the cost ceilings that
 // read it) must not under-report because the call produced nothing.
 //
-// A cancelled context ends the loop rather than spending a retry on a
-// caller that has already gone away.
+// A cancelled context ends the loop and returns ctx.Err() rather than
+// spending a retry or reporting an empty summary on a caller that has
+// already gone away.
 func (a *Agent) summarizeWithRetry(ctx context.Context, operation string, req *adkmodel.LLMRequest) (string, error) {
 	const maxAttempts = 2
 	var last summarizerAttempt
@@ -212,6 +213,9 @@ func (a *Agent) summarizeWithRetry(ctx context.Context, operation string, req *a
 		at, err := a.summarizeOnce(ctx, req)
 		if err != nil {
 			if errors.Is(err, models.ErrEmptyResponse) {
+				if ctx.Err() != nil {
+					return "", fmt.Errorf("agent: %s: generate: %w", operation, ctx.Err())
+				}
 				// The provider adapter already synthesized and retried a
 				// bare empty response (#220, #1234). Classify it as
 				// ErrEmptySummary without burning another retry on top
@@ -233,8 +237,15 @@ func (a *Agent) summarizeWithRetry(ctx context.Context, operation string, req *a
 			}
 			return at.text, nil
 		}
+		// A stream that ended empty because the caller's context was
+		// cancelled or timed out is a cancellation, not an empty summary;
+		// returning ErrEmptySummary here would trigger immediate lossy
+		// mechanical truncation on an aborted turn.
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("agent: %s: generate: %w", operation, ctx.Err())
+		}
 		last = at
-		if attempts >= maxAttempts || ctx.Err() != nil || !retryableEmptySummary(at) {
+		if attempts >= maxAttempts || !retryableEmptySummary(at) {
 			break
 		}
 		log.Printf("agent:%s %s: model returned no summary text (%s) — retrying once",

@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -857,6 +858,93 @@ func TestTransientRateLimit_StillBacksOffBeforeMechanicalFallback(t *testing.T) 
 	}
 	if _, hasCooldown := failRows[1].CustomMetadata["cooldown_turns"]; hasCooldown {
 		t.Errorf("2nd failure row carried cooldown_turns=%v despite immediate mechanical fallback, want omitted", failRows[1].CustomMetadata["cooldown_turns"])
+	}
+}
+
+// A cancelled or expired caller context during pre-turn compaction must
+// never trigger lossy mechanical truncation, increment failure counts,
+// or write failure/degraded rows — even when a prior failure already
+// sat one step below MechanicalCompactionAfterFailures. Pending is
+// re-armed so the next uncancelled turn compacts cleanly.
+func TestCancelledContext_DoesNotTriggerMechanicalFallback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		priorFailures int
+		useDeadline   bool
+	}{
+		{"cancelled on fresh session", 0, false},
+		{"cancelled with prior failure at threshold minus one", MechanicalCompactionAfterFailures - 1, false},
+		{"expired caller deadline", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, cleanup := openTestEventLog(t)
+			defer cleanup()
+			sid := "s-1234-cancel-" + strings.ReplaceAll(tc.name, " ", "-")
+			createTestSession(t, h, "core-agent", "u", sid)
+
+			var ctx context.Context
+			var cancel func()
+			llm := &cancelOnCallLLM{
+				cancel: func() {
+					if tc.useDeadline {
+						<-ctx.Done()
+					} else {
+						cancel()
+					}
+				},
+				resp: textlessStop(),
+			}
+			a, err := New(llm,
+				WithEventLog(h),
+				WithSession("u", sid),
+				WithCompactor(NewDefaultCompactor()),
+			)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			plantEvent(t, a, genai.RoleUser, "history that must not be mechanically truncated on cancel")
+
+			if tc.useDeadline {
+				ctx, cancel = context.WithTimeout(context.Background(), 50*time.Millisecond)
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
+			}
+			defer cancel()
+
+			a.mu.Lock()
+			a.compactionFailures = tc.priorFailures
+			a.compactionPending = true
+			a.mu.Unlock()
+
+			a.runPendingCompaction(ctx)
+			if got := llm.callCount(); got != 1 {
+				t.Errorf("summarizer callCount = %d, want 1 (should reach summarizer before deadline/cancel)", got)
+			}
+
+			if b := latestBoundaryEvent(t, a); b != nil {
+				t.Fatalf("cancelled compaction wrote a mechanical boundary: %v", b)
+			}
+			a.mu.Lock()
+			pending, failures, cooldown := a.compactionPending, a.compactionFailures, a.compactionCooldown
+			a.mu.Unlock()
+			if !pending {
+				t.Errorf("compactionPending = false after cancel, want true (re-armed for next turn)")
+			}
+			if failures != tc.priorFailures {
+				t.Errorf("compactionFailures = %d, want unchanged %d", failures, tc.priorFailures)
+			}
+			if cooldown != 0 {
+				t.Errorf("compactionCooldown = %d, want 0", cooldown)
+			}
+			if n := countContextReductionRows(t, a); n != 0 {
+				t.Errorf("failure rows = %d after cancel, want 0", n)
+			}
+			if n := countContextReductionDegradedRows(t, a); n != 0 {
+				t.Errorf("degraded rows = %d after cancel, want 0", n)
+			}
+		})
 	}
 }
 

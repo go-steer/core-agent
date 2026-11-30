@@ -28,6 +28,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -838,6 +839,125 @@ func TestSummarizer_TransientErrorNotClassifiedAsEmptySummary(t *testing.T) {
 			}
 		})
 	}
+}
+
+// cancelOnCallLLM cancels the caller's context inside GenerateContent
+// and then yields a scripted response/error, simulating a stream that
+// ends empty when the operator interrupts or the turn deadline fires.
+type cancelOnCallLLM struct {
+	mu     sync.Mutex
+	cancel func()
+	resp   *adkmodel.LLMResponse
+	err    error
+	calls  int
+}
+
+func (l *cancelOnCallLLM) Name() string { return "cancel-on-call" }
+
+func (l *cancelOnCallLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	l.mu.Lock()
+	l.calls++
+	cancel := l.cancel
+	resp := l.resp
+	err := l.err
+	l.mu.Unlock()
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		if cancel != nil {
+			cancel()
+		}
+		if resp != nil {
+			if !yield(resp, nil) {
+				return
+			}
+		}
+		if err != nil {
+			yield(nil, err)
+		}
+	}
+}
+
+func (l *cancelOnCallLLM) callCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.calls
+}
+
+// A cancelled or deadline-exceeded context during a summarizer call
+// whose stream ends empty (or yields models.ErrEmptyResponse) must
+// return ctx.Err(), NOT ErrEmptySummary, and must not spend a retry.
+func TestSummarizer_CancelledContextDuringEmptyAttemptReturnsContextError(t *testing.T) {
+	t.Parallel()
+	t.Run("silent empty stream on cancel", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		llm := &cancelOnCallLLM{cancel: cancel, resp: textlessStop()}
+		a, err := New(llm, WithCompactor(NewDefaultCompactor()))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		plantEvent(t, a, genai.RoleUser, "history to summarize")
+
+		_, err = a.Compact(ctx, "")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Compact error = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, ErrEmptySummary) {
+			t.Errorf("cancelled summarizer call was misclassified as ErrEmptySummary: %v", err)
+		}
+		if got := llm.callCount(); got != 1 {
+			t.Errorf("callCount = %d, want 1 (must not retry after cancel)", got)
+		}
+	})
+
+	t.Run("ErrEmptyResponse on cancelled context", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		llm := &cancelOnCallLLM{
+			cancel: cancel,
+			err:    fmt.Errorf("gemini: empty (%w)", models.ErrEmptyResponse),
+		}
+		a, err := New(llm, WithCompactor(NewDefaultCompactor()))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		plantEvent(t, a, genai.RoleUser, "history to summarize")
+
+		_, err = a.Compact(ctx, "")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Compact error = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, ErrEmptySummary) {
+			t.Errorf("cancelled ErrEmptyResponse was misclassified as ErrEmptySummary: %v", err)
+		}
+	})
+
+	t.Run("silent empty stream on deadline exceeded", func(t *testing.T) {
+		t.Parallel()
+		var ctx context.Context
+		llm := &cancelOnCallLLM{
+			cancel: func() { <-ctx.Done() },
+			resp:   textlessStop(),
+		}
+		a, err := New(llm, WithCompactor(NewDefaultCompactor()))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		plantEvent(t, a, genai.RoleUser, "history to summarize")
+
+		var cancel func()
+		ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		_, err = a.Compact(ctx, "")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Compact error = %v, want context.DeadlineExceeded", err)
+		}
+		if errors.Is(err, ErrEmptySummary) {
+			t.Errorf("deadline-exceeded summarizer call was misclassified as ErrEmptySummary: %v", err)
+		}
+	})
 }
 
 func findContextReductionRow(t *testing.T, a *Agent) (operation, reason string) {

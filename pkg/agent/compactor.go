@@ -637,6 +637,17 @@ func (a *Agent) runPendingCompaction(ctx context.Context) {
 		return
 	}
 	if _, err := a.Compact(ctx, ""); err != nil {
+		// If the caller cancelled or timed out the turn (e.g. operator
+		// interrupt), the summarizer didn't fail — re-arm pending so
+		// the next turn tries again cleanly without incrementing
+		// failure counts, arming backoff, or truncating history
+		// mechanically.
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			a.mu.Lock()
+			a.compactionPending = true
+			a.mu.Unlock()
+			return
+		}
 		// Don't fail the turn. Surface the failure, arm the backoff in
 		// case recovery also fails, and decide whether to fall back
 		// immediately or wait for a transient provider fault to clear.

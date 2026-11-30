@@ -397,13 +397,24 @@ func (m *Manager) fanInRemote(rh RemoteAgentHandle, bh *Handle, name string) {
 			bh.mu.Unlock()
 			finalize(StatusFailed)
 			kind, text := "failed", ev.Text
+			class := StopError
 			if wasStopped {
 				kind, text = "stopped", "stopped by parent"
+				class = StopStopped
+			} else {
+				if strings.TrimSpace(text) == "" {
+					text = errText
+				}
+				errTrailer := "\n\nstop_reason: " + string(StopError) + "\n" + asyncStopGuidance(StopError)
+				if !strings.HasSuffix(text, errTrailer) {
+					text += errTrailer
+				}
 			}
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
 				m.pushTerminalAlert(bh, Alert{
 					From: name, Text: text,
 					Kind: kind, Timestamp: nowOr(ev.Timestamp),
+					stopClass: class,
 				})
 			}
 		case "stopped":
@@ -526,6 +537,7 @@ func (m *Manager) finalizeClosedRemoteStream(rh RemoteAgentHandle, bh *Handle, n
 		m.pushTerminalAlert(bh, Alert{
 			From: name, Text: alertText,
 			Kind: "failed", Timestamp: time.Now(),
+			stopClass: StopError,
 		})
 	}
 }

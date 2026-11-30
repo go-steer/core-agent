@@ -263,12 +263,11 @@ func TestTerminalAlert_CarriesFinalTextAfterSyncWaitTimeout(t *testing.T) {
 // TestTerminalAlertText_Rendering pins the (kind, text) pairs directly,
 // including the outcomes no live-run test reaches cheaply: a
 // budget-capped subagent whose findings live only in its last assistant
-// text, and a failure that still has something to report. Every
-// A rendering ends with the machine-readable stop_reason line (#730)
-// only when the stop was not a natural end: `kind` already separates
-// completed from failed/deferred/stopped, so a bare completed alert
-// means natural and the trailer would be noise on every bullet in the
-// parent's prompt.
+// text, and a failure that still has something to report. Non-benign
+// renderings end with the machine-readable stop_reason line (#730)
+// followed by concise parent-facing guidance (#1036, #1053); benign
+// outcomes (natural completion, parent-initiated stop) stay unannotated
+// so caveats do not become noise on every bullet in the parent's prompt.
 func TestTerminalAlertText_Rendering(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -316,7 +315,7 @@ func TestTerminalAlertText_Rendering(t *testing.T) {
 			status:   StatusDeferred,
 			result:   autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "got as far as the Secret"},
 			wantKind: "deferred",
-			wantText: "stopped: max_turns_exceeded\n\nfinal_text: got as far as the Secret\n\nstop_reason: max_steps",
+			wantText: "stopped: max_turns_exceeded\n\nfinal_text: got as far as the Secret\n\nstop_reason: max_steps\n" + asyncPartialGuidance,
 		},
 		{
 			name:     "failed keeps the error and the findings",

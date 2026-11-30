@@ -465,7 +465,8 @@ type spawnAgentResult struct {
 	// "natural" (the subagent returned a result), "no_return" (its loop
 	// ended without one — check the text answers the goal), "max_steps"
 	// / "budget" (it ran out of room — re-ask with what is missing),
-	// "deferred" (it will resume on its own), "stopped", "error", or
+	// "deferred" (it paused for a later turn or approval — no later report
+	// is pushed automatically), "stopped", "error", or
 	// "returned_then_failed" (it returned Output and the run then failed
 	// — see RunError). Empty for a fire-and-continue spawn and for a
 	// wait that timed out, neither of which has an outcome yet. See
@@ -586,7 +587,7 @@ func stopGuidance(class StopClass) string {
 	case StopMaxSteps, StopBudget:
 		g = "this is a partial: the subagent ran out of room before finishing. Re-ask with what is still missing, or raise its budget."
 	case StopDeferred:
-		g = "the subagent scheduled its own next turn and is not done. Do not treat this as the answer; its result arrives later."
+		g = "the subagent paused (scheduled for a later turn or awaiting approval) and is not done. Do not treat this as the answer or absorb the work; no later report is pushed automatically for this run."
 	case StopStopped:
 		g = "the subagent was stopped mid-thought, so any text here was cut off."
 	case StopError:

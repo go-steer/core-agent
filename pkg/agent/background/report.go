@@ -146,10 +146,13 @@ func droppedAlert(n int) Alert {
 // formatAlertsForPrompt renders a slice of Alerts as a header block
 // suitable for prepending to the next user turn's prompt. Format is
 // stable + greppable so consumer tooling can find the boundary.
+// Repeated trailing guidance lines across multiple terminal alerts are
+// deduplicated into concise block-level notes (#1053).
 func formatAlertsForPrompt(alerts []Alert) string {
+	texts, notes := compactAlertGuidance(alerts)
 	var b []byte
 	b = append(b, "[Background reports]\n"...)
-	for _, a := range alerts {
+	for i, a := range alerts {
 		b = append(b, "- ["...)
 		b = append(b, a.From...)
 		if a.Kind != "" && a.Kind != "alert" {
@@ -159,8 +162,23 @@ func formatAlertsForPrompt(alerts []Alert) string {
 		} else {
 			b = append(b, "] "...)
 		}
-		b = append(b, a.Text...)
+		b = append(b, texts[i]...)
 		b = append(b, '\n')
+	}
+	if len(notes) > 0 {
+		b = append(b, '\n')
+		for _, n := range notes {
+			b = append(b, "Guidance ("...)
+			for j, c := range n.classes {
+				if j > 0 {
+					b = append(b, ", "...)
+				}
+				b = append(b, string(c)...)
+			}
+			b = append(b, "): "...)
+			b = append(b, n.guidance...)
+			b = append(b, '\n')
+		}
 	}
 	// Trim trailing newline to keep the separator clean.
 	if len(b) > 0 && b[len(b)-1] == '\n' {

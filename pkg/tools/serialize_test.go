@@ -284,6 +284,9 @@ func TestWithoutMutationLock_PreventsChildUnlock(t *testing.T) {
 				{"InvocationContext.WithICDelta", maskedPromoted.WithICDelta(nil).WithICDelta(nil)},
 			}
 			for _, d := range derived {
+				if _, ok := d.ctx.(adkagent.Context); !ok {
+					t.Fatalf("%s stripped adkagent.Context type-assertability (%T)", d.name, d.ctx)
+				}
 				ReleaseMutationLock(d.ctx)
 				if mu.TryLock() {
 					mu.Unlock()

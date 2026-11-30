@@ -252,6 +252,9 @@ func wrapReleaseLockInvocationContext(next agent.InvocationContext, release func
 	if next == nil {
 		return nil
 	}
+	if ac, ok := next.(agent.Context); ok {
+		return releaseLockToolContext{Context: ac, release: release}
+	}
 	return releaseLockInvocationContext{InvocationContext: next, release: release}
 }
 

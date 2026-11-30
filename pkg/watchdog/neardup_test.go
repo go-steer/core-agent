@@ -85,16 +85,33 @@ func TestNearDuplicateToolCallSignal_CatchesBroadeningAndPaginationTweaks(t *tes
 func TestNearDuplicateToolCallSignal_CatchesGrepAndBashTweaks(t *testing.T) {
 	t.Parallel()
 
-	t.Run("grep regex casing and glob tweaks on same path", func(t *testing.T) {
+	t.Run("grep regex casing and secondary filter tweaks on same path", func(t *testing.T) {
 		t.Parallel()
 		calls := []ToolCall{
 			call("grep", `{"path":"pkg/agent","pattern":"costCeiling"}`),
 			call("grep", `{"path":"pkg/agent","pattern":"cost_ceiling"}`),
 			call("grep", `{"path":"pkg/agent","pattern":"CostCeiling"}`),
 			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","glob":"*.go"}`),
-			call("grep", `{"path":"pkg/agent","pattern":"costCeilingUSD"}`),
-			call("grep", `{"path":"pkg/agent","pattern":"cost_ceiling_usd"}`),
-			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","context":3}`),
+			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","include":"*_test.go"}`),
+			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","context_lines":5,"limit":50}`),
+			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","offset":20,"context":3}`),
+		}
+		alerts := feed(defaultNearDup(), calls...)
+		if len(alerts) != 1 || alerts[0].Signal != "near-duplicate-tool-call" {
+			t.Fatalf("alerts = %+v, want 1 near-duplicate-tool-call", alerts)
+		}
+	})
+
+	t.Run("search query secondary filter and pagination tweaks on same query", func(t *testing.T) {
+		t.Parallel()
+		calls := []ToolCall{
+			call("log_search", `{"path":"prod/payments","query":"severity=ERROR timeout","limit":20,"since":"1h"}`),
+			call("log_search", `{"path":"prod/payments","query":"severity=ERROR timeout","limit":50,"since":"2h"}`),
+			call("log_search", `{"path":"prod/payments","query":"severity=ERROR timeout","limit":100,"since":"6h"}`),
+			call("log_search", `{"path":"prod/payments","query":"severity=ERROR timeout","include":"api","glob":"*.log"}`),
+			call("log_search", `{"path":"prod/payments","query":"severity=ERROR timeout","context_lines":5,"limit":100}`),
+			call("log_search", `{"path":"prod/payments","query":"severity=ERROR timeout","offset":50,"limit":100}`),
+			call("log_search", `{"path":"prod/payments","query":"severity=ERROR timeout","offset":100,"limit":200}`),
 		}
 		alerts := feed(defaultNearDup(), calls...)
 		if len(alerts) != 1 || alerts[0].Signal != "near-duplicate-tool-call" {
@@ -160,6 +177,42 @@ func TestNearDuplicateToolCallSignal_DoesNotTripOnLegitimateWork(t *testing.T) {
 		distinctGrepPatterns = append(distinctGrepPatterns, call("grep", fmt.Sprintf(`{"path":"pkg/agent","pattern":"%s"}`, pat)))
 	}
 
+	var structuredSymbolSweep []ToolCall
+	for _, pat := range []string{
+		"type Foo struct",
+		"type Bar struct",
+		"type FooHandler struct",
+		"type BarHandler struct",
+		"type FooService struct",
+		"type FooClient struct",
+		"type FooStore struct",
+		"type BazRunner struct",
+	} {
+		structuredSymbolSweep = append(structuredSymbolSweep, call("grep", fmt.Sprintf(`{"path":"pkg/agent","pattern":%q,"glob":"*.go"}`, pat)))
+	}
+
+	var spawnAgentFanOut []ToolCall
+	for i := 1; i <= 8; i++ {
+		spawnAgentFanOut = append(spawnAgentFanOut, call("spawn_agent", fmt.Sprintf(
+			`{"agent":"cluster-%d","goal":"Check pod readiness and recent restart loops in payments","wait":true,"tools":["gke_list_pods","gke_list_events"]}`, i,
+		)))
+	}
+
+	var distinctLocations []ToolCall
+	for _, loc := range []string{"us-central1", "us-east1", "us-east4", "us-west1", "europe-west1", "europe-west4", "asia-east1", "asia-northeast1"} {
+		distinctLocations = append(distinctLocations, call("gke_list_clusters", fmt.Sprintf(`{"project":"prod","location":%q,"limit":50}`, loc)))
+	}
+
+	var distinctRegions []ToolCall
+	for _, reg := range []string{"us-central1", "us-east1", "us-east4", "us-west1", "europe-west1", "europe-west4", "asia-east1", "asia-northeast1"} {
+		distinctRegions = append(distinctRegions, call("gce_list_instances", fmt.Sprintf(`{"project":"prod","region":%q,"limit":50}`, reg)))
+	}
+
+	var distinctZones []ToolCall
+	for _, z := range []string{"us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f", "us-east1-b", "us-east1-c", "us-east1-d", "us-west1-a"} {
+		distinctZones = append(distinctZones, call("gce_list_disks", fmt.Sprintf(`{"project":"prod","zone":%q,"limit":50}`, z)))
+	}
+
 	var distinctEdits []ToolCall
 	for i := 0; i < 10; i++ {
 		distinctEdits = append(distinctEdits, call("edit_file", fmt.Sprintf(`{"path":"pkg/agent/agent.go","old_str":"func oldFunc%d() { return %d }","new_str":"func newHandler%d() { return %d }"}`, i, i*10, i, i*10+1)))
@@ -189,6 +242,11 @@ func TestNearDuplicateToolCallSignal_DoesNotTripOnLegitimateWork(t *testing.T) {
 		{"distinct pods in same cluster and namespace", distinctPods},
 		{"distinct namespaces in same cluster", distinctNamespaces},
 		{"distinct grep patterns in same directory", distinctGrepPatterns},
+		{"structured symbol grep sweep in same directory", structuredSymbolSweep},
+		{"spawn_agent roster fan-out over distinct agents", spawnAgentFanOut},
+		{"multi-location sweep in same project", distinctLocations},
+		{"multi-region sweep in same project", distinctRegions},
+		{"multi-zone sweep in same project", distinctZones},
 		{"distinct edits to the same file", distinctEdits},
 		{"distinct URLs with same query param", distinctURLs},
 		{"wait_and_verify is exempt", waitAndVerifyCalls},
@@ -676,20 +734,140 @@ func TestNewWatchdog_SkipsTypedNilAndKeepsValueSignals(t *testing.T) {
 func TestNearDuplicateToolCallSignal_GrowingClusterAddingTargetKeyDoesNotReAlert(t *testing.T) {
 	t.Parallel()
 
-	// Calls 1..7 share cluster="prod" (no namespace key) and trip once on call 7.
-	// Calls 8..10 continue the same burst while adding optional namespace="payments";
-	// overlap-based cluster latching must NOT re-alert on the same burst.
+	// Calls 1..7 share enough stable fields (project, location, cluster, kind,
+	// label_selector, output) that adding optional namespace="payments" on calls
+	// 8..10 keeps cross-group similarity >= 0.75 (4.75/6.00 = 0.792). Call 7
+	// must alert once, and calls 8..10 must stay silent via overlap latching.
 	s := defaultNearDup()
 	var calls []ToolCall
 	for i := 1; i <= 7; i++ {
-		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","label_selector":"app=api","limit":%d}`, i*10)))
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(
+			`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","limit":%d}`, i*10,
+		)))
 	}
 	for i := 8; i <= 10; i++ {
-		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"payments","label_selector":"app=api","limit":%d}`, i*10)))
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(
+			`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","namespace":"payments","limit":%d}`, i*10,
+		)))
+	}
+	if sim := nearDupSimilarityParsed(parseNearDupArgs(calls[0].Args), parseNearDupArgs(calls[7].Args)); sim < DefaultNearDuplicateSimilarity {
+		t.Fatalf("test setup error: cross-group similarity = %.3f, want >= %.2f", sim, DefaultNearDuplicateSimilarity)
+	}
+	for i, c := range calls {
+		a := s.ObserveToolCall(c)
+		if i == 6 {
+			if a == nil || a.Signal != "near-duplicate-tool-call" {
+				t.Fatalf("call 7 alert = %+v, want near-duplicate-tool-call", a)
+			}
+		} else if a != nil {
+			t.Fatalf("call %d unexpectedly alerted: %+v", i+1, a)
+		}
+	}
+}
+
+func TestNearDuplicateToolCallSignal_ZeroValueLiteralSafe(t *testing.T) {
+	t.Parallel()
+
+	var s NearDuplicateToolCallSignal
+	var alerts []Alert
+	for i := 1; i <= DefaultNearDuplicateThreshold; i++ {
+		if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","limit":%d}`, i*10))); a != nil {
+			alerts = append(alerts, *a)
+		}
+	}
+	if s.Window != DefaultNearDuplicateWindow || s.Threshold != DefaultNearDuplicateThreshold || s.Similarity != DefaultNearDuplicateSimilarity {
+		t.Errorf("zero-value defaults = (%d, %d, %v), want (%d, %d, %v)",
+			s.Window, s.Threshold, s.Similarity,
+			DefaultNearDuplicateWindow, DefaultNearDuplicateThreshold, DefaultNearDuplicateSimilarity)
+	}
+	if len(alerts) != 1 || alerts[0].Signal != "near-duplicate-tool-call" {
+		t.Fatalf("zero-value literal alerts = %+v, want 1 near-duplicate-tool-call", alerts)
+	}
+
+	sInvalid := &NearDuplicateToolCallSignal{Window: 1, Threshold: 1, Similarity: math.NaN()}
+	for i := 1; i <= 2; i++ {
+		sInvalid.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","limit":%d}`, i*10)))
+	}
+	if sInvalid.Window != 2 || sInvalid.Threshold != 2 || sInvalid.Similarity != DefaultNearDuplicateSimilarity {
+		t.Errorf("invalid literal clamped = (%d, %d, %v), want (2, 2, %v)",
+			sInvalid.Window, sInvalid.Threshold, sInvalid.Similarity, DefaultNearDuplicateSimilarity)
+	}
+}
+
+func TestNearDuplicateToolCallSignal_UnscopedCallsDoNotBridgeAlphaLatchIntoBeta(t *testing.T) {
+	t.Parallel()
+
+	// Window=20, Threshold=7: 7 calls on namespace "alpha" trip and lock the
+	// latch to namespace="alpha"; 5 unscoped calls (omitting namespace, with
+	// cross-group similarity >= 0.75) follow; then 7 calls on namespace "beta".
+	// The unscoped calls must NOT bridge the "alpha" latch into absorbing "beta":
+	// both "alpha" and "beta" must emit alerts.
+	s := NewNearDuplicateToolCallSignal(20, 7, DefaultNearDuplicateSimilarity)
+	var calls []ToolCall
+	for i := 1; i <= 7; i++ {
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(
+			`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","namespace":"alpha","limit":%d}`, i*10,
+		)))
+	}
+	for i := 8; i <= 12; i++ {
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(
+			`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","limit":%d}`, i*10,
+		)))
+	}
+	for i := 13; i <= 19; i++ {
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(
+			`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","namespace":"beta","limit":%d}`, i*10,
+		)))
+	}
+	if sim := nearDupSimilarityParsed(parseNearDupArgs(calls[0].Args), parseNearDupArgs(calls[7].Args)); sim < DefaultNearDuplicateSimilarity {
+		t.Fatalf("test setup error: alpha/unscoped similarity = %.3f, want >= %.2f", sim, DefaultNearDuplicateSimilarity)
+	}
+	if sim := nearDupSimilarityParsed(parseNearDupArgs(calls[7].Args), parseNearDupArgs(calls[12].Args)); sim < DefaultNearDuplicateSimilarity {
+		t.Fatalf("test setup error: unscoped/beta similarity = %.3f, want >= %.2f", sim, DefaultNearDuplicateSimilarity)
+	}
+	var alphaAlerts, unscopedAlerts, betaAlerts []Alert
+	for i, c := range calls {
+		a := s.ObserveToolCall(c)
+		if a == nil {
+			continue
+		}
+		switch {
+		case i < 7:
+			alphaAlerts = append(alphaAlerts, *a)
+		case i < 12:
+			unscopedAlerts = append(unscopedAlerts, *a)
+		default:
+			betaAlerts = append(betaAlerts, *a)
+		}
+	}
+	if len(alphaAlerts) != 1 || !strings.Contains(alphaAlerts[0].Reason, "alpha") {
+		t.Fatalf("alpha phase alerts = %+v, want 1 alert mentioning alpha", alphaAlerts)
+	}
+	if len(unscopedAlerts) != 0 {
+		t.Fatalf("unscoped phase alerts = %+v, want 0", unscopedAlerts)
+	}
+	if len(betaAlerts) != 1 {
+		t.Fatalf("beta phase alerts = %+v, want 1 alert on distinct beta burst", betaAlerts)
+	}
+}
+
+func TestNearDuplicateToolCallSignal_LatchedBurstSurvivesExactRepeatTransition(t *testing.T) {
+	t.Parallel()
+
+	// Window=12, Threshold=7, DeferRun=5:
+	//   Calls 1..3: varied (limit=10,20,30)
+	//   Calls 4..7: 4 identical calls (limit=70) -> call 7 alerts and latches!
+	//   Call 8: 5th identical call (limit=70) -> deferred=true! Latch must stay alive.
+	//   Calls 9..16: varied (limit=80..150) -> call 16 ages out call 4, dropping
+	//   longestExactRun back to 4 (deferred=false). Must NOT re-alert on the same burst.
+	s := defaultNearDup()
+	var calls []ToolCall
+	for _, lim := range []int{10, 20, 30, 70, 70, 70, 70, 70, 80, 90, 100, 110, 120, 130, 140, 150} {
+		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"pay","limit":%d}`, lim)))
 	}
 	alerts := feed(s, calls...)
 	if len(alerts) != 1 {
-		t.Fatalf("growing cluster that added an extra target key emitted %d alerts, want 1: %+v", len(alerts), alerts)
+		t.Fatalf("latched burst re-alerted after transitioning through exact-repeat run: got %d alerts: %+v", len(alerts), alerts)
 	}
 }
 

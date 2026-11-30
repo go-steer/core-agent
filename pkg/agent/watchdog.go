@@ -221,52 +221,6 @@ func (a *Agent) observeToolCallsForWatchdog(ev *session.Event, seen map[string]s
 	return observed
 }
 
-// observeToolResultsForWatchdog walks ev's content parts and feeds any
-// function-response parts to the wired watchdog, when it implements
-// the optional watchdog.ToolResultObserver extension (#639). A
-// watchdog that only counts calls is left alone.
-//
-// Success vs failure follows ADK's convention (base_flow.go): a tool
-// error is a reserved "error" key inside FunctionResponse.Response.
-// Flattening it here means the watchdog never has to know a provider's
-// response shape, and one place decides what "failed" means.
-//
-// Shares the per-Run dedup set with call observation, under a
-// distinct key prefix, so a re-emitted FunctionResponse cannot trip a
-// streak signal at half its threshold.
-//
-// A response with NO ID is observed unconditionally, and that is a
-// deliberate reversal of what this function used to do (#907). It
-// previously fell back to name+error, on the reasoning that
-// undercounting is the safe direction to be wrong in. It is not: since
-// a rejection is not an error, thirteen consecutive "already recorded
-// for this turn" no-ops all hashed to one key and arrived at the
-// watchdog as a single observation. The runaway this file exists to
-// see is one that repeats WITHIN a Run, so a key that collapses
-// repeats within a Run cannot see it.
-//
-// #907 argued that from "ADK never synthesizes call IDs, so on every
-// Gemini deployment EVERY response takes the fallback". That premise
-// is wrong and is corrected here (#915): finalizeModelResponseEvent
-// calls utils.PopulateClientFunctionCallID, which stamps an
-// `adk-`-prefixed UUID on every ID-less call before the event is
-// yielded, and handleFunctionCalls copies that ID onto the response.
-// The empty-ID shape is real in REPLAYED histories — the ID is
-// stripped again on the way back to the model — but not on the live
-// event stream this tap reads. The fix stands on its own reasoning:
-// an ID-less part is a part nothing can tell apart from a genuine
-// repeat, and a repeat is the signal.
-//
-// Dropping the fallback is safe because the duplication it guarded
-// against is a FunctionCall phenomenon, not a FunctionResponse one:
-// responses are emitted once, by handleFunctionCalls, and never go
-// through the streaming aggregator that re-emits an intermediate
-// aggregate plus a final (pkg/runner/events.go says the same, and
-// dedups them only symmetrically-in-case). Responses that DO carry an
-// ID keep exact ID dedup, so if a future ADK change starts re-emitting
-// them, the path where that is detectable is still guarded. Counting
-// ID-less parts positionally also matches how history_pairing.go
-// handles the identical empty-ID Gemini shape (#367).
 // observeTurnStartForWatchdog tells the watchdog a turn is beginning,
 // for the signals that scope their evidence to one (#655). Called from
 // Run once the preflights have passed, so a refused turn is not a
@@ -433,12 +387,25 @@ func notifyParentProgress(ctx context.Context) {
 	}
 }
 
+// isDelegatedReturnTool reports whether name is a subagent loop-termination
+// tool (kept in sync with pkg/agent/background's subagentReturnToolAliases).
+// Completing a read-only subagent with one of these return signals must NOT
+// clear the parent's spend-without-progress window (#713).
+func isDelegatedReturnTool(name string) bool {
+	switch name {
+	case FinishTaskToolName, "return_result", "report_done", "report_completed", "mark_task_done":
+		return true
+	}
+	return false
+}
+
 // eventHasDelegatedProgress reports whether ev carries a substantive progress
-// tool result from a delegated subagent (#713). Loop-termination tools
-// (finish_task, return_result) are excluded so a purely read-only subagent
-// returning text after spinning does not clear the parent's no-progress spend
-// window, while real file edits, VCS writes, alerts, fresh plans, checkpoints,
-// or explicit boolean "progress": true tool responses do.
+// tool result from a delegated subagent (#713). Delegated loop-termination
+// tools (finish_task, return_result, report_done, report_completed,
+// mark_task_done) are excluded so a purely read-only subagent returning text
+// after spinning does not clear the parent's no-progress spend window, while
+// real file edits, VCS writes, alerts, fresh plans, or explicit boolean
+// "progress": true tool responses do.
 func eventHasDelegatedProgress(ev *session.Event) bool {
 	if ev == nil || ev.Content == nil {
 		return false
@@ -448,7 +415,7 @@ func eventHasDelegatedProgress(ev *session.Event) bool {
 			continue
 		}
 		name := p.FunctionResponse.Name
-		if name == FinishTaskToolName || name == "return_result" {
+		if isDelegatedReturnTool(name) {
 			continue
 		}
 		tr := watchdog.ToolResult{
@@ -463,14 +430,6 @@ func eventHasDelegatedProgress(ev *session.Event) bool {
 		}
 	}
 	return false
-}
-
-func noteDelegatedProgress(ctx context.Context, ev *session.Event) bool {
-	if !eventHasDelegatedProgress(ev) {
-		return false
-	}
-	notifyParentProgress(ctx)
-	return true
 }
 
 // ObserveDelegatedEvent inspects an event emitted by a delegated background
@@ -579,6 +538,52 @@ func (a *Agent) dropTextClearedFeedback() {
 	a.watchdogPending = kept
 }
 
+// observeToolResultsForWatchdog walks ev's content parts and feeds any
+// function-response parts to the wired watchdog, when it implements
+// the optional watchdog.ToolResultObserver extension (#639). A
+// watchdog that only counts calls is left alone.
+//
+// Success vs failure follows ADK's convention (base_flow.go): a tool
+// error is a reserved "error" key inside FunctionResponse.Response.
+// Flattening it here means the watchdog never has to know a provider's
+// response shape, and one place decides what "failed" means.
+//
+// Shares the per-Run dedup set with call observation, under a
+// distinct key prefix, so a re-emitted FunctionResponse cannot trip a
+// streak signal at half its threshold.
+//
+// A response with NO ID is observed unconditionally, and that is a
+// deliberate reversal of what this function used to do (#907). It
+// previously fell back to name+error, on the reasoning that
+// undercounting is the safe direction to be wrong in. It is not: since
+// a rejection is not an error, thirteen consecutive "already recorded
+// for this turn" no-ops all hashed to one key and arrived at the
+// watchdog as a single observation. The runaway this file exists to
+// see is one that repeats WITHIN a Run, so a key that collapses
+// repeats within a Run cannot see it.
+//
+// #907 argued that from "ADK never synthesizes call IDs, so on every
+// Gemini deployment EVERY response takes the fallback". That premise
+// is wrong and is corrected here (#915): finalizeModelResponseEvent
+// calls utils.PopulateClientFunctionCallID, which stamps an
+// `adk-`-prefixed UUID on every ID-less call before the event is
+// yielded, and handleFunctionCalls copies that ID onto the response.
+// The empty-ID shape is real in REPLAYED histories — the ID is
+// stripped again on the way back to the model — but not on the live
+// event stream this tap reads. The fix stands on its own reasoning:
+// an ID-less part is a part nothing can tell apart from a genuine
+// repeat, and a repeat is the signal.
+//
+// Dropping the fallback is safe because the duplication it guarded
+// against is a FunctionCall phenomenon, not a FunctionResponse one:
+// responses are emitted once, by handleFunctionCalls, and never go
+// through the streaming aggregator that re-emits an intermediate
+// aggregate plus a final (pkg/runner/events.go says the same, and
+// dedups them only symmetrically-in-case). Responses that DO carry an
+// ID keep exact ID dedup, so if a future ADK change starts re-emitting
+// them, the path where that is detectable is still guarded. Counting
+// ID-less parts positionally also matches how history_pairing.go
+// handles the identical empty-ID Gemini shape (#367).
 func (a *Agent) observeToolResultsForWatchdog(ev *session.Event, seen map[string]struct{}) bool {
 	if ev == nil || ev.Content == nil {
 		return false

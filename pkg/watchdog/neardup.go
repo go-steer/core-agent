@@ -27,21 +27,31 @@
 // tool calls and alerts (SeverityWarn) when one tool accumulates a cluster of
 // near-duplicate argument variations without making substantive progress.
 //
-// Two deliberate false-positive guards keep legitimate work quiet:
+// Three deliberate false-positive guards keep legitimate work quiet:
 //
 //   - Target-identity guard: two calls that specify different values for
 //     an identifying target key (path, file_path, name, pod, namespace,
-//     cluster, project, kind, id, or base URL) are never near-duplicates,
-//     even when shared options (limit, offset) are identical. Sweeping 12
-//     distinct files, pods, namespaces, or clusters scores 0.0, and cluster
-//     growth enforces pairwise target compatibility across all members.
+//     cluster, project, kind, id, agent, location, region, zone, or base
+//     URL) are never near-duplicates, even when shared options (limit,
+//     offset) are identical. Sweeping 12 distinct files, pods, namespaces,
+//     clusters, agents, or regions scores 0.0, and cluster growth enforces
+//     pairwise target compatibility across all members.
+//   - Primary query-key guard: two calls that specify different values for
+//     a primary search/query key (pattern, query, regex, search, q) must
+//     share high token similarity (>= 0.85, catching casing/separator
+//     rewrites and long-query one-clause tweaks) or they score 0.0, so
+//     structured symbol sweeps inside one directory (e.g. "type Foo struct"
+//     vs "type Bar struct" vs "type FooHandler struct") stay silent while
+//     tweaking secondary filters (glob, include, context_lines, limit,
+//     since, offset) around the same query still warns.
 //   - Weighted structural + camelCase/snake_case token Jaccard: pagination
 //     and formatting modifiers (limit, page_token, since, tail, timeout,
-//     glob, …) carry weight 0.25, query filters (filter, label_selector,
-//     field_selector) carry weight 0.50, and substantive keys (including
-//     file slice coordinates offset/start_line/end_line, pattern, command,
-//     old_str/new_str) carry weight 1.0. Sequential non-overlapping file
-//     pagination and distinct edits in one file stay well below 0.75.
+//     glob, context_lines, …) carry weight 0.25, query filters (filter,
+//     label_selector, field_selector) carry weight 0.50, primary query
+//     keys carry weight 2.0, and other substantive keys (including file
+//     slice coordinates offset/start_line/end_line, command, old_str/new_str)
+//     carry weight 1.0. Sequential non-overlapping file pagination and
+//     distinct edits in one file stay well below 0.75.
 
 package watchdog
 
@@ -103,8 +113,9 @@ type NearDuplicateToolCallSignal struct {
 }
 
 type trippedNearDupCluster struct {
-	tool string
-	seqs map[uint64]struct{}
+	tool      string
+	seqs      map[uint64]struct{}
+	targetIDs map[string]string // alert-time target-identity constraints (immutable)
 }
 
 // nearDupMaxArgBytes bounds per-call argument parsing and retention in
@@ -128,14 +139,15 @@ type nearDupEntry struct {
 // call's arguments so pairwise equivalence, target-identity checks, and
 // similarity scoring never re-invoke json.Unmarshal or json.Marshal.
 type parsedNearDupArgs struct {
-	canon     string
-	isObj     bool
-	topExact  map[string]string
-	topPaths  map[string]string
-	flat      map[string]string
-	tokens    map[string]map[string]struct{}
-	targetIDs map[string]string
-	rawTokens map[string]struct{}
+	canon           string
+	isObj           bool
+	hasPrimaryQuery bool
+	topExact        map[string]string
+	topPaths        map[string]string
+	flat            map[string]string
+	tokens          map[string]map[string]struct{}
+	targetIDs       map[string]string
+	rawTokens       map[string]struct{}
 }
 
 // NewNearDuplicateToolCallSignal constructs a near-duplicate tool-argument
@@ -194,8 +206,31 @@ func (s *NearDuplicateToolCallSignal) ObserveToolResult(tr ToolResult) *Alert {
 	return nil
 }
 
+// ensureDefaults clamps invalid or zero-value fields so a struct literal
+// (&NearDuplicateToolCallSignal{}) behaves safely with default parameters
+// rather than panicking on an empty sliding window.
+func (s *NearDuplicateToolCallSignal) ensureDefaults() {
+	if s.Window <= 0 {
+		s.Window = DefaultNearDuplicateWindow
+	} else if s.Window < 2 {
+		s.Window = 2
+	}
+	if s.Threshold <= 0 {
+		s.Threshold = DefaultNearDuplicateThreshold
+	} else if s.Threshold < 2 {
+		s.Threshold = 2
+	}
+	if s.Threshold > s.Window {
+		s.Threshold = s.Window
+	}
+	if math.IsNaN(s.Similarity) || s.Similarity <= 0 || s.Similarity > 1 {
+		s.Similarity = DefaultNearDuplicateSimilarity
+	}
+}
+
 // ObserveToolCall implements Signal.
 func (s *NearDuplicateToolCallSignal) ObserveToolCall(tc ToolCall) *Alert {
+	s.ensureDefaults()
 	if nearDupExemptTools[tc.Name] {
 		// Keep exempt calls out of the sliding window and fuzzy membership,
 		// but mark a run boundary so longestExactRun agrees with
@@ -216,8 +251,9 @@ func (s *NearDuplicateToolCallSignal) ObserveToolCall(tc ToolCall) *Alert {
 		seqs[s.history[idx].seq] = struct{}{}
 	}
 	s.trippedClusters = append(s.trippedClusters, trippedNearDupCluster{
-		tool: s.history[indices[0]].name,
-		seqs: seqs,
+		tool:      s.history[indices[0]].name,
+		seqs:      seqs,
+		targetIDs: clusterTargetIDs(s.history, indices),
 	})
 
 	anchor := s.history[indices[0]]
@@ -279,7 +315,7 @@ func formatNearDupAlert(signalName string, anchor nearDupEntry, count, windowLen
 func (s *NearDuplicateToolCallSignal) appendEntry(entry nearDupEntry) {
 	s.nextSeq++
 	entry.seq = s.nextSeq
-	if len(s.history) >= s.Window {
+	if len(s.history) >= s.Window && len(s.history) > 0 {
 		s.history = s.history[1:]
 		s.simAdj = dropOldestMatrixEntry(s.simAdj)
 		s.compat = dropOldestMatrixEntry(s.compat)
@@ -352,11 +388,15 @@ func (s *NearDuplicateToolCallSignal) nextUnalertedCluster() (bestIndices []int,
 		if len(indices) < s.Threshold {
 			continue
 		}
-		distinct := s.countDistinctIndices(indices)
-		if s.deferred(indices, distinct) {
+		// Update active latches BEFORE exact-detector deference so an active
+		// alerted burst that temporarily transitions into an exact-repeat run
+		// stays latched instead of being pruned and re-alerting when one copy
+		// ages out of the sliding window.
+		if s.absorbIntoTripped(indices, active) {
 			continue
 		}
-		if s.absorbIntoTripped(indices, active) {
+		distinct := s.countDistinctIndices(indices)
+		if s.deferred(indices, distinct) {
 			continue
 		}
 		if len(indices) > len(bestIndices) {
@@ -370,9 +410,13 @@ func (s *NearDuplicateToolCallSignal) nextUnalertedCluster() (bestIndices []int,
 
 func (s *NearDuplicateToolCallSignal) absorbIntoTripped(indices []int, active []bool) bool {
 	tool := s.history[indices[0]].name
+	candTargets := clusterTargetIDs(s.history, indices)
 	matched := false
 	for i := range s.trippedClusters {
 		if s.trippedClusters[i].tool != tool {
+			continue
+		}
+		if differsOnTargetIdentity(candTargets, s.trippedClusters[i].targetIDs) {
 			continue
 		}
 		if !clusterOverlapsSeqs(s.history, indices, s.trippedClusters[i].seqs) {
@@ -385,6 +429,28 @@ func (s *NearDuplicateToolCallSignal) absorbIntoTripped(indices []int, active []
 		}
 	}
 	return matched
+}
+
+// clusterTargetIDs collects the explicit target-identity values carried by any
+// member of a target-compatible cluster, preferring the longer (more specific)
+// value when both a bare relative path and a qualified path appear.
+func clusterTargetIDs(history []nearDupEntry, indices []int) map[string]string {
+	var ids map[string]string
+	for _, idx := range indices {
+		e := history[idx]
+		if e.oversized || !e.parsed.isObj || len(e.parsed.targetIDs) == 0 {
+			continue
+		}
+		if ids == nil {
+			ids = make(map[string]string, len(e.parsed.targetIDs))
+		}
+		for k, v := range e.parsed.targetIDs {
+			if cur, exists := ids[k]; !exists || len(v) > len(cur) {
+				ids[k] = v
+			}
+		}
+	}
+	return ids
 }
 
 func clusterOverlapsSeqs(history []nearDupEntry, indices []int, seqs map[uint64]struct{}) bool {
@@ -582,12 +648,16 @@ func parseNearDupArgs(args string) parsedNearDupArgs {
 	flattenNearDupMap("", m, flat)
 	tokens := make(map[string]map[string]struct{}, len(flat))
 	targetIDs := make(map[string]string)
+	hasPrimaryQuery := false
 	for k, v := range flat {
 		tokens[k] = tokenizeNearDup(v)
 		if v == "" {
 			continue
 		}
 		leaf := leafKey(k)
+		if isPrimaryQueryKey(leaf) {
+			hasPrimaryQuery = true
+		}
 		switch {
 		case isURLIdentityKey(leaf):
 			targetIDs[k] = baseURLWithoutQuery(v)
@@ -596,13 +666,14 @@ func parseNearDupArgs(args string) parsedNearDupArgs {
 		}
 	}
 	return parsedNearDupArgs{
-		canon:     canon,
-		isObj:     true,
-		topExact:  topExact,
-		topPaths:  topPaths,
-		flat:      flat,
-		tokens:    tokens,
-		targetIDs: targetIDs,
+		canon:           canon,
+		isObj:           true,
+		hasPrimaryQuery: hasPrimaryQuery,
+		topExact:        topExact,
+		topPaths:        topPaths,
+		flat:            flat,
+		tokens:          tokens,
+		targetIDs:       targetIDs,
 	}
 }
 
@@ -732,10 +803,14 @@ func nearDupSimilarityParsed(a, b parsedNearDupArgs) float64 {
 	if differsOnTargetIdentity(a.targetIDs, b.targetIDs) {
 		return 0
 	}
+	if differsOnPrimaryQuery(a, b) {
+		return 0
+	}
 
+	hasQuery := a.hasPrimaryQuery && b.hasPrimaryQuery
 	var matched, total float64
 	for k, va := range a.flat {
-		w := nearDupKeyWeight(k)
+		w := nearDupKeyWeight(k, hasQuery)
 		total += w
 		vb, ok := b.flat[k]
 		if !ok {
@@ -745,7 +820,7 @@ func nearDupSimilarityParsed(a, b parsedNearDupArgs) float64 {
 	}
 	for k := range b.flat {
 		if _, ok := a.flat[k]; !ok {
-			total += nearDupKeyWeight(k)
+			total += nearDupKeyWeight(k, hasQuery)
 		}
 	}
 	if total == 0 {
@@ -811,6 +886,40 @@ func baseURLWithoutQuery(raw string) string {
 	return raw
 }
 
+// primaryQueryMinSimilarity is the minimum identifier-token Jaccard required
+// when two calls specify different non-empty values for a primary search key
+// (pattern, query, regex, search, q). Set above 0.80 so structured symbol
+// sweeps in a shared directory (e.g. "type Foo struct" vs "type Bar struct"
+// = 0.50, or "type Foo struct" vs "type FooHandler struct" = 0.75) stay
+// silent while casing/separator rewrites (= 1.0) and long multi-clause query
+// tweaks (>= 0.85) still match.
+const primaryQueryMinSimilarity = 0.85
+
+func isPrimaryQueryKey(leaf string) bool {
+	switch leaf {
+	case "pattern", "query", "regex", "search", "q":
+		return true
+	}
+	return false
+}
+
+func differsOnPrimaryQuery(a, b parsedNearDupArgs) bool {
+	for k, va := range a.flat {
+		if va == "" || !isPrimaryQueryKey(leafKey(k)) {
+			continue
+		}
+		vb, ok := b.flat[k]
+		if !ok || vb == "" || va == vb {
+			continue
+		}
+		ta, tb := a.tokens[k], b.tokens[k]
+		if len(ta) == 0 || len(tb) == 0 || tokenJaccard(ta, tb) < primaryQueryMinSimilarity {
+			return true
+		}
+	}
+	return false
+}
+
 func isTargetIdentityKey(leaf string) bool {
 	switch leaf {
 	case "path", "file_path", "filepath", "file", "filename",
@@ -818,7 +927,8 @@ func isTargetIdentityKey(leaf string) bool {
 		"name", "resource_name", "pod", "pod_name", "container",
 		"deployment", "service", "node", "id", "resource_id",
 		"session_id", "kind", "resource_type", "namespace",
-		"cluster", "cluster_name", "project", "project_id":
+		"cluster", "cluster_name", "project", "project_id",
+		"agent", "location", "region", "zone":
 		return true
 	}
 	return false
@@ -826,19 +936,30 @@ func isTargetIdentityKey(leaf string) bool {
 
 // nearDupKeyWeight returns the similarity weight for a flattened argument key.
 // Pagination, windowing, and formatting modifiers carry 0.25 so tweaking
-// limit/page_token/since/tail/glob on the same target still scores high;
-// query-filter keys carry 0.50 so dropping or broadening a filter is caught;
-// substantive keys (including file-slice offset/start_line/end_line, pattern,
-// command, and edit contents) carry 1.0 so legitimate pagination and distinct
-// edits stay below threshold.
-func nearDupKeyWeight(k string) float64 {
-	switch leafKey(k) {
+// limit/page_token/since/tail/glob/context_lines on the same target still
+// scores high; query-filter keys carry 0.50 so dropping or broadening a filter
+// is caught; primary search/query keys (pattern, query, regex, search, q)
+// carry 2.0 (and pagination offset alongside a shared primary query carries
+// 0.25) so tweaking secondary filters or result offsets around the same query
+// still warns; other substantive keys (including file-slice
+// offset/start_line/end_line when reading files, command, and edit contents)
+// carry 1.0 so legitimate file pagination and distinct edits stay below
+// threshold.
+func nearDupKeyWeight(k string, hasQuery bool) float64 {
+	leaf := leafKey(k)
+	if isPrimaryQueryKey(leaf) {
+		return 2.0
+	}
+	if hasQuery && leaf == "offset" {
+		return 0.25
+	}
+	switch leaf {
 	case "limit", "page", "page_size", "pagesize", "page_token", "pagetoken",
 		"cursor", "next_token", "since", "until", "start_time", "end_time",
 		"timeout", "timeout_seconds", "tail", "tail_lines", "max_results",
 		"max_items", "format", "output", "sort", "sort_by", "order",
 		"verbose", "pretty", "glob", "include", "exclude", "file_type",
-		"context", "before", "after", "case_sensitive":
+		"context", "context_lines", "before", "after", "case_sensitive":
 		return 0.25
 	case "filter", "label_selector", "field_selector":
 		return 0.50

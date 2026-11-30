@@ -1020,7 +1020,7 @@ func TestSpendWithoutProgress_DelegatingSubagentProgressPropagation(t *testing.T
 		return tl
 	}
 
-	runDelegation := func(t *testing.T, withChildWrite bool) ([]watchdog.Alert, error) {
+	runDelegation := func(t *testing.T, maxCalls, progressOnAt int) ([]watchdog.Alert, error) {
 		t.Helper()
 		h := newTestEventLog(t)
 		tracker := usage.NewTracker()
@@ -1029,11 +1029,11 @@ func TestSpendWithoutProgress_DelegatingSubagentProgressPropagation(t *testing.T
 		childLLM := &subagentPricedSpinLLM{
 			modelName: "gemini-2.5-pro",
 			toolName:  "gke_list_pods",
-			maxCalls:  10, // 10 tool calls + 1 final answer = 11 turns (~$0.69)
+			maxCalls:  maxCalls,
 		}
 		childTools := []adktool.Tool{makeListPodsStub(t)}
-		if withChildWrite {
-			childLLM.progressOnAt = 4
+		if progressOnAt > 0 {
+			childLLM.progressOnAt = progressOnAt
 			childLLM.progressTool = "write_file"
 			childTools = append(childTools, makeWriteStub(t))
 		}
@@ -1075,7 +1075,7 @@ func TestSpendWithoutProgress_DelegatingSubagentProgressPropagation(t *testing.T
 
 	t.Run("productive sync subagent does not trip parent", func(t *testing.T) {
 		t.Parallel()
-		alerts, runErr := runDelegation(t, true)
+		alerts, runErr := runDelegation(t, 10, 4)
 		if runErr != nil {
 			t.Fatalf("productive delegation falsely cut/failed: %v", runErr)
 		}
@@ -1086,7 +1086,7 @@ func TestSpendWithoutProgress_DelegatingSubagentProgressPropagation(t *testing.T
 
 	t.Run("wandering read-only sync subagent still trips parent", func(t *testing.T) {
 		t.Parallel()
-		alerts, _ := runDelegation(t, false)
+		alerts, _ := runDelegation(t, 10, 0)
 		var sawSpend bool
 		for _, al := range alerts {
 			if al.Signal == "spend-without-progress" {
@@ -1095,6 +1095,25 @@ func TestSpendWithoutProgress_DelegatingSubagentProgressPropagation(t *testing.T
 		}
 		if !sawSpend {
 			t.Errorf("wandering read-only subagent ($0.66 / 11 turns) did not trip spend-without-progress; alerts=%+v", alerts)
+		}
+	})
+
+	t.Run("sync subagent writing on turn 1 then spinning read-only still trips parent", func(t *testing.T) {
+		t.Parallel()
+		// Turn 1 calls write_file (re-baselines parent right after turn 1), then
+		// turns 2..12 spin read-only (10 gke_list_pods + 1 final answer = 11 turns,
+		// ~$0.69 >= $0.55 critical and >= 8 min turns). Without a return-time
+		// re-anchor, those 11 post-write turns remain in the parent's no-progress
+		// window and trip spend-without-progress.
+		alerts, _ := runDelegation(t, 11, 1)
+		var sawSpend bool
+		for _, al := range alerts {
+			if al.Signal == "spend-without-progress" {
+				sawSpend = true
+			}
+		}
+		if !sawSpend {
+			t.Errorf("post-write read-only spin inside sync subagent did not trip spend-without-progress; alerts=%+v", alerts)
 		}
 	})
 
@@ -1112,7 +1131,9 @@ func TestSpendWithoutProgress_DelegatingSubagentProgressPropagation(t *testing.T
 		}
 		a.observeTurnStartForWatchdog()
 
-		// Non-progress child events (gke_list_pods, finish_task) must NOT reset.
+		// Non-progress child events (read-only tools and all 5 delegated
+		// return-signal tools including mark_task_done / report_done /
+		// report_completed) must NOT reset the parent's spend window.
 		for i := 0; i < 4; i++ {
 			tracker.AppendSideUsage("bg-child", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 120.0})
 		} // $0.48 / 4 turns
@@ -1121,12 +1142,16 @@ func TestSpendWithoutProgress_DelegatingSubagentProgressPropagation(t *testing.T
 				Content: &genai.Content{Parts: []*genai.Part{
 					{FunctionResponse: &genai.FunctionResponse{Name: "gke_list_pods", Response: map[string]any{"count": 10}}},
 					{FunctionResponse: &genai.FunctionResponse{Name: FinishTaskToolName, Response: map[string]any{"ok": true}}},
+					{FunctionResponse: &genai.FunctionResponse{Name: "return_result", Response: map[string]any{"ok": true}}},
+					{FunctionResponse: &genai.FunctionResponse{Name: "report_done", Response: map[string]any{"ok": true}}},
+					{FunctionResponse: &genai.FunctionResponse{Name: "report_completed", Response: map[string]any{"ok": true}}},
+					{FunctionResponse: &genai.FunctionResponse{Name: "mark_task_done", Response: map[string]any{"status": "recorded"}}},
 				}},
 			},
 		})
 		a.observeSpendForWatchdog()
 		if alerts := w.Check(); len(alerts) != 1 || alerts[0].Signal != "spend-without-progress" {
-			t.Fatalf("non-progress delegated events reset baseline; got %+v", alerts)
+			t.Fatalf("non-progress or delegated return-signal events reset baseline; got %+v", alerts)
 		}
 
 		// Real child write_file re-baselines immediately.

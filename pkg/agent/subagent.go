@@ -695,7 +695,6 @@ func runSubagentInvocation(
 		defer settlers.DiscardUnbilled()
 	}
 	var childPark *childConfirmationPark
-	var madeProgress bool
 	for ev, err := range runFn(runCtx, innerUserID, subagentSessionID, msg, adkagent.RunConfig{
 		StreamingMode: opts.Inner.streaming,
 	}) {
@@ -727,12 +726,13 @@ func runSubagentInvocation(
 		}
 		markIfServed(served, ev, err)
 		calls.Observe(ev)
-		if noteDelegatedProgress(runCtx, ev) {
-			madeProgress = true
-		}
+		delegatedProgress := eventHasDelegatedProgress(ev)
 		tap.Observe(ev)
 		u, ok := tap.Commit(ev)
 		if !ok {
+			if delegatedProgress {
+				notifyParentProgress(runCtx)
+			}
 			continue
 		}
 		history.record(innerModelName, u)
@@ -740,6 +740,9 @@ func runSubagentInvocation(
 		billedModel, turnPrice := opts.Inner.resolvePrice(u.ModelVersion, innerModelName)
 		u.RequestedModel = innerModelName
 		billSubagentTurn(opts.ParentTracker, opts.Inner.Tracker(), settlers, billedModel, u, turnPrice)
+		if delegatedProgress {
+			notifyParentProgress(runCtx)
+		}
 		// Priced whether or not there is a tracker: a cost cap is a
 		// safety limit, and it has to hold for a host that wired no
 		// ledger just as much as for one that did.
@@ -802,9 +805,6 @@ func runSubagentInvocation(
 	if stopReason == "" && opts.Budgets.MaxWallclock > 0 &&
 		errors.Is(runCtx.Err(), context.DeadlineExceeded) && childCtx.Err() == nil {
 		stopReason = fmt.Sprintf("wall-clock budget of %s", opts.Budgets.MaxWallclock)
-	}
-	if madeProgress && stopReason == "" {
-		notifyParentProgress(runCtx)
 	}
 	return sb.String(), lastOutput, stopReason, calls, "", nil
 }

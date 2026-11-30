@@ -14,23 +14,23 @@
 
 package models
 
-import "errors"
+import "github.com/go-steer/core-models/llm"
 
 // ErrEmptyResponse is the provider-agnostic sentinel for "the call
-// succeeded and the model produced nothing usable". Provider adapters
-// that synthesize such an error wrap this so callers can recognize the
-// condition without importing the adapter — gemini.ErrEmptyResponse
-// does, and anything added later should.
+// succeeded and the model produced nothing usable". It aliases
+// core-models' llm.ErrEmptyResponse so every backend built on
+// core-models — both the direct facades (pkg/models/gemini) and
+// provider profiles (pkg/models/profiles via models.Adapt) — satisfies
+// errors.Is(err, models.ErrEmptyResponse) without extra wrapping.
 //
 // It exists because "no content" needs opposite handling in the two
 // places it shows up. Inside the agentic loop it is a fault: a turn
 // that produces nothing leaves the loop with no next action and the
 // session goes idle forever, so the Gemini adapter retries it once and
 // then surfaces it as an error (#220). For a one-shot side question
-// (/btw) the same condition is simply the answer — the model declined,
-// and the operator should be told that rather than shown a stack of
-// provider prose. AskSideQuestion converts it; the loop doesn't.
+// (/btw) or compaction summarizer (#1234) the same condition is an
+// empty answer rather than a transport failure.
 //
 // Match with errors.Is. Never compare messages: the adapters wrap this
 // with their own diagnostic text, which is the part that changes.
-var ErrEmptyResponse = errors.New("model returned no usable content")
+var ErrEmptyResponse = llm.ErrEmptyResponse

@@ -637,15 +637,21 @@ func (a *Agent) runPendingCompaction(ctx context.Context) {
 		return
 	}
 	if _, err := a.Compact(ctx, ""); err != nil {
-		// If the caller's context was cancelled or timed out (e.g.
-		// operator interrupt), the summarizer didn't fail — re-arm
-		// pending so the next turn tries again cleanly without
-		// incrementing failure counts, arming backoff, or truncating
-		// history mechanically. Key strictly on ctx.Err() != nil (not
-		// errors.Is(err, context.Canceled)) so a provider/transport
-		// cancelling its own internal context while the turn ctx is
-		// still live still follows the normal backoff + escalation path.
-		if ctx.Err() != nil {
+		// If the caller explicitly cancelled the turn (e.g. operator
+		// interrupt), the summarizer didn't fail — re-arm pending so
+		// the next turn tries again cleanly without incrementing
+		// failure counts, arming backoff, or truncating history
+		// mechanically. Key strictly on errors.Is(ctx.Err(),
+		// context.Canceled):
+		//   - NOT errors.Is(err, context.Canceled) when ctx is live
+		//     (a provider/transport cancelling an internal context is a
+		//     transient failure that must back off and escalate);
+		//   - NOT context.DeadlineExceeded (e.g. autonomous loop's
+		//     perTurnTimeout expiring during a slow summarizer call is
+		//     a real timeout that must log, back off, and escalate to
+		//     mechanical truncation after MechanicalCompactionAfterFailures
+		//     per #974 rather than silently re-arming every turn).
+		if errors.Is(ctx.Err(), context.Canceled) {
 			a.mu.Lock()
 			a.compactionPending = true
 			a.mu.Unlock()

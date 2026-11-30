@@ -52,6 +52,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -240,9 +241,15 @@ func (a *Agent) mechanicalCompact(ctx context.Context) (CompactionResult, error)
 	return CompactionResult{SummaryEventID: id, SummaryText: summary}, nil
 }
 
+// mechanicalFallbackTimeout bounds local mechanical compaction
+// persistence when the caller's turn deadline (e.g. perTurnTimeout)
+// expired during the summarizer call and escalation is writing the
+// fallback boundary against a ctx-aware session store.
+const mechanicalFallbackTimeout = 5 * time.Second
+
 // fallBackToMechanicalCompaction is the escalation runPendingCompaction
 // takes immediately on an empty summary (ErrEmptySummary, #1234) or
-// once transient summarizer failures reach
+// once consecutive summarizer failures reach
 // MechanicalCompactionAfterFailures in a row (#974). summarizerErr is
 // the failure that triggered it, carried only so the operator notice
 // can name the cause.
@@ -261,7 +268,19 @@ func (a *Agent) mechanicalCompact(ctx context.Context) (CompactionResult, error)
 // already the fallback path; a fallback that can fail the turn it was
 // added to protect is not a fallback.
 func (a *Agent) fallBackToMechanicalCompaction(ctx context.Context, summarizerErr error) {
-	res, err := a.mechanicalCompact(ctx)
+	// If the caller's deadline expired while waiting on the summarizer,
+	// ctx is already expired and a ctx-aware session store would reject
+	// the local mechanical persistence too, defeating #974 on repeated
+	// turn timeouts. Detach only DeadlineExceeded into a short bounded
+	// context; explicit cancellation (context.Canceled) stays wired so
+	// an operator interrupt aborts cleanly below.
+	mechCtx := ctx
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		var cancel context.CancelFunc
+		mechCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), mechanicalFallbackTimeout)
+		defer cancel()
+	}
+	res, err := a.mechanicalCompact(mechCtx)
 	switch {
 	case errors.Is(err, errNothingToTruncate):
 		// The window is already empty, so there was nothing for the
@@ -269,6 +288,20 @@ func (a *Agent) fallBackToMechanicalCompaction(ctx context.Context, summarizerEr
 		// off from) and stay quiet — not worth an operator's attention.
 		a.mu.Lock()
 		a.compactionCooldown = 0
+		a.mu.Unlock()
+		return
+	case err != nil && errors.Is(ctx.Err(), context.Canceled):
+		// The caller explicitly cancelled while the mechanical fallback
+		// was reading/appending to the session store — storage did not
+		// fail. Restore the prior failure count, clear the armed
+		// backoff, and re-arm pending so the next turn tries cleanly
+		// without logging or writing a spurious fallback-failure row.
+		a.mu.Lock()
+		if a.compactionFailures > 0 {
+			a.compactionFailures--
+		}
+		a.compactionCooldown = 0
+		a.compactionPending = true
 		a.mu.Unlock()
 		return
 	case err != nil:

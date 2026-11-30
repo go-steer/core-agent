@@ -35,10 +35,14 @@ import (
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 
+	"github.com/go-steer/core-models/profile"
+
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
+	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/models"
 	"github.com/go-steer/core-agent/v3/pkg/models/anthropic"
 	"github.com/go-steer/core-agent/v3/pkg/models/gemini"
+	"github.com/go-steer/core-agent/v3/pkg/models/profiles"
 )
 
 // emptySummaryLLM reproduces the response shape that reaches the
@@ -801,6 +805,76 @@ func TestSummarizer_GeminiBareStopWireClassifiesAsEmptySummary(t *testing.T) {
 	}
 	if got := hits.Load(); got != 2 {
 		t.Errorf("HTTP attempts = %d, want 2 (Gemini adapter retry-once, no double retry)", got)
+	}
+}
+
+// Same bare-STOP wire test through a Gemini-dialect provider profile
+// (pkg/models/profiles -> models.Adapt): core-models' llm.ErrEmptyResponse
+// must match models.ErrEmptyResponse so both Compact (classified as
+// *EmptySummaryError) and runPendingCompaction (immediate mechanical
+// fallback on failure 1) work identically on profiles like
+// vertex-express or custom Gemini profiles (#1234).
+// Not parallel: uses t.Setenv.
+func TestSummarizer_GeminiProfileBareStopTriggersImmediateMechanicalFallback(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"candidates":[{"finishReason":"STOP"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("TEST_GEMINI_PROFILE_KEY_1234", "test-key")
+
+	cfg := config.DefaultConfig()
+	cfg.Model.Provider = "test-gemini-profile-1234"
+	cfg.Model.Name = "gemini-3.7-flash"
+	cfg.Providers = []profile.Profile{{
+		Name:    "test-gemini-profile-1234",
+		Extends: "gemini",
+		BaseURL: srv.URL,
+	}}
+	cfg.Providers[0].Auth.Kind = "api_key"
+	cfg.Providers[0].Auth.Env = "TEST_GEMINI_PROFILE_KEY_1234"
+
+	p, err := profiles.New(cfg)
+	if err != nil {
+		t.Fatalf("profiles.New: %v", err)
+	}
+	m, err := p.Model(context.Background(), cfg.Model.Name)
+	if err != nil {
+		t.Fatalf("Model: %v", err)
+	}
+	a, err := New(m, WithCompactor(NewDefaultCompactor()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "investigate alert over threshold")
+
+	// 1. Direct Compact classifies bare STOP as *EmptySummaryError in 2 HTTP calls.
+	_, err = a.Compact(context.Background(), "")
+	if !errors.Is(err, ErrEmptySummary) {
+		t.Fatalf("profile Compact error = %v, want ErrEmptySummary", err)
+	}
+	var empty *EmptySummaryError
+	if !errors.As(err, &empty) {
+		t.Fatalf("profile Compact error %T does not match *EmptySummaryError", err)
+	}
+	if empty.Detail != "finish_reason=STOP" {
+		t.Errorf("Detail = %q, want %q", empty.Detail, "finish_reason=STOP")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Errorf("HTTP attempts for Compact = %d, want 2", got)
+	}
+
+	// 2. Auto-compaction falls back mechanically on the FIRST failure.
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	b := latestBoundaryEvent(t, a)
+	if b == nil || b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Fatalf("profile first empty summary boundary = %v, want mechanical boundary", b)
 	}
 }
 

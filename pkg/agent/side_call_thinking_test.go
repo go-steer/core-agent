@@ -47,6 +47,12 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta",
 // block (#1624), so neither may carry one. The check is on the wire body
 // core-models' Anthropic adapter builds.
 func TestSideCalls_DropThinkingBlocks(t *testing.T) {
+	// Without thinking text the part would be dropped as data-less anyway
+	// and this test would pass even without the fix: make sure the
+	// fixture swap took.
+	if !strings.Contains(thinkingTextThenToolUse, "thinking_delta") {
+		t.Fatal("thinkingTextThenToolUse lost its thinking text; the shared fixture's signature line changed")
+	}
 	script := &sseScript{steps: []string{
 		thinkingTextThenToolUse,
 		textTurn("Done."),
@@ -118,5 +124,18 @@ func TestNormalizeToolPairs_DropsThoughts(t *testing.T) {
 	}
 	if len(in[1].Parts) != 2 {
 		t.Error("the input content (live event data) must not be mutated")
+	}
+}
+
+// A thought part that also carries a tool call stays, so its response is
+// not stranded (pass 1 counted the pair).
+func TestNormalizeToolPairs_KeepsThoughtToolParts(t *testing.T) {
+	in := []*genai.Content{
+		{Role: genai.RoleModel, Parts: []*genai.Part{{Thought: true, FunctionCall: &genai.FunctionCall{ID: "c1", Name: "ping"}}}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "ping"}}}},
+	}
+	out := normalizeToolPairs(in)
+	if len(out) != 2 || out[0].Parts[0].FunctionCall == nil || out[1].Parts[0].FunctionResponse == nil {
+		t.Errorf("normalizeToolPairs = %+v; want the call and its response kept", out)
 	}
 }

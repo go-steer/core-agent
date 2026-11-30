@@ -399,6 +399,13 @@ func (m *Manager) fanInRemote(rh RemoteAgentHandle, bh *Handle, name string) {
 			kind, text := "failed", ev.Text
 			if wasStopped {
 				kind, text = "stopped", "stopped by parent"
+			} else {
+				if strings.TrimSpace(text) == "" {
+					text = errText
+				}
+				if _, _, _, hasGuidance := splitAlertGuidance(kind, text); !hasGuidance {
+					text += "\n\nstop_reason: " + string(StopError) + "\n" + asyncStopGuidance(StopError)
+				}
 			}
 			if m.shouldAlert(name, bh) && !bh.takeSyncClaim() {
 				m.pushTerminalAlert(bh, Alert{

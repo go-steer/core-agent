@@ -98,3 +98,34 @@ func TestSubagentDoneDescriptionAsksForFindings(t *testing.T) {
 		}
 	}
 }
+
+// Async terminal alert guidance is injected verbatim into the parent's
+// next prompt inside [Background reports], so it carries the same
+// model-facing prose constraints as tool descriptions (#909, #1053).
+func TestAsyncStopGuidance_RespectsModelFacingBans(t *testing.T) {
+	t.Parallel()
+	classes := []StopClass{
+		StopNatural,
+		StopStopped,
+		StopNoReturn,
+		StopMaxSteps,
+		StopBudget,
+		StopDeferred,
+		StopError,
+		StopReturnedThenFailed,
+	}
+	for _, c := range classes {
+		g := asyncStopGuidance(c)
+		if g == "" {
+			continue
+		}
+		for _, bad := range testutil.ModelFacingBanViolations(g) {
+			t.Errorf("asyncStopGuidance(%q): %s\n  %s", c, bad, g)
+		}
+		for _, toolName := range []string{"list_agents", "check_agent"} {
+			if strings.Contains(g, toolName) {
+				t.Errorf("asyncStopGuidance(%q) references unregistered tool %q:\n  %s", c, toolName, g)
+			}
+		}
+	}
+}

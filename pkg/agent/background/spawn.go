@@ -649,13 +649,14 @@ func terminalAlertText(status Status, result autonomous.RunResult, runErr error)
 	// (#730): a parent reading an alert has to make the same
 	// finished-vs-partial call as one reading a sync tool result.
 	//
-	// Rendered only when the stop was NOT a natural end. Every alert
-	// lands in the parent's next prompt as one bullet, so a trailer on
-	// the common case is pure noise — and it loses nothing: `kind`
-	// already separates completed from failed/deferred/stopped, so the
-	// only ambiguity left is *inside* completed, and those are exactly
-	// the classes that still get annotated. No trailer under
-	// kind=completed therefore means "natural", unambiguously.
+	// Rendered only when the stop was NOT a natural end (StatusStopped
+	// already returned early above). Every alert lands in the parent's
+	// next prompt as one bullet, so a trailer on benign cases is pure
+	// noise — and it loses nothing: `kind` already separates completed
+	// from failed/deferred/stopped, so the only ambiguity left is *inside*
+	// completed, and those are exactly the classes that still get
+	// annotated. No trailer under kind=completed therefore means
+	// "natural", unambiguously.
 	//
 	// no_return is inside completed and DOES get one (#710): the alert
 	// otherwise reads as a finished report, which is precisely the
@@ -666,15 +667,17 @@ func terminalAlertText(status Status, result autonomous.RunResult, runErr error)
 	// a JSON field costs nothing and machine readers shouldn't infer.
 	if class := stopClass(status, result.Reason, runErr, result.Returned, banked); class != StopNatural {
 		text += "\n\nstop_reason: " + string(class)
-		// And the disclosure requirement, for the classes that leave
-		// the parent holding nothing (#1036). The async path needs this
-		// more than the sync one, not less: an alert carries no
-		// `guidance` field at all, so a fire-and-continue delegation
-		// that died would otherwise reach the parent as an error string
-		// and an enum — which is exactly the shape #710 established
-		// does not change a model's behaviour.
-		if requiresAbsorbDisclosure(class) {
-			text += "\n" + AbsorbDisclosure
+		// Pair non-benign stop reasons with concise parent-facing guidance
+		// (#1036, #1053). An alert carries no separate `guidance` field, so
+		// without prose next to the trailer the async path would hand the
+		// parent a bare enum — the shape #710 established does not steer a
+		// language model. StopError and StopNoReturn keep AbsorbDisclosure
+		// verbatim; StopMaxSteps, StopBudget, StopDeferred, and
+		// StopReturnedThenFailed carry short action guidance; benign classes
+		// get none. formatAlertsForPrompt deduplicates repeated guidance
+		// lines when several alerts drain into one block.
+		if g := asyncStopGuidance(class); g != "" {
+			text += "\n" + g
 		}
 	}
 	return kind, text

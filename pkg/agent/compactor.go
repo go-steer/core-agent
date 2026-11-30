@@ -520,8 +520,13 @@ func (a *Agent) runSummarizer(ctx context.Context, spec summarizerSpec) (summari
 		Contents: history,
 		Config: &genai.GenerateContentConfig{
 			SystemInstruction: genai.NewContentFromText(spec.systemInstruction, genai.RoleUser),
+			// Explicitly empty tool set — summarization is tool-less. Paired
+			// with models.WithoutBuiltins(ctx) below so provider wrappers do
+			// not inject server-side built-ins (google_search / url_context /
+			// web_search) onto a request that declares no function tools
+			// (#1234).
+			Tools: nil,
 		},
-		// Tools intentionally nil — summarization is tool-less.
 	}
 
 	// No prompt cache for this call. Its prefix — no tools, the
@@ -530,6 +535,13 @@ func (a *Agent) runSummarizer(ctx context.Context, spec summarizerSpec) (summari
 	// would be written at the 1.25x premium and never read. See
 	// models.WithoutPromptCache.
 	ctx = models.WithoutPromptCache(ctx)
+	// And genuinely tool-less: no provider-injected server-side
+	// built-ins and no context-cache reference stamped on top (#1234).
+	// Without this, Gemini injects its built-ins because the request
+	// declares no function tools, and a server-side built-in invocation
+	// can come back as a usable finish_reason=STOP response with no
+	// summary text.
+	ctx = models.WithoutBuiltins(ctx)
 
 	// One call, retried once when it comes back with no text and no
 	// terminal explanation. Usage accounting for every attempt lives
@@ -593,13 +605,19 @@ func (a *Agent) maybeMarkCompactionPending() {
 // no compactor is wired.
 //
 // Errors from the compactor are logged-and-swallowed (a failed
-// compaction shouldn't block the operator's turn) but NOT silently: a
-// failure is surfaced via log and triggers exponential turn-based
-// backoff (#356). Without backoff, the post-turn hook re-flags pending
-// every turn while still over threshold, so a persistently failing
-// summarizer would pay for a doomed call on every single turn while
-// the operator sees nothing. A successful compaction resets the
-// backoff.
+// compaction shouldn't block the operator's turn) but NOT silently:
+//   - A deterministic empty summary (ErrEmptySummary) falls back to
+//     mechanical truncation immediately on the first occurrence (#1234).
+//     Short 2–3 turn sessions never outlive a multi-turn backoff, so
+//     parking behind a cooldown would leave them over threshold for the
+//     rest of their life.
+//   - A transient provider/transport error (429, 5xx, timeout) triggers
+//     exponential turn-based backoff (#356) so we don't re-pay every
+//     turn while waiting for recovery, escalating to mechanical
+//     truncation once MechanicalCompactionAfterFailures consecutive
+//     failures accumulate (#974).
+//
+// A successful compaction resets the failure count and backoff.
 func (a *Agent) runPendingCompaction(ctx context.Context) {
 	if a == nil || a.compactor == nil {
 		return
@@ -619,30 +637,42 @@ func (a *Agent) runPendingCompaction(ctx context.Context) {
 		return
 	}
 	if _, err := a.Compact(ctx, ""); err != nil {
-		// Don't fail the turn. Surface the failure and back off
-		// (exponential in the consecutive-failure count) so we're not
-		// re-attempting — and re-paying — every turn. The operator can
-		// still /compact manually.
+		// Don't fail the turn. Surface the failure, arm the backoff in
+		// case recovery also fails, and decide whether to fall back
+		// immediately or wait for a transient provider fault to clear.
+		// The operator can still /compact manually.
 		a.mu.Lock()
 		a.compactionFailures++
 		a.compactionCooldown = compactionBackoffTurns(a.compactionFailures)
 		failures := a.compactionFailures
 		cooldown := a.compactionCooldown
 		a.mu.Unlock()
-		log.Printf("agent:%s auto-compaction failed (consecutive failures=%d, backing off %d turns): %v",
-			a.logSessionSuffix(), failures, cooldown, err)
+		willFallback := errors.Is(err, ErrEmptySummary) || failures >= MechanicalCompactionAfterFailures
+		action := fmt.Sprintf("backing off %d turns", cooldown)
+		rowCooldown := cooldown
+		if willFallback {
+			action = "falling back to mechanical compaction"
+			// Cooldown is 0 on the failure row because we are bounding
+			// context immediately rather than parking behind a turn
+			// backoff; compactionCooldown remains armed in memory so
+			// fallBackToMechanicalCompaction can log and record it if
+			// mechanicalCompact itself fails.
+			rowCooldown = 0
+		}
+		log.Printf("agent:%s auto-compaction failed (consecutive failures=%d, %s): %v",
+			a.logSessionSuffix(), failures, action, err)
 		// …and to anyone attached, not just to whoever can read the
 		// daemon's stderr (#908). A compaction that silently stops
 		// happening is the failure an operator most needs told about,
 		// because the symptom arrives much later as a context wall.
-		a.recordContextReductionFailure(wire.ContextReductionCompaction, err, failures, cooldown)
-		// Backing off is the right answer to a summarizer that might
-		// come back. It is the wrong answer to one that will not: the
-		// cooldown grows to 32 turns while history grows the whole
-		// time, and the strategy depends on the very resource that is
-		// failing. Past MechanicalCompactionAfterFailures, bound the
-		// context without the model (#974).
-		if failures >= MechanicalCompactionAfterFailures {
+		a.recordContextReductionFailure(wire.ContextReductionCompaction, err, failures, rowCooldown)
+		// Backing off is the right answer to a transient provider fault
+		// (429/5xx) that might come back. It is the wrong answer to an
+		// empty summary — a deterministic failure class that short
+		// sessions never outlive a backoff to retry (#1234) — and to a
+		// summarizer that has failed MechanicalCompactionAfterFailures
+		// times in a row (#974).
+		if willFallback {
 			a.fallBackToMechanicalCompaction(ctx, err)
 		}
 		return

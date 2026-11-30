@@ -82,17 +82,26 @@ import (
 const AssumedContextWindowSize = 128_000
 
 // MechanicalCompactionAfterFailures is how many consecutive summarizer
-// failures it takes before compaction falls back to mechanical
-// truncation.
+// failures (of any kind) it takes before compaction falls back to
+// mechanical truncation.
 //
-// Two, not one: a single failure is frequently a transient the very next
-// attempt clears (models.RetryPolicy already absorbs the common 429),
-// and spending a whole compaction window on a mechanical truncation that
-// a retry would have summarized properly is a real loss. Two consecutive
-// failures against a threshold that keeps re-arming is a summarizer that
-// is not coming back on this turn. The old behaviour — pure exponential
-// backoff — reached 32-turn cooldowns while history grew the entire
-// time, so the bound this replaces was no bound at all.
+// Two, not one: a single transient failure (429, 5xx, timeout) is
+// frequently a blip the next attempt clears (models.RetryPolicy already
+// absorbs the common 429), and spending a whole compaction window on a
+// mechanical truncation that a retry would have summarized properly is
+// a real loss. Two consecutive failures against a threshold that keeps
+// re-arming is a summarizer that is not coming back on this turn. The
+// old behaviour — pure exponential backoff — reached 32-turn cooldowns
+// while history grew the entire time, so the bound this replaces was no
+// bound at all.
+//
+// Deterministic empty-summary failures (ErrEmptySummary) short-circuit
+// this threshold and fall back to mechanical truncation immediately on
+// the first occurrence (#1234): a short per-incident session never
+// outlives a multi-turn backoff to reach a second attempt. They still
+// increment the shared consecutive-failure counter, which resets only
+// on a successful summary, so the next refill cycle probes once and
+// escalates immediately if the summarizer fails again.
 const MechanicalCompactionAfterFailures = 2
 
 // MechanicalCompactionKey marks a boundary event whose summary was
@@ -232,9 +241,11 @@ func (a *Agent) mechanicalCompact(ctx context.Context) (CompactionResult, error)
 }
 
 // fallBackToMechanicalCompaction is the escalation runPendingCompaction
-// takes once the summarizer has failed enough times in a row to stop
-// being worth waiting for. summarizerErr is the failure that triggered
-// it, carried only so the operator notice can name the cause.
+// takes immediately on an empty summary (ErrEmptySummary, #1234) or
+// once transient summarizer failures reach
+// MechanicalCompactionAfterFailures in a row (#974). summarizerErr is
+// the failure that triggered it, carried only so the operator notice
+// can name the cause.
 //
 // Clears the exponential cooldown on success. The cooldown exists to
 // stop us re-paying for a doomed summarizer call every turn; once the
@@ -254,14 +265,24 @@ func (a *Agent) fallBackToMechanicalCompaction(ctx context.Context, summarizerEr
 	switch {
 	case errors.Is(err, errNothingToTruncate):
 		// The window is already empty, so there was nothing for the
-		// escalation to do. Not worth an operator's attention.
+		// escalation to do. Clear any armed cooldown (nothing to back
+		// off from) and stay quiet — not worth an operator's attention.
+		a.mu.Lock()
+		a.compactionCooldown = 0
+		a.mu.Unlock()
 		return
 	case err != nil:
 		// Both strategies are down. This is the one case with no
 		// remaining defence against context growth, so it is reported
-		// as a failure rather than as a degradation.
-		log.Printf("agent:%s mechanical compaction fallback also failed: %v", a.logSessionSuffix(), err)
-		a.recordContextReductionFailure(wire.ContextReductionCompaction, err, 0, 0)
+		// as a failure rather than as a degradation — carrying the
+		// backoff that stays armed in memory so the log and failure
+		// row agree with the agent's state.
+		a.mu.Lock()
+		failures, cooldown := a.compactionFailures, a.compactionCooldown
+		a.mu.Unlock()
+		log.Printf("agent:%s mechanical compaction fallback also failed (backing off %d turns): %v",
+			a.logSessionSuffix(), cooldown, err)
+		a.recordContextReductionFailure(wire.ContextReductionCompaction, err, failures, cooldown)
 		return
 	}
 	a.mu.Lock()

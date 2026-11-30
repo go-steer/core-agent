@@ -18,10 +18,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"iter"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"google.golang.org/genai"
@@ -30,6 +35,9 @@ import (
 	"google.golang.org/adk/v2/session"
 
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
+	"github.com/go-steer/core-agent/v3/pkg/models"
+	"github.com/go-steer/core-agent/v3/pkg/models/anthropic"
+	"github.com/go-steer/core-agent/v3/pkg/models/gemini"
 )
 
 // emptySummaryLLM reproduces the response shape that reaches the
@@ -408,6 +416,425 @@ func TestRetryableEmptySummary(t *testing.T) {
 			t.Parallel()
 			if got := retryableEmptySummary(tc.at); got != tc.want {
 				t.Errorf("retryableEmptySummary(%+v) = %v, want %v", tc.at, got, tc.want)
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------
+// #1234 — built-in suppression and STOP-no-text classification
+// ---------------------------------------------------------------
+
+// textlessStop reproduces the #1234 soak response: finish_reason=STOP
+// with a part that carries no .Text (e.g. thought-signature-only).
+func textlessStop() *adkmodel.LLMResponse {
+	return &adkmodel.LLMResponse{
+		Content: &genai.Content{
+			Role:  genai.RoleModel,
+			Parts: []*genai.Part{{ThoughtSignature: []byte("sig")}},
+		},
+		FinishReason: genai.FinishReasonStop,
+		TurnComplete: true,
+	}
+}
+
+// thoughtOnlyStop reproduces a thinking model that spent its output on
+// a Thought: true part and emitted no answer text.
+func thoughtOnlyStop() *adkmodel.LLMResponse {
+	return &adkmodel.LLMResponse{
+		Content: &genai.Content{
+			Role:  genai.RoleModel,
+			Parts: []*genai.Part{{Text: "internal chain of thought", Thought: true}},
+		},
+		FinishReason: genai.FinishReasonStop,
+		TurnComplete: true,
+	}
+}
+
+// providerEmptyLLM yields an optional response followed by a provider
+// error, matching core-models/dialect/gemini/wrap.go's retryOnceOnEmpty
+// flush before yielding ErrEmptyResponse.
+type providerEmptyLLM struct {
+	mu      sync.Mutex
+	flushed *adkmodel.LLMResponse
+	err     error
+	calls   int
+}
+
+func (l *providerEmptyLLM) Name() string { return "provider-empty" }
+
+func (l *providerEmptyLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	l.mu.Lock()
+	l.calls++
+	flushed := l.flushed
+	err := l.err
+	l.mu.Unlock()
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		if flushed != nil {
+			if !yield(flushed, nil) {
+				return
+			}
+		}
+		yield(nil, err)
+	}
+}
+
+func (l *providerEmptyLLM) callCount() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.calls
+}
+
+// Both Compact and Checkpoint must explicitly suppress server-side
+// built-in tools on the summarizer request (models.WithoutBuiltins +
+// nil Tools on a non-nil Config), matching /btw and session titling
+// (#1234). Without WithoutBuiltins, Gemini injects google_search and
+// url_context because the summarizer declares no function tools.
+func TestSummarizer_SuppressesBuiltins(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		run  func(*Agent) error
+	}{
+		{"compaction", func(a *Agent) error {
+			_, err := a.Compact(context.Background(), "")
+			return err
+		}},
+		{"checkpoint", func(a *Agent) error {
+			_, err := a.Checkpoint(context.Background(), "done")
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			llm := &captureLLM{response: "# Current state\nsummarized"}
+			a, err := New(llm,
+				WithCompactor(NewDefaultCompactor()),
+				WithCheckpointer(NewDefaultCheckpointer()),
+			)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			plantEvent(t, a, genai.RoleUser, "some history worth summarizing")
+
+			if err := tc.run(a); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			req := llm.lastRequest()
+			if req == nil || req.Config == nil {
+				t.Fatalf("req.Config is nil; want explicit Config with no tools")
+			}
+			if len(req.Tools) != 0 || len(req.Config.Tools) != 0 {
+				t.Errorf("tools = (%d, %d), want (0, 0)", len(req.Tools), len(req.Config.Tools))
+			}
+			if req.Config.ToolConfig != nil {
+				t.Errorf("req.Config.ToolConfig = %+v, want nil on a tool-less request", req.Config.ToolConfig)
+			}
+			llm.mu.Lock()
+			noBuiltins := append([]bool(nil), llm.noBuiltins...)
+			noCache := append([]bool(nil), llm.noPromptCache...)
+			llm.mu.Unlock()
+			if len(noBuiltins) != 1 || !noBuiltins[0] {
+				t.Errorf("noBuiltins = %v, want [true] — WithoutBuiltins must be set on summarizer calls", noBuiltins)
+			}
+			if len(noCache) != 1 || !noCache[0] {
+				t.Errorf("noPromptCache = %v, want [true]", noCache)
+			}
+		})
+	}
+}
+
+// End-to-end wire check through the real Gemini and Anthropic facades
+// with server-side built-ins ENABLED by default: the HTTP JSON body
+// sent for Compact must carry zero tools and no toolConfig (#1234).
+// Not parallel: uses t.Setenv for base URL override.
+func TestSummarizer_SuppressesBuiltinsThroughCoreModelsFacades(t *testing.T) {
+	t.Run("gemini", func(t *testing.T) {
+		srv, last := recordingServer(t, "application/json",
+			`{"candidates":[{"content":{"role":"model","parts":[{"text":"# Current state\nsummary"}]},"finishReason":"STOP"}]}`)
+		t.Setenv("GOOGLE_GEMINI_BASE_URL", srv.URL)
+		// Default built-ins ON (GoogleSearch + URLContext).
+		p, err := gemini.NewAPIKey("test-key")
+		if err != nil {
+			t.Fatalf("NewAPIKey: %v", err)
+		}
+		m, err := p.Model(context.Background(), "gemini-3.7-flash")
+		if err != nil {
+			t.Fatalf("Model: %v", err)
+		}
+		a, err := New(m, WithCompactor(NewDefaultCompactor()))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		plantEvent(t, a, genai.RoleUser, "investigate the failing pod")
+		if _, err := a.Compact(context.Background(), ""); err != nil {
+			t.Fatalf("Compact: %v", err)
+		}
+		body := last()
+		if tools, ok := body["tools"]; ok && tools != nil {
+			t.Errorf("Gemini summarizer wire request injected tools = %#v, want omitted", tools)
+		}
+		if tc, ok := body["toolConfig"]; ok && tc != nil {
+			t.Errorf("Gemini summarizer wire request sent toolConfig = %#v, want omitted", tc)
+		}
+	})
+
+	t.Run("anthropic", func(t *testing.T) {
+		srv, last := recordingServer(t, "text/event-stream", `event: message_start
+data: {"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"claude-test","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"# Current state\nsummary"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`)
+		t.Setenv(anthropic.EnvBaseURL, srv.URL)
+		p, err := anthropic.New("test-key", anthropic.WithWebSearch(true))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		m, err := p.Model(context.Background(), "claude-test")
+		if err != nil {
+			t.Fatalf("Model: %v", err)
+		}
+		a, err := New(m, WithCompactor(NewDefaultCompactor()))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		plantEvent(t, a, genai.RoleUser, "investigate the failing pod")
+		if _, err := a.Compact(context.Background(), ""); err != nil {
+			t.Fatalf("Compact: %v", err)
+		}
+		body := last()
+		if tools, ok := body["tools"]; ok && tools != nil {
+			t.Errorf("Anthropic summarizer wire request injected tools = %#v, want omitted", tools)
+		}
+	})
+}
+
+// STOP with non-text parts (thought-signature-only or Thought: true
+// reasoning-only) retries once, never persists internal thinking as a
+// summary, and classifies as *EmptySummaryError wrapping
+// ErrEmptySummary with finish_reason=STOP (#1234).
+func TestSummarizer_StopNoTextClassifiedAsEmptySummary(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		resp *adkmodel.LLMResponse
+	}{
+		{"thought_signature_only", textlessStop()},
+		{"thought_text_only", thoughtOnlyStop()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{tc.resp}}
+			a, err := New(llm, WithCompactor(NewDefaultCompactor()))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			plantEvent(t, a, genai.RoleUser, "history to summarize")
+
+			res, err := a.Compact(context.Background(), "")
+			if !errors.Is(err, ErrEmptySummary) {
+				t.Fatalf("Compact error = %v (res=%+v), want ErrEmptySummary", err, res)
+			}
+			var empty *EmptySummaryError
+			if !errors.As(err, &empty) {
+				t.Fatalf("Compact error %T does not match *EmptySummaryError", err)
+			}
+			if empty.Detail != "finish_reason=STOP" {
+				t.Errorf("Detail = %q, want %q", empty.Detail, "finish_reason=STOP")
+			}
+			if empty.Attempts != 2 {
+				t.Errorf("Attempts = %d, want 2", empty.Attempts)
+			}
+			if got := llm.callCount(); got != 2 {
+				t.Errorf("callCount = %d, want 2 (retried once)", got)
+			}
+		})
+	}
+}
+
+// Mixed thinking + answer parts must strip Thought: true text while
+// preserving all non-thought answer text in the persisted summary.
+func TestSummarizer_MixedThoughtAndTextKeepsOnlyAnswerText(t *testing.T) {
+	t.Parallel()
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{{
+		Content: &genai.Content{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{
+				{Text: "private reasoning trace", Thought: true},
+				{Text: "# Current state\npart one. "},
+				{Text: "part two."},
+			},
+		},
+		FinishReason: genai.FinishReasonStop,
+		TurnComplete: true,
+	}}}
+	a, err := New(llm, WithCompactor(NewDefaultCompactor()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history to summarize")
+
+	res, err := a.Compact(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Compact: %v", err)
+	}
+	if strings.Contains(res.SummaryText, "private reasoning trace") {
+		t.Errorf("SummaryText leaked thought part: %q", res.SummaryText)
+	}
+	want := "# Current state\npart one. part two."
+	if res.SummaryText != want {
+		t.Errorf("SummaryText = %q, want %q", res.SummaryText, want)
+	}
+}
+
+// A bare STOP / candidate-less response that the provider adapter
+// converts into models.ErrEmptyResponse (after its own retry) must also
+// classify as *EmptySummaryError wrapping ErrEmptySummary, preserve any
+// flushed finish_reason detail, and NOT burn another retry on top of
+// the adapter's (#1234).
+func TestSummarizer_ProviderEmptyResponseClassifiedAsEmptySummary(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		flushed    *adkmodel.LLMResponse
+		wantDetail string
+	}{
+		{
+			name:       "flushed bare STOP before ErrEmptyResponse",
+			flushed:    &adkmodel.LLMResponse{FinishReason: genai.FinishReasonStop, TurnComplete: true},
+			wantDetail: "finish_reason=STOP",
+		},
+		{
+			name:       "bare ErrEmptyResponse with no flushed response",
+			flushed:    nil,
+			wantDetail: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			llm := &providerEmptyLLM{
+				flushed: tc.flushed,
+				err:     fmt.Errorf("gemini: empty (%w)", models.ErrEmptyResponse),
+			}
+			a, err := New(llm, WithCompactor(NewDefaultCompactor()))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			plantEvent(t, a, genai.RoleUser, "history to summarize")
+
+			_, err = a.Compact(context.Background(), "")
+			if !errors.Is(err, ErrEmptySummary) {
+				t.Fatalf("Compact error = %v, want ErrEmptySummary", err)
+			}
+			if errors.Is(err, models.ErrEmptyResponse) {
+				t.Errorf("adapter error leaked through: %v", err)
+			}
+			var empty *EmptySummaryError
+			if !errors.As(err, &empty) {
+				t.Fatalf("Compact error %T does not match *EmptySummaryError", err)
+			}
+			if empty.Detail != tc.wantDetail {
+				t.Errorf("Detail = %q, want %q", empty.Detail, tc.wantDetail)
+			}
+			if got := llm.callCount(); got != 1 {
+				t.Errorf("callCount = %d, want 1 (adapter already retried once)", got)
+			}
+		})
+	}
+}
+
+// Real Gemini wire test for bare STOP with no parts: core-models'
+// emptyTail + retryOnceOnEmpty retries once (2 HTTP calls total) and
+// yields models.ErrEmptyResponse after flushing the STOP response;
+// Compact must classify that as *EmptySummaryError(finish_reason=STOP)
+// without burning a second pair of calls (#1234).
+// Not parallel: uses t.Setenv.
+func TestSummarizer_GeminiBareStopWireClassifiesAsEmptySummary(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"candidates":[{"finishReason":"STOP"}]}`)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("GOOGLE_GEMINI_BASE_URL", srv.URL)
+
+	p, err := gemini.NewAPIKey("test-key")
+	if err != nil {
+		t.Fatalf("NewAPIKey: %v", err)
+	}
+	m, err := p.Model(context.Background(), "gemini-3.7-flash")
+	if err != nil {
+		t.Fatalf("Model: %v", err)
+	}
+	a, err := New(m, WithCompactor(NewDefaultCompactor()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history to summarize")
+
+	_, err = a.Compact(context.Background(), "")
+	if !errors.Is(err, ErrEmptySummary) {
+		t.Fatalf("Compact error = %v, want ErrEmptySummary", err)
+	}
+	var empty *EmptySummaryError
+	if !errors.As(err, &empty) {
+		t.Fatalf("Compact error %T does not match *EmptySummaryError", err)
+	}
+	if empty.Detail != "finish_reason=STOP" {
+		t.Errorf("Detail = %q, want %q", empty.Detail, "finish_reason=STOP")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Errorf("HTTP attempts = %d, want 2 (Gemini adapter retry-once, no double retry)", got)
+	}
+}
+
+// Guard the boundary: transient provider/transport errors must NOT
+// classify as ErrEmptySummary so auto-compaction keeps exponential
+// backoff for them (#1234).
+func TestSummarizer_TransientErrorNotClassifiedAsEmptySummary(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"429 rate limit", errors.New("Error 429, Status: RESOURCE_EXHAUSTED")},
+		{"503 overloaded", errors.New("Error 503, Status: UNAVAILABLE")},
+		{"network timeout", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			llm := &captureLLM{err: tc.err}
+			a, err := New(llm, WithCompactor(NewDefaultCompactor()))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			plantEvent(t, a, genai.RoleUser, "history to summarize")
+
+			_, err = a.Compact(context.Background(), "")
+			if err == nil {
+				t.Fatal("Compact returned nil error for transient failure")
+			}
+			if errors.Is(err, ErrEmptySummary) {
+				t.Errorf("transient error %v was misclassified as ErrEmptySummary", err)
+			}
+			var empty *EmptySummaryError
+			if errors.As(err, &empty) {
+				t.Errorf("transient error %v matched *EmptySummaryError", err)
 			}
 		})
 	}

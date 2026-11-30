@@ -39,6 +39,10 @@ routing:
     # (SSRF guards, header scoping).
     - pkg/tools/bash*
     - pkg/tools/fetch*
+    - pkg/tools/file*
+    - pkg/tools/vcs/**
+    - pkg/tools/peer/**
+    - pkg/tools/alert/**
     # MCP: tool exposure, read-only hints, workspace trust, subprocess
     # environments and HTTP auth, spread across the package.
     - pkg/mcp/**
@@ -86,8 +90,8 @@ routing:
     # Agent configs and environment manifests set permission modes,
     # watchdogs, budgets, subagent tools and credentials (also at the
     # repository root: **/ matches no directory too).
-    - "**/.agents/**/*.json"
-    - "**/.agents/**/*.yaml"
+    - "**/.agents/**/*.json*"
+    - "**/.agents/**/*.y*ml"
     - "**/.agents/subagents/**"
     # Example deployments and setup scripts carry IAM, RBAC and secret
     # bindings that users copy.
@@ -102,7 +106,9 @@ routing:
     - dev/ci/**
     - dev/release/**
     - dev/tools/**
-    - extras/scion/provision*
+    - dev/*-check/**
+    - dev/api-*.txt
+    - extras/scion/**
     - examples/**/cluster/**
     - examples/**/users/**
   light_paths:

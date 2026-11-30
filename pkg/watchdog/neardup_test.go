@@ -691,21 +691,28 @@ func TestNearDuplicateToolCallSignal_ClusterTargetLatchAllowsDistinctTargetBurst
 
 	// Window=16, Threshold=7: 7 near-dup calls on namespace "alpha", then 2 more
 	// on "alpha" (must stay latched = 1 alert), then 7 near-dup calls on "beta"
-	// (distinct target -> must emit a 2nd alert).
+	// (distinct target -> must emit a 2nd alert). Neither alert leaks raw arg values.
 	s := NewNearDuplicateToolCallSignal(16, 7, DefaultNearDuplicateSimilarity)
-	var calls []ToolCall
+	var alphaAlerts, betaAlerts []Alert
 	for i := 1; i <= 9; i++ {
-		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"alpha","limit":%d}`, i*10)))
+		if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"alpha","limit":%d}`, i*10))); a != nil {
+			alphaAlerts = append(alphaAlerts, *a)
+		}
 	}
 	for i := 1; i <= 7; i++ {
-		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"beta","limit":%d}`, i*10)))
+		if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"beta","limit":%d}`, i*10))); a != nil {
+			betaAlerts = append(betaAlerts, *a)
+		}
 	}
-	alerts := feed(s, calls...)
-	if len(alerts) != 2 {
-		t.Fatalf("got %d alerts across two distinct-target bursts, want 2: %+v", len(alerts), alerts)
+	if len(alphaAlerts) != 1 || len(betaAlerts) != 1 {
+		t.Fatalf("got alpha=%d beta=%d alerts across two distinct-target bursts, want 1 each: alpha=%+v beta=%+v",
+			len(alphaAlerts), len(betaAlerts), alphaAlerts, betaAlerts)
 	}
-	if !strings.Contains(alerts[0].Reason, "alpha") || !strings.Contains(alerts[1].Reason, "beta") {
-		t.Errorf("alerts did not attribute both distinct targets: %+v", alerts)
+	for _, al := range append(alphaAlerts, betaAlerts...) {
+		if strings.Contains(al.Reason, "alpha") || strings.Contains(al.Reason, "beta") ||
+			strings.Contains(al.Guidance, "alpha") || strings.Contains(al.Guidance, "beta") {
+			t.Errorf("alert leaked raw argument value: %+v", al)
+		}
 	}
 }
 
@@ -896,13 +903,13 @@ func TestNearDuplicateToolCallSignal_UnscopedCallsDoNotBridgeAlphaLatchIntoBeta(
 			betaAlerts = append(betaAlerts, *a)
 		}
 	}
-	if len(alphaAlerts) != 1 || !strings.Contains(alphaAlerts[0].Reason, "alpha") {
-		t.Fatalf("alpha phase alerts = %+v, want 1 alert mentioning alpha", alphaAlerts)
+	if len(alphaAlerts) != 1 || alphaAlerts[0].Signal != "near-duplicate-tool-call" {
+		t.Fatalf("alpha phase alerts = %+v, want 1 near-duplicate-tool-call alert", alphaAlerts)
 	}
 	if len(unscopedAlerts) != 0 {
 		t.Fatalf("unscoped phase alerts = %+v, want 0", unscopedAlerts)
 	}
-	if len(betaAlerts) != 1 {
+	if len(betaAlerts) != 1 || betaAlerts[0].Signal != "near-duplicate-tool-call" {
 		t.Fatalf("beta phase alerts = %+v, want 1 alert on distinct beta burst", betaAlerts)
 	}
 }
@@ -998,18 +1005,78 @@ func TestNearDuplicateToolCallSignal_SameToolExactRepeatOnOtherTargetDoesNotSupp
 	// using the SAME tool name. Scoping deference to candidate cluster indices
 	// ensures "alpha"'s exact run never suppresses "beta"'s varied burst.
 	s := NewNearDuplicateToolCallSignal(64, 7, DefaultNearDuplicateSimilarity)
-	var calls []ToolCall
+	var alphaAlerts, betaAlerts []Alert
 	for i := 0; i < 5; i++ {
-		calls = append(calls, call("gke_list_pods", `{"cluster":"prod","namespace":"alpha","limit":10}`))
+		if a := s.ObserveToolCall(call("gke_list_pods", `{"cluster":"prod","namespace":"alpha","limit":10}`)); a != nil {
+			alphaAlerts = append(alphaAlerts, *a)
+		}
 	}
 	for i := 1; i <= 7; i++ {
-		calls = append(calls, call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"beta","limit":%d}`, i*10)))
+		if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(`{"cluster":"prod","namespace":"beta","limit":%d}`, i*10))); a != nil {
+			betaAlerts = append(betaAlerts, *a)
+		}
 	}
-	alerts := feed(s, calls...)
-	if len(alerts) != 1 {
-		t.Fatalf("got %d alerts, want 1 near-duplicate alert on beta: %+v", len(alerts), alerts)
+	if len(alphaAlerts) != 0 {
+		t.Fatalf("alpha exact repeat should defer; got %+v", alphaAlerts)
 	}
-	if !strings.Contains(alerts[0].Reason, "beta") {
-		t.Errorf("alert attributed wrong target: %q", alerts[0].Reason)
+	if len(betaAlerts) != 1 || !strings.Contains(betaAlerts[0].Reason, "gke_list_pods") {
+		t.Fatalf("got %d alerts on beta, want 1 near-duplicate alert: %+v", len(betaAlerts), betaAlerts)
 	}
+}
+
+func TestNearDuplicateToolCallSignal_AlertRedactsRawArgumentValues(t *testing.T) {
+	t.Parallel()
+
+	t.Run("bash curl bearer token never echoed in Reason or Guidance", func(t *testing.T) {
+		t.Parallel()
+		s := defaultNearDup()
+		var alerts []Alert
+		for i := 1; i <= DefaultNearDuplicateThreshold; i++ {
+			cmd := fmt.Sprintf(`curl -H "Authorization: Bearer super-secret-token-123" https://api.internal/v1/items?page=%d`, i)
+			if a := s.ObserveToolCall(call("bash", fmt.Sprintf(`{"command":%q}`, cmd))); a != nil {
+				alerts = append(alerts, *a)
+			}
+		}
+		if len(alerts) != 1 {
+			t.Fatalf("got %d alerts, want 1: %+v", len(alerts), alerts)
+		}
+		al := alerts[0]
+		if !strings.Contains(al.Reason, "bash") || !strings.Contains(al.Reason, "command") {
+			t.Errorf("Reason should retain tool name and safe key name: %q", al.Reason)
+		}
+		for _, secret := range []string{"Bearer", "super-secret-token-123", "Authorization", "api.internal"} {
+			if strings.Contains(al.Reason, secret) {
+				t.Errorf("Reason leaked raw argument text %q: %q", secret, al.Reason)
+			}
+			if strings.Contains(al.Guidance, secret) {
+				t.Errorf("Guidance leaked raw argument text %q: %q", secret, al.Guidance)
+			}
+		}
+	})
+
+	t.Run("standalone exact-repeat alert also omits secret values", func(t *testing.T) {
+		t.Parallel()
+		s := NewNearDuplicateToolCallSignal(DefaultNearDuplicateWindow, DefaultNearDuplicateThreshold, DefaultNearDuplicateSimilarity)
+		s.DeferRun = 0
+		s.DeferCyclePeriod = 0
+		s.DeferDominant = 0
+		var alerts []Alert
+		for i := 1; i <= DefaultNearDuplicateThreshold; i++ {
+			if a := s.ObserveToolCall(call("api_call", `{"cluster":"prod","api_key":"sk-live-secret-999","limit":50}`)); a != nil {
+				alerts = append(alerts, *a)
+			}
+		}
+		if len(alerts) != 1 {
+			t.Fatalf("got %d alerts, want 1: %+v", len(alerts), alerts)
+		}
+		al := alerts[0]
+		if !strings.Contains(al.Reason, "api_key, cluster, limit") {
+			t.Errorf("Reason should list sorted safe key names: %q", al.Reason)
+		}
+		for _, secret := range []string{"sk-live-secret-999", "prod"} {
+			if strings.Contains(al.Reason, secret) || strings.Contains(al.Guidance, secret) {
+				t.Errorf("exact-repeat alert leaked raw value %q: reason=%q guidance=%q", secret, al.Reason, al.Guidance)
+			}
+		}
+	})
 }

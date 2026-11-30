@@ -247,6 +247,7 @@ func (a *Agent) observeTurnStartForWatchdog() {
 	a.mu.Unlock()
 
 	a.watchdogSpendMu.Lock()
+	a.watchdogTurnMadeProgress = false
 	if to, ok := w.(watchdog.TurnObserver); ok {
 		to.ObserveTurnStart()
 	}
@@ -335,6 +336,7 @@ func (a *Agent) rebaselineWatchdogSpend() {
 	if !a.watchdogSpendSeeded {
 		return
 	}
+	a.watchdogTurnMadeProgress = true
 	a.mu.Lock()
 	w := a.watchdog
 	a.mu.Unlock()
@@ -447,6 +449,16 @@ func (a *Agent) ObserveDelegatedEvent(ev *session.Event) {
 // watchdogSpendSeeded=false.
 func (a *Agent) settleWatchdogSpend() {
 	if a == nil || a.tracker == nil {
+		return
+	}
+	a.watchdogSpendMu.Lock()
+	madeProgress := a.watchdogTurnMadeProgress
+	a.watchdogSpendMu.Unlock()
+	if madeProgress {
+		// The prior turn completed a substantive progress tool call; any
+		// main-model spend the harness appended after Run returned belongs
+		// to that productive turn and will be absorbed cleanly when
+		// turn-boundary re-anchors the next turn (#713).
 		return
 	}
 	if a.observeSpendForWatchdog() {
@@ -1058,6 +1070,7 @@ func (a *Agent) ResetWatchdog() {
 	w := a.watchdog
 	a.mu.Unlock()
 	a.watchdogSpendSeeded = false
+	a.watchdogTurnMadeProgress = false
 	a.watchdogLastCostUSD = 0
 	a.watchdogLastTurns = 0
 	if w != nil {
@@ -1098,6 +1111,7 @@ func (a *Agent) resetWatchdogSignals() {
 	w := a.watchdog
 	a.mu.Unlock()
 	a.watchdogSpendSeeded = false
+	a.watchdogTurnMadeProgress = false
 	a.watchdogLastCostUSD = 0
 	a.watchdogLastTurns = 0
 	if w != nil {

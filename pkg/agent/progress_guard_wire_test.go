@@ -585,6 +585,135 @@ func TestSpendWithoutProgress_SettleTimeCatchesHarnessAppendedSpend(t *testing.T
 	}
 }
 
+// TestSpendWithoutProgress_SettleTimeSkipsHarnessSpendAfterProgressTurn proves
+// that in harness-billed deployments where the harness appends Turn 1's
+// main-model spend AFTER Run returns, a Turn 1 that completed a substantive
+// progress tool (write_file) does NOT falsely trip Warn or Critical during
+// Turn 2's pre-turn settle-watchdog-spend pass, while a subsequent non-progress
+// turn's late harness spend IS still caught on Turn 3.
+func TestSpendWithoutProgress_SettleTimeSkipsHarnessSpendAfterProgressTurn(t *testing.T) {
+	t.Parallel()
+
+	tracker := usage.NewTracker()
+	llm := &spendSpinLLM{
+		toolName:     "gke_list_pods",
+		maxCalls:     1,
+		progressOnAt: 1,
+		progressTool: "write_file",
+		perCallUSD:   0.10,
+		tracker:      tracker,
+		billOnCall:   false, // harness bills AFTER Run returns
+	}
+	type writeIn struct {
+		Cluster       string `json:"cluster"`
+		Namespace     string `json:"namespace"`
+		LabelSelector string `json:"label_selector"`
+		Limit         int    `json:"limit"`
+	}
+	type writeOut struct {
+		Status string `json:"status"`
+	}
+	writeTool, err := functiontool.New(
+		functiontool.Config{Name: "write_file", Description: "write file"},
+		func(_ adkagent.Context, _ writeIn) (writeOut, error) { return writeOut{Status: "wrote"}, nil },
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New(write_file): %v", err)
+	}
+
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.40, 0.50, 4)
+
+	var (
+		mu       sync.Mutex
+		alerts   []watchdog.Alert
+		wdEvents []wire.WatchdogAlert
+		trips    []wire.GuardrailTrip
+	)
+	a, err := New(llm,
+		WithTools([]adktool.Tool{writeTool}),
+		WithUsageTracker(tracker),
+		WithWatchdog(w, func(al watchdog.Alert) {
+			mu.Lock()
+			alerts = append(alerts, al)
+			mu.Unlock()
+		}),
+		WithWatchdogFeedback(),
+		WithWatchdogEnforce(),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.SetOperatorEventEmitter(func(eventType string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch eventType {
+		case wire.EventWatchdogAlert:
+			if p, ok := payload.(wire.WatchdogAlert); ok {
+				wdEvents = append(wdEvents, p)
+			}
+		case wire.EventGuardrailTrip:
+			if p, ok := payload.(wire.GuardrailTrip); ok {
+				trips = append(trips, p)
+			}
+		}
+	})
+
+	// Turn 1 makes progress (write_file) while tracker totals are still $0.
+	for _, err := range a.Run(context.Background(), "write the fix") {
+		if err != nil {
+			t.Fatalf("turn 1: %v", err)
+		}
+	}
+	// Harness bills Turn 1's $0.60 across 10 turns AFTER Run returns.
+	for i := 0; i < 10; i++ {
+		tracker.AppendUsage("main-model", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 60.0})
+	}
+
+	// Turn 2 starts: settle-watchdog-spend must skip Turn 1's late spend
+	// because Turn 1 made progress, and turn-boundary re-anchors cleanly.
+	llm.mu.Lock()
+	llm.answerNext = true
+	llm.mu.Unlock()
+	for _, err := range a.Run(context.Background(), "turn 2") {
+		if err != nil {
+			t.Fatalf("turn 2: %v", err)
+		}
+	}
+	mu.Lock()
+	gotAlerts := append([]watchdog.Alert(nil), alerts...)
+	gotEvents := append([]wire.WatchdogAlert(nil), wdEvents...)
+	gotTrips := append([]wire.GuardrailTrip(nil), trips...)
+	mu.Unlock()
+	if len(gotAlerts) != 0 || len(gotEvents) != 0 || len(gotTrips) != 0 {
+		t.Fatalf("progress turn falsely tripped at settle time: alerts=%+v events=%+v trips=%+v",
+			gotAlerts, gotEvents, gotTrips)
+	}
+
+	// Turn 2 made NO progress; harness appends another $0.60 / 10 turns after Turn 2.
+	for i := 0; i < 10; i++ {
+		tracker.AppendUsage("main-model", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 60.0})
+	}
+	llm.mu.Lock()
+	llm.answerNext = true
+	llm.mu.Unlock()
+	for _, err := range a.Run(context.Background(), "turn 3") {
+		if err != nil {
+			t.Fatalf("turn 3: %v", err)
+		}
+	}
+	mu.Lock()
+	gotAlerts = append([]watchdog.Alert(nil), alerts...)
+	gotTrips = append([]wire.GuardrailTrip(nil), trips...)
+	mu.Unlock()
+	if len(gotAlerts) != 1 || gotAlerts[0].Signal != "spend-without-progress" || gotAlerts[0].Severity != watchdog.SeverityCritical {
+		t.Fatalf("subsequent non-progress turn settle alerts = %+v, want 1 Critical spend-without-progress", gotAlerts)
+	}
+	if len(gotTrips) != 1 || gotTrips[0].Guardrail != wire.GuardrailWatchdog {
+		t.Fatalf("subsequent non-progress turn trips = %+v, want 1 watchdog trip", gotTrips)
+	}
+}
+
 // TestSpendWithoutProgress_PostScrubDoesNotFalseTripOnRefusalStormOrNoOpCut
 // is the regression test for the P0 finding where resetWatchdogSignals()
 // (invoked on refusal-storm and turn-scoped watchdog cuts) zeroed the signal

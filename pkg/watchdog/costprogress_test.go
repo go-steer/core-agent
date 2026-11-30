@@ -312,3 +312,19 @@ func TestDefaultWatchdog_ConfigureSpendWithoutProgress_PreservesBaseline(t *test
 		t.Fatalf("post-reconfigure delta $0.55 got %+v, want 1 Warn", alerts)
 	}
 }
+
+func TestIsProgressResult_VCSProposalCommentAndReportAlert(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"vcs_proposal_comment", "report_alert"} {
+		if !watchdog.IsProgressResult(watchdog.ToolResult{Name: name}) {
+			t.Errorf("IsProgressResult(%q) = false, want true", name)
+		}
+		if watchdog.IsProgressResult(watchdog.ToolResult{Name: name, Error: "failed"}) {
+			t.Errorf("failed %q must not count as progress", name)
+		}
+		if watchdog.IsProgressResult(watchdog.ToolResult{Name: name, NoOp: true}) {
+			t.Errorf("no_op %q must not count as progress", name)
+		}
+	}
+}

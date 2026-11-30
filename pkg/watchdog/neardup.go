@@ -132,7 +132,6 @@ type nearDupEntry struct {
 	seq            uint64
 	name           string
 	key            string // name + "\x00" + canon (or sha256 when oversized)
-	args           string // truncated raw args for alert text
 	parsed         parsedNearDupArgs
 	oversized      bool
 	runBreakBefore bool // an exempt tool call occurred immediately before this entry
@@ -266,7 +265,6 @@ func (s *NearDuplicateToolCallSignal) ObserveToolCall(tc ToolCall) *Alert {
 func buildNearDupEntry(tc ToolCall, runBreakBefore bool) nearDupEntry {
 	entry := nearDupEntry{
 		name:           tc.Name,
-		args:           truncate(tc.Args, argsRetained),
 		runBreakBefore: runBreakBefore,
 	}
 	if len(tc.Args) > nearDupMaxArgBytes {
@@ -285,32 +283,90 @@ func formatNearDupAlert(signalName string, anchor nearDupEntry, count, windowLen
 	if toolName == "" {
 		toolName = "unnamed tool"
 	}
+	keys := formatNearDupArgKeys(anchor)
 	if distinct < 2 {
+		keysClause := ""
+		if keys != "" {
+			keysClause = fmt.Sprintf(" (argument keys: %s)", keys)
+		}
 		return &Alert{
 			Signal:   signalName,
 			Severity: SeverityWarn,
 			Reason: fmt.Sprintf(
-				"agent has called %s %d of the last %d tool calls with identical arguments — possible loop without convergence. Example args: %s. This does not halt the agent; if it is spinning, consider /interrupt or tightening safety.progress_guard.max_cost_usd.",
-				toolName, count, windowLen, anchor.args,
+				"agent has called %s %d of the last %d tool calls with identical arguments%s — possible loop without convergence. This does not halt the agent; if it is spinning, consider /interrupt or tightening safety.progress_guard.max_cost_usd.",
+				toolName, count, windowLen, keysClause,
 			),
 			Guidance: fmt.Sprintf(
-				"%d of your last %d tool calls were identical calls to %s (e.g. %s). Repeating the same query rarely converges. Use the information you already gathered, switch to a fundamentally different action, or stop calling tools and report what you found and what is blocking you.",
-				count, windowLen, toolName, anchor.args,
+				"%d of your last %d tool calls were identical calls to %s%s. Repeating the same query rarely converges. Use the information you already gathered, switch to a fundamentally different action, or stop calling tools and report what you found and what is blocking you.",
+				count, windowLen, toolName, keysClause,
 			),
 		}
+	}
+	keysClause := ""
+	if keys != "" {
+		keysClause = fmt.Sprintf("; argument keys: %s", keys)
 	}
 	return &Alert{
 		Signal:   signalName,
 		Severity: SeverityWarn,
 		Reason: fmt.Sprintf(
-			"agent has called %s %d of the last %d tool calls with near-duplicate arguments (%d distinct variations) — possible broadening or parameter-tweaking loop without convergence. Example args: %s. This does not halt the agent; if it is spinning, consider /interrupt or tightening safety.progress_guard.max_cost_usd.",
-			toolName, count, windowLen, distinct, anchor.args,
+			"agent has called %s %d of the last %d tool calls with near-duplicate arguments (%d distinct variations%s) — possible broadening or parameter-tweaking loop without convergence. This does not halt the agent; if it is spinning, consider /interrupt or tightening safety.progress_guard.max_cost_usd.",
+			toolName, count, windowLen, distinct, keysClause,
 		),
 		Guidance: fmt.Sprintf(
-			"%d of your last %d tool calls were near-duplicate variations of %s (%d slightly different parameter sets, e.g. %s). Tweaking filters, limits, or wording on the same query repeatedly rarely converges. Use the information you already gathered, switch to a fundamentally different action, or stop calling tools and report what you found and what is blocking you.",
-			count, windowLen, toolName, distinct, anchor.args,
+			"%d of your last %d tool calls were near-duplicate variations of %s (%d slightly different parameter sets%s). Tweaking filters, limits, or wording on the same query repeatedly rarely converges. Use the information you already gathered, switch to a fundamentally different action, or stop calling tools and report what you found and what is blocking you.",
+			count, windowLen, toolName, distinct, keysClause,
 		),
 	}
+}
+
+// formatNearDupArgKeys returns a bounded, sorted summary of safe top-level
+// JSON argument key names — never raw argument values — so alert text sent on
+// broadcast watchdog-alert SSE frames, stderr logs, and model feedback cannot
+// echo credentials or tokens carried inside looped tool calls (#713).
+func formatNearDupArgKeys(entry nearDupEntry) string {
+	if entry.oversized || !entry.parsed.isObj {
+		return ""
+	}
+	n := len(entry.parsed.topExact) + len(entry.parsed.topPaths)
+	if n == 0 {
+		return ""
+	}
+	keys := make([]string, 0, n)
+	for k := range entry.parsed.topExact {
+		if isSafeArgKeyName(k) {
+			keys = append(keys, k)
+		}
+	}
+	for k := range entry.parsed.topPaths {
+		if isSafeArgKeyName(k) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	const maxShown = 8
+	if len(keys) > maxShown {
+		return strings.Join(keys[:maxShown], ", ") + fmt.Sprintf(", +%d more", len(keys)-maxShown)
+	}
+	return strings.Join(keys, ", ")
+}
+
+func isSafeArgKeyName(k string) bool {
+	if len(k) == 0 || len(k) > 40 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // appendEntry adds entry to the bounded sliding window and incrementally

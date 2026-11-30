@@ -108,10 +108,11 @@ type guardrailState struct {
 	// watchdog resets (#713) so a concurrent ResetWatchdog cannot zero the
 	// signal's baseline between reading watchdogSpendSeeded and delivering
 	// ObserveSpend. Lock order: watchdogSpendMu -> a.mu (never reverse).
-	watchdogSpendMu     sync.Mutex
-	watchdogSpendSeeded bool
-	watchdogLastCostUSD float64
-	watchdogLastTurns   int
+	watchdogSpendMu          sync.Mutex
+	watchdogSpendSeeded      bool
+	watchdogTurnMadeProgress bool
+	watchdogLastCostUSD      float64
+	watchdogLastTurns        int
 }
 
 // turnAction is the decision the turn-outcome reducer reaches for a guardrail

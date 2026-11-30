@@ -117,17 +117,19 @@ func (r ToolResult) Failed() bool { return r.Error != "" }
 //     kubectl/grep loops), spawn_agent (may return deferred non-answers,
 //     #710), and all read-only / MCP query tools.
 var defaultProgressTools = map[string]bool{
-	"write_file":     true,
-	"edit_file":      true,
-	"vcs_commit":     true,
-	"vcs_publish":    true,
-	"vcs_propose":    true,
-	"alert":          true,
-	"mark_task_done": true,
-	"record_plan":    true,
-	"finish_task":    true,
-	"return_result":  true,
-	"persist_memory": true,
+	"write_file":           true,
+	"edit_file":            true,
+	"vcs_commit":           true,
+	"vcs_publish":          true,
+	"vcs_propose":          true,
+	"vcs_proposal_comment": true,
+	"alert":                true,
+	"report_alert":         true,
+	"mark_task_done":       true,
+	"record_plan":          true,
+	"finish_task":          true,
+	"return_result":        true,
+	"persist_memory":       true,
 }
 
 // IsProgressResult reports whether tr represents substantive forward

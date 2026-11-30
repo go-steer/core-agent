@@ -20,46 +20,6 @@ import (
 	"google.golang.org/genai"
 )
 
-// normalizeToolPairs makes a raw event-content slice safe to send as
-// model contents (#541). The internal history builders
-// (summarizerHistory, sessionHistory) feed event contents verbatim,
-// with none of the call/response rearrangement ADK's contents
-// processor applies on the main turn path — but providers enforce the
-// same two invariants everywhere:
-//
-//   - every functionCall must be answered, and
-//   - its functionResponse must follow immediately (the #537 tail
-//     repair appends its synthesized response at the history tail,
-//     arbitrarily far from the call it answers).
-//
-// Normalization:
-//
-//   - a content holding only functionResponse parts is withheld from
-//     its original position and re-emitted directly after the content
-//     holding its matching functionCall;
-//   - functionCall parts with no response anywhere are stripped (the
-//     surrounding text parts survive);
-//   - functionResponse parts whose call appears nowhere are dropped
-//     at part level (surrounding text parts survive here too);
-//   - parts carrying no `data` oneof member at all — including nil
-//     parts and annotation-only parts such as a bare thought
-//     signature — are dropped, because Vertex rejects the entire
-//     request over one of them (see partCarriesData);
-//   - contents left with zero parts are dropped.
-//
-// Pairing is by call ID when present. Empty-ID calls and responses —
-// a real shape in replayed Gemini-origin histories (#367) — pair
-// positionally by tool name + instance order, mirroring the Anthropic
-// converter's name/order fallback, so `call("") resp("") call("")
-// resp("")` stays two pairs instead of collapsing into one.
-//
-// Contents are shallow-copied when parts are filtered; the originals
-// — which alias live event contents — are never mutated. Fully
-// paired, adjacent histories come out pointer-identical.
-//
-// Known limitation: duplicate non-empty call IDs (impossible in
-// committed ADK histories) pair as a set, so extra instances go
-// unanswered.
 // partCarriesData reports whether p has at least one field set from the
 // `data` oneof that Vertex requires on every part. A part failing this
 // test cannot be sent: the API rejects the whole request with
@@ -85,7 +45,8 @@ import (
 // The fields deliberately NOT listed are the ones that annotate a part
 // rather than constitute it — Thought, ThoughtSignature, VideoMetadata,
 // MediaResolution, PartMetadata. A part holding only those is exactly
-// the shape that trips the API. Dropping it is safe for both callers
+// the shape that trips the API. (Thought parts that do carry text are
+// dropped separately by normalizeToolPairs, #1624.) Dropping it is safe for both callers
 // here: compaction and /btw are one-shot requests, and a thought
 // signature is only meaningful for continuing the model's own reasoning
 // inside a live turn chain, which neither of these is.
@@ -104,6 +65,57 @@ func partCarriesData(p *genai.Part) bool {
 		p.ToolResponse != nil
 }
 
+// normalizeToolPairs makes a raw event-content slice safe to send as
+// model contents (#541). The internal history builders
+// (summarizerHistory, sessionHistory) feed event contents verbatim,
+// with none of the call/response rearrangement ADK's contents
+// processor applies on the main turn path — but providers enforce the
+// same two invariants everywhere:
+//
+//   - every functionCall must be answered, and
+//   - its functionResponse must follow immediately (the #537 tail
+//     repair appends its synthesized response at the history tail,
+//     arbitrarily far from the call it answers).
+//
+// Normalization:
+//
+//   - a content holding only functionResponse parts is withheld from
+//     its original position and re-emitted directly after the content
+//     holding its matching functionCall;
+//   - functionCall parts with no response anywhere are stripped (the
+//     surrounding text parts survive);
+//   - functionResponse parts whose call appears nowhere are dropped
+//     at part level (surrounding text parts survive here too);
+//   - parts carrying no `data` oneof member at all — including nil
+//     parts and annotation-only parts such as a bare thought
+//     signature — are dropped, because Vertex rejects the entire
+//     request over one of them (see partCarriesData);
+//   - thought parts are dropped (#1624). Both callers send the history
+//     under a different system prompt and tool set than the turns that
+//     produced it, and Claude 5.5 binds each replayed thinking block to
+//     the system prompt and tools it was made under, so one such block
+//     fails the whole request with "bound to a different conversation".
+//     Neither call continues the model's reasoning. The cost is that the
+//     summarizer no longer sees thought text (Claude's summarized
+//     display, Gemini thought summaries); a failed call loses more, and
+//     stripping thinking is the API's own documented recovery. A thought
+//     part that also carries a tool call or response is kept, so pass 1's
+//     pairing stays true;
+//   - contents left with zero parts are dropped.
+//
+// Pairing is by call ID when present. Empty-ID calls and responses —
+// a real shape in replayed Gemini-origin histories (#367) — pair
+// positionally by tool name + instance order, mirroring the Anthropic
+// converter's name/order fallback, so `call("") resp("") call("")
+// resp("")` stays two pairs instead of collapsing into one.
+//
+// Contents are shallow-copied when parts are filtered; the originals
+// — which alias live event contents — are never mutated. Fully
+// paired, adjacent histories come out pointer-identical.
+//
+// Known limitation: duplicate non-empty call IDs (impossible in
+// committed ADK histories) pair as a set, so extra instances go
+// unanswered.
 func normalizeToolPairs(contents []*genai.Content) []*genai.Content {
 	// Pass 1: assign each tool part a pairing key. Non-empty IDs key
 	// as "id:<ID>". Empty IDs key as "nk:<name>#<instance>", counting
@@ -152,7 +164,7 @@ func normalizeToolPairs(contents []*genai.Content) []*genai.Content {
 		c := contents[i]
 		drop := func(j int) bool {
 			p := c.Parts[j]
-			if !partCarriesData(p) {
+			if !partCarriesData(p) || (p.Thought && p.FunctionCall == nil && p.FunctionResponse == nil) {
 				return true
 			}
 			if p.FunctionCall != nil && !answered(partKeys[i][j]) {

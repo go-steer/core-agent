@@ -1,27 +1,58 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 # surveyor review routing (https://github.com/go-steer/surveyor/blob/main/docs/surveyor-app.md#routing).
 # Read from the base branch: a pull request's own changes here apply only
 # after it merges.
 #
-# Built in, before these: deep for paths matching *auth*, *permission*,
-# *sandbox*, *secret*, *credential*, *token* and the like, and for
-# .github/workflows/**; deep for over 1000 changed lines or 8 directories,
-# or the review:deep label; light when every file is docs, tests or
-# generated.
+# Built in, before these: deep for any path element matching *auth*,
+# *permission*, *sandbox*, *secret*, *credential*, *token*, *rbac* and the
+# like, and for .github/workflows/**; deep for over 1000 changed lines or
+# 8 directories, or the review:deep label; light when every file is docs
+# (*.md, docs/), tests (*_test.go, testdata/) or generated. Deep wins over
+# light.
 routing:
   deep_paths:
     # Approval decides which tool calls run without a person.
     - pkg/approval/**
     - pkg/approver/**
     - internal/approvereval/**
+    - pkg/agent/approver_context*
     # Hooks run commands; child and agent environments decide what a
     # subprocess inherits, secrets included.
     - pkg/hooks/**
     - pkg/childenv/**
     - pkg/agentenv/**
-    # Provider wire formats: thinking blocks, tool-call pairing and
-    # history replay, where a defect breaks every session on a model.
+    # History replay, thinking blocks and tool-call pairing (#1624):
+    # a defect here breaks every session on a model.
+    - pkg/agent/history_pairing*
+    - pkg/agent/compact*
+    - pkg/agent/btw*
+    - pkg/agent/tail_repair*
+    - pkg/agent/rolesanitize*
+    # Guardrails, the watchdog and permission-mode changes.
+    - pkg/agent/guardrail*
+    - pkg/agent/watchdog*
+    - pkg/agent/perm_mode*
+    # Provider resolution, retries and prompt caching (the wire formats
+    # themselves are in go-steer/core-models).
     - pkg/models/**
+    # Agent configs set permission modes, watchdogs, budgets and subagent
+    # tools, here and in the examples.
+    - "**/.agents/**/*.json"
+    # Example deployments carry IAM, RBAC and secret bindings users copy.
+    - examples/**/deploy/**
+    - examples/**/terraform/**
   light_paths:
-    - examples/**
     - SKILLS/**
-    - .agents/**

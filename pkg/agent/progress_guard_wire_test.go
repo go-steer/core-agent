@@ -1,0 +1,696 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// #713 Gap 2 wiring tests: near-duplicate-tool-call, spend-without-progress,
+// structured watchdog-alert operator events, observe vs enforce modes,
+// resumed-session baseline seeding, settle-time spend, ToolResultProgressKey,
+// and durable auto-continue stand-down matching #1300.
+
+package agent
+
+import (
+	"context"
+	"fmt"
+	"iter"
+	"strings"
+	"sync"
+	"testing"
+
+	adkagent "google.golang.org/adk/v2/agent"
+	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
+	adktool "google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/genai"
+
+	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
+	"github.com/go-steer/core-agent/v3/pkg/usage"
+	"github.com/go-steer/core-agent/v3/pkg/watchdog"
+)
+
+// spendSpinLLM bills perCallUSD onto tracker on each model call while
+// calling toolName with incrementing limit arguments (simulating #713's
+// individually cheap, individually distinct broadening loop) up to maxCalls.
+// When answerOnce is set, returns a single final text reply.
+type spendSpinLLM struct {
+	mu           sync.Mutex
+	toolName     string
+	maxCalls     int
+	calls        int
+	perCallUSD   float64
+	tracker      *usage.Tracker
+	billOnCall   bool // if false, caller bills after Run (settle-time test)
+	progressOnAt int  // if > 0, emits progressTool on this call number
+	progressTool string
+	answerNext   bool
+	requests     []*adkmodel.LLMRequest
+}
+
+func (*spendSpinLLM) Name() string { return "spend-spin-llm" }
+
+func (l *spendSpinLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	l.mu.Lock()
+	l.requests = append(l.requests, req)
+	if l.answerNext {
+		l.answerNext = false
+		l.mu.Unlock()
+		return func(yield func(*adkmodel.LLMResponse, error) bool) {
+			yield(&adkmodel.LLMResponse{
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Ready to act."}}},
+				TurnComplete: true,
+			}, nil)
+		}
+	}
+	l.calls++
+	n := l.calls
+	maxCalls := l.maxCalls
+	toolName := l.toolName
+	if l.progressOnAt > 0 && n == l.progressOnAt && l.progressTool != "" {
+		toolName = l.progressTool
+	}
+	if l.billOnCall && l.tracker != nil && l.perCallUSD > 0 {
+		// Append 1k input tokens at (perCallUSD*1000)/1M so CostUSD == perCallUSD
+		// while staying well inside the default 128k context-window guard.
+		l.tracker.AppendUsage(l.Name(), usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: l.perCallUSD * 1000})
+	}
+	l.mu.Unlock()
+
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		if n > maxCalls {
+			yield(&adkmodel.LLMResponse{
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Finished scanning."}}},
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		yield(&adkmodel.LLMResponse{
+			Content: &genai.Content{
+				Role: genai.RoleModel,
+				Parts: []*genai.Part{{
+					FunctionCall: &genai.FunctionCall{
+						ID:   fmt.Sprintf("call-%d", n),
+						Name: toolName,
+						Args: map[string]any{
+							"cluster":        "prod-us",
+							"namespace":      "payments",
+							"label_selector": "app=api",
+							"limit":          n * 10,
+						},
+					},
+				}},
+			},
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func makeListPodsStub(t *testing.T) adktool.Tool {
+	t.Helper()
+	type in struct {
+		Cluster       string `json:"cluster"`
+		Namespace     string `json:"namespace"`
+		LabelSelector string `json:"label_selector"`
+		Limit         int    `json:"limit"`
+	}
+	type out struct {
+		Count int `json:"count"`
+	}
+	tl, err := functiontool.New(
+		functiontool.Config{Name: "gke_list_pods", Description: "list pods"},
+		func(_ adkagent.Context, a in) (out, error) { return out{Count: a.Limit}, nil },
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New(gke_list_pods): %v", err)
+	}
+	return tl
+}
+
+func makeProgressStub(t *testing.T, name string) adktool.Tool {
+	t.Helper()
+	type in struct {
+		Cluster       string `json:"cluster"`
+		Namespace     string `json:"namespace"`
+		LabelSelector string `json:"label_selector"`
+		Limit         int    `json:"limit"`
+	}
+	type out struct {
+		Status   string `json:"status"`
+		Progress bool   `json:"progress"`
+	}
+	tl, err := functiontool.New(
+		functiontool.Config{Name: name, Description: "write incident report"},
+		func(_ adkagent.Context, _ in) (out, error) { return out{Status: "written", Progress: true}, nil },
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New(%s): %v", name, err)
+	}
+	return tl
+}
+
+func TestToolResponseProgress(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		resp map[string]any
+		want bool
+	}{
+		{"absent", map[string]any{"ok": true}, false},
+		{"nil map", nil, false},
+		{"bool true", map[string]any{"progress": true}, true},
+		{"bool false", map[string]any{"progress": false}, false},
+		{"string true", map[string]any{"progress": "true"}, true},
+		{"string yes", map[string]any{"progress": "yes"}, false},
+		{"number 1", map[string]any{"progress": 1}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := toolResponseProgress(tc.resp); got != tc.want {
+				t.Errorf("toolResponseProgress(%v) = %v, want %v", tc.resp, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSpendWithoutProgress_EnforceCutsBeforeSessionCeilingAndAutoContinueStandsDown
+// drives a real Agent.Run with SQLite eventlog, a $5.00 session ceiling,
+// and a $0.40/$0.80 (min 4 turns) progress guard under enforce mode.
+// Proves:
+//  1. Early Warn alert surfaces via watchdog-alert SSE event + callback.
+//  2. Critical (ScopeTurn) fires at ~$0.80 — well before the $5.00 ceiling —
+//     cutting the turn in flight, emitting guardrail-trip, and writing a
+//     durable guardrail-turn-trip row.
+//  3. ClassifyInterruptedTailVerdict stands down (no re-drive) while leaving
+//     the session unhalted for the next operator prompt.
+//  4. Next operator prompt re-seeds the baseline from current spend and does
+//     not immediately re-trip on Turn 1's spend.
+func TestSpendWithoutProgress_EnforceCutsBeforeSessionCeilingAndAutoContinueStandsDown(t *testing.T) {
+	t.Parallel()
+
+	h, cleanup := openTestEventLog(t)
+	t.Cleanup(cleanup)
+	const sid = "sid-713-enforce"
+	createTestSession(t, h, DefaultAppName, "u", sid)
+
+	tracker := usage.NewTracker()
+	llm := &spendSpinLLM{
+		toolName:   "gke_list_pods",
+		maxCalls:   40,
+		perCallUSD: 0.10, // 40 calls would be $4.00 (< $5.00 session ceiling)
+		tracker:    tracker,
+		billOnCall: true,
+	}
+
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.40, 0.80, 4)
+
+	var (
+		mu       sync.Mutex
+		wdAlerts []wire.WatchdogAlert
+		trips    []wire.GuardrailTrip
+		cbAlerts []watchdog.Alert
+	)
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSession("u", sid),
+		WithTools([]adktool.Tool{makeListPodsStub(t)}),
+		WithUsageTracker(tracker),
+		WithCostCeiling(CostCeiling{MaxSessionUSD: 5.00}),
+		WithWatchdog(w, func(al watchdog.Alert) {
+			mu.Lock()
+			cbAlerts = append(cbAlerts, al)
+			mu.Unlock()
+		}),
+		WithWatchdogFeedback(),
+		WithWatchdogEnforce(),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.SetOperatorEventEmitter(func(eventType string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch eventType {
+		case wire.EventWatchdogAlert:
+			if p, ok := payload.(wire.WatchdogAlert); ok {
+				wdAlerts = append(wdAlerts, p)
+			}
+		case wire.EventGuardrailTrip:
+			if p, ok := payload.(wire.GuardrailTrip); ok {
+				trips = append(trips, p)
+			}
+		}
+	})
+
+	var turnErr error
+	for _, err := range a.Run(context.Background(), "investigate cluster latency") {
+		if err != nil {
+			turnErr = err
+		}
+	}
+	if turnErr == nil {
+		t.Fatal("expected turn to be cut in flight by spend-without-progress Critical")
+	}
+
+	// Must have stopped far before the $5.00 session ceiling.
+	spent := tracker.Totals().CostUSD
+	if spent >= 2.00 {
+		t.Fatalf("spent $%.2f, expected cut near $0.80 well before $5.00 session ceiling", spent)
+	}
+	if tripped, _ := a.CostCeilingTripped(); tripped {
+		t.Fatal("session cost ceiling should not have tripped before spend-without-progress")
+	}
+	// Turn-scoped cut must NOT permanently halt the session.
+	if tripped, reason := a.WatchdogTripped(); tripped {
+		t.Fatalf("turn-scoped spend-without-progress halted session on first cut: %q", reason)
+	}
+
+	mu.Lock()
+	gotWDAlerts := append([]wire.WatchdogAlert(nil), wdAlerts...)
+	gotTrips := append([]wire.GuardrailTrip(nil), trips...)
+	gotCB := append([]watchdog.Alert(nil), cbAlerts...)
+	mu.Unlock()
+
+	var warnCount, critCount, nearDupCount int
+	for _, ev := range gotWDAlerts {
+		if ev.Severity == string(watchdog.SeverityWarn) && ev.Scope != "" {
+			t.Errorf("Warn watchdog-alert must omit scope; got %+v", ev)
+		}
+		switch {
+		case ev.Signal == "spend-without-progress" && ev.Severity == string(watchdog.SeverityWarn):
+			warnCount++
+		case ev.Signal == "spend-without-progress" && ev.Severity == string(watchdog.SeverityCritical) && ev.Scope == "turn":
+			critCount++
+		case ev.Signal == "near-duplicate-tool-call" && ev.Severity == string(watchdog.SeverityWarn):
+			nearDupCount++
+		}
+	}
+	if warnCount != 1 {
+		t.Errorf("spend-without-progress Warn count = %d, want 1; got %+v", warnCount, gotWDAlerts)
+	}
+	if critCount != 1 {
+		t.Errorf("spend-without-progress Critical (turn) count = %d, want 1 (post-cut drain must not double-fire); got %+v", critCount, gotWDAlerts)
+	}
+	if nearDupCount != 1 {
+		t.Errorf("near-duplicate-tool-call Warn count = %d, want 1; got %+v", nearDupCount, gotWDAlerts)
+	}
+	if len(gotCB) != len(gotWDAlerts) {
+		t.Errorf("onWatchdogAlert callback count = %d, want %d matching watchdog-alert frames; got %+v", len(gotCB), len(gotWDAlerts), gotCB)
+	}
+	if len(gotTrips) != 1 || gotTrips[0].Guardrail != wire.GuardrailWatchdog || !gotTrips[0].HaltedTurn {
+		t.Fatalf("guardrail trips = %+v, want 1 watchdog trip with HaltedTurn=true", gotTrips)
+	}
+
+	// Auto-continue tail classifier must stand down on the durable watchdog cut row (#1300).
+	resp, err := h.Service.Get(context.Background(), &session.GetRequest{
+		AppName: DefaultAppName, UserID: "u", SessionID: sid,
+	})
+	if err != nil {
+		t.Fatalf("eventlog Get: %v", err)
+	}
+	var events []*session.Event
+	for ev := range resp.Session.Events().All() {
+		events = append(events, ev)
+	}
+	verdict := ClassifyInterruptedTailVerdict(events)
+	if verdict.Interrupted {
+		t.Fatalf("auto-continue should stand down on spend-without-progress turn cut; verdict = %+v", verdict)
+	}
+	if !strings.Contains(verdict.DeclineReason, "watchdog") {
+		t.Errorf("DeclineReason = %q, want mention of watchdog stand-down", verdict.DeclineReason)
+	}
+
+	// Next human prompt must run cleanly (re-seeded baseline at current spend,
+	// receiving [watchdog] feedback) without immediately re-tripping.
+	llm.mu.Lock()
+	llm.answerNext = true
+	llm.mu.Unlock()
+	for _, err := range a.Run(context.Background(), "summarize what you found so far") {
+		if err != nil {
+			t.Fatalf("follow-up human turn failed after turn-scoped cut: %v", err)
+		}
+	}
+	llm.mu.Lock()
+	lastReq := llm.requests[len(llm.requests)-1]
+	llm.mu.Unlock()
+	var sawFeedback bool
+	for _, c := range lastReq.Contents {
+		for _, p := range c.Parts {
+			if p != nil && strings.Contains(p.Text, watchdog.FeedbackHeader) {
+				sawFeedback = true
+			}
+		}
+	}
+	if !sawFeedback {
+		t.Errorf("expected [watchdog] feedback block on post-cut human turn")
+	}
+}
+
+// TestSpendWithoutProgress_WarnModeObservesWithoutCutting verifies that in
+// observe-only (warn) mode even a Critical MaxCostUSD threshold emits the
+// structured watchdog-alert operator event and callback without cutting or
+// halting the turn.
+func TestSpendWithoutProgress_WarnModeObservesWithoutCutting(t *testing.T) {
+	t.Parallel()
+
+	tracker := usage.NewTracker()
+	llm := &spendSpinLLM{
+		toolName:   "gke_list_pods",
+		maxCalls:   10,
+		perCallUSD: 0.10,
+		tracker:    tracker,
+		billOnCall: true,
+	}
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.40, 0.80, 4)
+
+	var (
+		mu       sync.Mutex
+		wdAlerts []wire.WatchdogAlert
+		trips    []wire.GuardrailTrip
+	)
+	a, err := New(llm,
+		WithTools([]adktool.Tool{makeListPodsStub(t)}),
+		WithUsageTracker(tracker),
+		WithWatchdog(w, nil), // warn mode (no WithWatchdogEnforce)
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.SetOperatorEventEmitter(func(eventType string, payload any) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch eventType {
+		case wire.EventWatchdogAlert:
+			if p, ok := payload.(wire.WatchdogAlert); ok {
+				wdAlerts = append(wdAlerts, p)
+			}
+		case wire.EventGuardrailTrip:
+			if p, ok := payload.(wire.GuardrailTrip); ok {
+				trips = append(trips, p)
+			}
+		}
+	})
+
+	for _, err := range a.Run(context.Background(), "scan") {
+		if err != nil {
+			t.Fatalf("warn mode must not cut turn: %v", err)
+		}
+	}
+	if tripped, _ := a.WatchdogTripped(); tripped {
+		t.Fatal("warn mode must not halt session")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(trips) != 0 {
+		t.Errorf("warn mode emitted guardrail-trip: %+v", trips)
+	}
+	var sawCrit bool
+	for _, ev := range wdAlerts {
+		if ev.Signal == "spend-without-progress" && ev.Severity == string(watchdog.SeverityCritical) {
+			sawCrit = true
+		}
+	}
+	if !sawCrit {
+		t.Errorf("warn mode should still emit structured watchdog-alert at turn end; got %+v", wdAlerts)
+	}
+}
+
+// TestSpendWithoutProgress_ResumedSessionBaselineDoesNotFalseTrip verifies
+// that pre-populated historical spend in tracker (restored on daemon restart)
+// seeds the baseline rather than tripping on Turn 1.
+func TestSpendWithoutProgress_ResumedSessionBaselineDoesNotFalseTrip(t *testing.T) {
+	t.Parallel()
+
+	tracker := usage.NewTracker()
+	// Pre-populate $3.00 across 15 turns as if restored from eventlog.
+	for i := 0; i < 15; i++ {
+		tracker.AppendUsage("prior-model", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 200.0})
+	}
+
+	llm := &spendSpinLLM{
+		toolName:   "gke_list_pods",
+		maxCalls:   2,
+		perCallUSD: 0.10,
+		tracker:    tracker,
+		billOnCall: true,
+	}
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.40, 0.80, 4)
+
+	var alerts []watchdog.Alert
+	a, err := New(llm,
+		WithTools([]adktool.Tool{makeListPodsStub(t)}),
+		WithUsageTracker(tracker),
+		WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+		WithWatchdogEnforce(),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	for _, err := range a.Run(context.Background(), "check one pod") {
+		if err != nil {
+			t.Fatalf("resumed turn falsely tripped on historical spend: %v", err)
+		}
+	}
+	if len(alerts) != 0 {
+		t.Errorf("resumed session with only $0.20 post-resume spend alerted: %+v", alerts)
+	}
+}
+
+// TestSpendWithoutProgress_CustomProgressKeyResetsWindow proves that a tool
+// emitting ToolResultProgressKey ("progress": true) resets both
+// spend-without-progress and near-duplicate-tool-call mid-turn.
+func TestSpendWithoutProgress_CustomProgressKeyResetsWindow(t *testing.T) {
+	t.Parallel()
+
+	tracker := usage.NewTracker()
+	llm := &spendSpinLLM{
+		toolName:     "gke_list_pods",
+		maxCalls:     7,
+		perCallUSD:   0.10,
+		tracker:      tracker,
+		billOnCall:   true,
+		progressOnAt: 4, // call 4 writes a report with progress:true
+		progressTool: "write_incident_report",
+	}
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.50, 0.80, 5)
+
+	var alerts []watchdog.Alert
+	a, err := New(llm,
+		WithTools([]adktool.Tool{makeListPodsStub(t), makeProgressStub(t, "write_incident_report")}),
+		WithUsageTracker(tracker),
+		WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+		WithWatchdogEnforce(),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	for _, err := range a.Run(context.Background(), "investigate and report") {
+		if err != nil {
+			t.Fatalf("Run failed despite progress tool call: %v", err)
+		}
+	}
+	if len(alerts) != 0 {
+		t.Errorf("progress tool should have reset spend/near-dup windows; got alerts: %+v", alerts)
+	}
+}
+
+// TestSpendWithoutProgress_SettleTimeCatchesHarnessAppendedSpend verifies
+// the #362-style harness path where main-model spend is appended AFTER Run
+// yields its stream: settle-watchdog-spend at the top of the next Run catches
+// it before preflight-watchdog and delivers [watchdog] feedback.
+func TestSpendWithoutProgress_SettleTimeCatchesHarnessAppendedSpend(t *testing.T) {
+	t.Parallel()
+
+	tracker := usage.NewTracker()
+	llm := &spendSpinLLM{
+		toolName:   "gke_list_pods",
+		maxCalls:   1,
+		perCallUSD: 0.10,
+		tracker:    tracker,
+		billOnCall: false, // harness bills AFTER Run returns
+		answerNext: true,
+	}
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.40, 0, 4)
+
+	var alerts []watchdog.Alert
+	a, err := New(llm,
+		WithUsageTracker(tracker),
+		WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+		WithWatchdogFeedback(),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Turn 1 runs and seeds the baseline at ($0, 0).
+	for _, err := range a.Run(context.Background(), "turn 1") {
+		if err != nil {
+			t.Fatalf("turn 1: %v", err)
+		}
+	}
+	// Harness commits $0.50 across 5 turns AFTER Turn 1 returned.
+	for i := 0; i < 5; i++ {
+		tracker.AppendUsage("main-model", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 100.0})
+	}
+
+	// Turn 2's pre-turn settle-watchdog-spend catches the committed spend and
+	// injects [watchdog] feedback into Turn 2's prompt.
+	llm.mu.Lock()
+	llm.answerNext = true
+	llm.mu.Unlock()
+	for _, err := range a.Run(context.Background(), "turn 2") {
+		if err != nil {
+			t.Fatalf("turn 2: %v", err)
+		}
+	}
+	if len(alerts) != 1 || alerts[0].Signal != "spend-without-progress" || alerts[0].Severity != watchdog.SeverityWarn {
+		t.Fatalf("settle-time alerts = %+v, want 1 spend-without-progress Warn", alerts)
+	}
+	llm.mu.Lock()
+	turn2Req := llm.requests[len(llm.requests)-1]
+	llm.mu.Unlock()
+	var sawFeedback bool
+	for _, c := range turn2Req.Contents {
+		for _, p := range c.Parts {
+			if p != nil && strings.Contains(p.Text, watchdog.FeedbackHeader) {
+				sawFeedback = true
+			}
+		}
+	}
+	if !sawFeedback {
+		t.Errorf("settle-time spend-without-progress feedback did not reach turn 2 prompt")
+	}
+}
+
+// TestSpendWithoutProgress_PostScrubDoesNotFalseTripOnRefusalStormOrNoOpCut
+// is the regression test for the P0 finding where resetWatchdogSignals()
+// (invoked on refusal-storm and turn-scoped watchdog cuts) zeroed the signal
+// baseline and then post-turn drainWatchdogAlerts(false) immediately fed full
+// session spend against (0, 0), emitting spurious alerts and guardrail trips.
+func TestSpendWithoutProgress_PostScrubDoesNotFalseTripOnRefusalStormOrNoOpCut(t *testing.T) {
+	t.Parallel()
+
+	tracker := usage.NewTracker()
+	for i := 0; i < 20; i++ {
+		tracker.AppendUsage("model", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 100.0})
+	} // $2.00 across 20 turns
+
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.40, 0.80, 4)
+
+	var (
+		wdAlerts []wire.WatchdogAlert
+		trips    []wire.GuardrailTrip
+	)
+	a, err := New(&spendSpinLLM{answerNext: true},
+		WithUsageTracker(tracker),
+		WithWatchdog(w, nil),
+		WithWatchdogFeedback(),
+		WithWatchdogEnforce(),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.SetOperatorEventEmitter(func(eventType string, payload any) {
+		switch eventType {
+		case wire.EventWatchdogAlert:
+			if p, ok := payload.(wire.WatchdogAlert); ok {
+				wdAlerts = append(wdAlerts, p)
+			}
+		case wire.EventGuardrailTrip:
+			if p, ok := payload.(wire.GuardrailTrip); ok {
+				trips = append(trips, p)
+			}
+		}
+	})
+
+	// Simulate an active turn whose baseline was seeded at ($2.00, 20), then
+	// scrubbed by a refusal-storm cut (which calls resetWatchdogSignals and
+	// leaves watchdogTurnCut=false), followed by post-turn drainWatchdogAlerts.
+	a.observeTurnStartForWatchdog()
+	a.resetWatchdogSignals()
+	if stopped := a.drainWatchdogAlerts(false); stopped {
+		t.Fatal("post-scrub drainWatchdogAlerts falsely triggered a watchdog stop")
+	}
+	if len(wdAlerts) != 0 {
+		t.Errorf("post-scrub drain emitted spurious watchdog-alert(s): %+v", wdAlerts)
+	}
+	if len(trips) != 0 {
+		t.Errorf("post-scrub drain emitted spurious guardrail-trip(s): %+v", trips)
+	}
+	if tripped, reason := a.WatchdogTripped(); tripped {
+		t.Errorf("post-scrub drain halted session: %q", reason)
+	}
+}
+
+// TestSpendWithoutProgress_HarnessYieldBillingOnProgressToolDoesNotFalseTrip
+// reproduces real runner harnesses (pkg/runner/headless.go, wakeloop.go) that
+// append main-model usage inside `for ev, err := range a.Run(...)` AFTER
+// Run's tap ran on the FunctionCall event and BEFORE the FunctionResponse
+// event arrives. With min_turns=1 and max_cost_usd=$0.50, a $0.60 model turn
+// that calls a progress tool must re-baseline cleanly without false-tripping
+// on its own FunctionResponse.
+func TestSpendWithoutProgress_HarnessYieldBillingOnProgressToolDoesNotFalseTrip(t *testing.T) {
+	t.Parallel()
+
+	tracker := usage.NewTracker()
+	llm := &spendSpinLLM{
+		toolName:     "write_incident_report",
+		maxCalls:     1,
+		perCallUSD:   0.60,
+		tracker:      tracker,
+		billOnCall:   false, // harness bills during yield(ev) instead
+		progressOnAt: 1,
+		progressTool: "write_incident_report",
+	}
+	w := watchdog.NewDefaultWatchdog()
+	w.ConfigureSpendWithoutProgress(0.30, 0.50, 1)
+
+	var alerts []watchdog.Alert
+	a, err := New(llm,
+		WithTools([]adktool.Tool{makeProgressStub(t, "write_incident_report")}),
+		WithUsageTracker(tracker),
+		WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+		WithWatchdogEnforce(),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	billed := false
+	for ev, err := range a.Run(context.Background(), "write report") {
+		if err != nil {
+			t.Fatalf("progress tool turn falsely cut on harness yield billing: %v", err)
+		}
+		if !billed && ev != nil && ev.Content != nil {
+			for _, p := range ev.Content.Parts {
+				if p != nil && p.FunctionCall != nil {
+					tracker.AppendUsage(llm.Name(), usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 600.0})
+					billed = true
+				}
+			}
+		}
+	}
+	if !billed {
+		t.Fatal("test harness never saw FunctionCall to bill")
+	}
+	if len(alerts) != 0 {
+		t.Errorf("progress tool call leaked its own cost into next window; got alerts %+v", alerts)
+	}
+}

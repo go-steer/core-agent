@@ -866,6 +866,12 @@ func parseStreamFrame(eventType, raw string) (attach.Frame, bool) {
 			return attach.Frame{}, false
 		}
 		return attach.Frame{Type: eventType, TypedData: &p}, true
+	case attach.EventWatchdogAlert:
+		var p attach.WatchdogAlert
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return attach.Frame{}, false
+		}
+		return attach.Frame{Type: eventType, TypedData: &p}, true
 	default:
 		// Unknown event type — tolerated per spec §3 (forward-compat
 		// with future event names). Drop on the floor.

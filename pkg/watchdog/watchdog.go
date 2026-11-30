@@ -89,9 +89,26 @@
 //     See text.go, whose threshold is measured against the recorded
 //     corpus rather than guessed.
 //
-// Not built, and now closed rather than deferred (#655). Three signals
+//   - A near-duplicate tool-argument detector (#713): seven of the last
+//     twelve tool calls targeting the same tool with near-duplicate
+//     arguments (minor filter/pagination/parameter tweaks) without
+//     intervening progress. Warn-only so legitimate deep sweeps are
+//     never halted, while steering the model under feedback/enforce.
+//     See neardup.go.
+//
+//   - A spend-without-progress detector (#713), consuming the optional
+//     SpendObserver extension: tracks dollars and model turns burned
+//     since the last substantive progress milestone (artifact write,
+//     VCS commit/proposal, alert, fresh plan, checkpoint, or explicit
+//     progress result). Ships Warn-only by default ($0.50 across >= 8
+//     turns) so unattended runaways surface well before the session
+//     ceiling, and supports an opt-in Critical (ScopeTurn) hard cut via
+//     safety.progress_guard.max_cost_usd. See costprogress.go.
+//
+// Not built, and now closed rather than deferred (#655). Two signals
 // from the design doc's table have shipped elsewhere, in stronger form
-// than a watchdog warning could take:
+// than a watchdog warning could take (cost-burn-rate later returned in
+// progress-normalized form as spend-without-progress in #713):
 //
 //   - files-not-touched ("turns since a new file path was read"). Its
 //     generalization shipped above: NoNewState asks the same question —
@@ -103,10 +120,6 @@
 //     context utilization and compacts on it. Warning an operator that
 //     a context is filling, next to a component whose job is to empty
 //     it, is decoration.
-//   - cost-burn-rate. The session cost ceiling (#145) and the per-turn
-//     ceiling (#1049) both ship and both STOP — strictly stronger than
-//     a warning, on evidence the watchdog would have to be handed
-//     rather than observe.
 //
 // Future scope (deferred — see design doc §"Piece 2"):
 //
@@ -115,7 +128,6 @@
 //   - "Auto" mode: invoke Agent.SwapModel (also unshipped) to
 //     escalate to a frontier model without operator interaction.
 //   - `/escalate [model]` slash for operator-driven model swaps.
-//   - SSE event surface for alerts (today they go to stderr only).
 //
 // The interface is designed so consumers can plug in their own
 // implementation — same composability pattern as Compactor /
@@ -346,29 +358,41 @@ const DefaultRepeatThreshold = 5
 //   - ToolsWithoutText (12 in a row): twelve calls with no assistant
 //     text between them. The only signal that compares nothing, so the
 //     only one with no evasion other than talking (#655).
+//   - NearDuplicateToolCall (7 of the last 12, similarity ≥ 0.75):
+//     repeated minor parameter/filter/pagination variations on the same
+//     tool without intervening progress (#713). Defers to the exact-match
+//     loop detectors and stays quiet on distinct files/resources.
+//   - SpendWithoutProgress ($0.50 across ≥ 8 turns, Warn-only by default):
+//     tracks billed spend and model turns since the last substantive
+//     progress milestone so unattended runaways surface well before the
+//     session ceiling; opt-in MaxCostUSD promotes it to Critical
+//     (ScopeTurn) (#713).
 //
-// Five of the nine are Critical, so they stop under --watchdog=enforce
-// (three session-scoped, and NoOpStreak + PlanChurn turn-scoped).
-// The three args-keyed loop detectors qualify because each can prove
-// the calls are identical, so the agent is provably learning nothing;
-// NoOpStreak and PlanChurn qualify for the opposite reason — they read
-// facts the tool reported about its own results rather than guessing
-// from arguments. RepeatedToolName is Warn despite being a loop signal,
-// because keying on the name alone cannot distinguish a loop from a
-// sweep and halting a working agent is worse than missing a slow one —
-// see RepeatedToolNameSignal. ToolFailureStreak is Warn for a related
-// reason: a run of denials may be a legitimate RBAC probe, and see
-// NoOpStreakSignal for why that argument does not carry across to it.
-// NoNewState is Warn on the RepeatedToolName argument transposed from
-// the call to the result: a repeated payload cannot distinguish a loop
-// from a poll, and polling a cluster until it converges is most of what
-// this project's agents legitimately do. ToolsWithoutText is Warn for
-// the same reason at its limit: it has made no comparison at all, so a
-// sweep and a runaway are the same observation to it.
-// A Warn never halts; it reaches the operator log plus — under
-// --watchdog=feedback — the model's own next turn. Operators wanting
-// different thresholds, or a subset, construct DefaultWatchdog
-// directly with a custom signal list.
+// Five of the eleven default signals are Critical, so they stop under
+// --watchdog=enforce (three session-scoped, and NoOpStreak + PlanChurn
+// turn-scoped; SpendWithoutProgress adds a sixth turn-scoped Critical
+// only when MaxCostUSD is explicitly configured). The three args-keyed
+// loop detectors qualify because each can prove the calls are identical,
+// so the agent is provably learning nothing; NoOpStreak and PlanChurn
+// qualify for the opposite reason — they read facts the tool reported
+// about its own results rather than guessing from arguments.
+// RepeatedToolName, NearDuplicateToolCall, and default
+// SpendWithoutProgress are Warn, because heuristic similarity or read-
+// heavy investigation cannot distinguish a runaway from a deep sweep
+// without an operator-configured cap, and halting a working agent is
+// worse than warning on a slow one. ToolFailureStreak is Warn for a
+// related reason: a run of denials may be a legitimate RBAC probe, and
+// see NoOpStreakSignal for why that argument does not carry across to
+// it. NoNewState is Warn on the RepeatedToolName argument transposed
+// from the call to the result: a repeated payload cannot distinguish a
+// loop from a poll, and polling a cluster until it converges is most of
+// what this project's agents legitimately do. ToolsWithoutText is Warn
+// for the same reason at its limit: it has made no comparison at all,
+// so a sweep and a runaway are the same observation to it. A Warn never
+// halts; it reaches the operator log, the watchdog-alert event stream,
+// and — under --watchdog=feedback — the model's own next turn. Operators
+// wanting different thresholds, or a subset, construct DefaultWatchdog
+// via NewWatchdog or ConfigureSpendWithoutProgress.
 func NewDefaultWatchdog() *DefaultWatchdog {
 	return &DefaultWatchdog{
 		signals: []Signal{
@@ -376,14 +400,31 @@ func NewDefaultWatchdog() *DefaultWatchdog {
 			NewAlternatingCycleSignal(DefaultCycleMaxPeriod, DefaultCycleRepeats),
 			NewDominantToolCallSignal(DefaultDominantWindow, DefaultDominantThreshold,
 				DefaultDominantDeferRun, DefaultDominantDeferPeriod),
+			NewNearDuplicateToolCallSignal(DefaultNearDuplicateWindow, DefaultNearDuplicateThreshold,
+				DefaultNearDuplicateSimilarity),
 			NewRepeatedToolNameSignal(DefaultToolNameRun, DefaultRepeatThreshold),
 			NewToolFailureStreakSignal(DefaultFailureStreak),
 			NewNoOpStreakSignal(DefaultNoOpStreak),
 			NewPlanChurnSignal(DefaultPlanChurnThreshold),
 			NewNoNewStateSignal(DefaultStallRun, DefaultStallMemory),
 			NewToolsWithoutTextSignal(DefaultToolsWithoutText),
+			NewSpendWithoutProgressSignal(DefaultNoProgressWarnCostUSD, 0, DefaultNoProgressMinTurns),
 		},
 	}
+}
+
+// NewWatchdog constructs a DefaultWatchdog wired with the supplied
+// signals (nil entries are skipped). Use this when a deployment wants a
+// custom subset or custom signal thresholds without mutating the
+// package defaults (#713).
+func NewWatchdog(signals ...Signal) *DefaultWatchdog {
+	kept := make([]Signal, 0, len(signals))
+	for _, s := range signals {
+		if s != nil {
+			kept = append(kept, s)
+		}
+	}
+	return &DefaultWatchdog{signals: kept}
 }
 
 // ObserveToolCall fans the observation across every wired signal.

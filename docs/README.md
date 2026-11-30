@@ -61,6 +61,7 @@ live in [`archive/`](archive/).
 ### Shipped designs & milestone plans (`Status: shipped`)
 
 - [`archive/changelog-fragments-design.md`](archive/changelog-fragments-design.md) — **shipped**: replace direct PR edits to `CHANGELOG.md` with per-PR fragments under `changelog.d/`, folded at tag time by `cut-dev-tag.sh` and `cut-ga-tag.sh` ([#1619](https://github.com/go-steer/core-agent/issues/1619))
+- [`archive/progress-guardrail-design.md`](archive/progress-guardrail-design.md) — **shipped**: progress-based watchdog guardrails (`near-duplicate-tool-call`, `spend-without-progress`), `watchdog-alert` SSE event, and `safety.progress_guard` config ([#713](https://github.com/go-steer/core-agent/issues/713))
 - [`archive/thinking-level-design.md`](archive/thinking-level-design.md) — **shipped**: `model.thinking_level`, one thinking setting across providers via core-models' `ThinkingLevel`, applied to the agent's own turns ([#1605](https://github.com/go-steer/core-agent/issues/1605))
 - [`archive/acceptance-m1.md`](archive/acceptance-m1.md) — **shipped**: M1 acceptance plan (library + CLI extraction)
 - [`archive/acceptance-m2.md`](archive/acceptance-m2.md) — **shipped**: M2 acceptance plan (Anthropic via Vertex AI)

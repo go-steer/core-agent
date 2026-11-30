@@ -375,6 +375,12 @@ var GatedFeatures = []GatedFeature{
 			"configured sandbox mode, driver, network isolation, or writable-path boundary",
 	},
 	{
+		Path: "safety.progress_guard",
+		Min:  "3.3.0-dev.2",
+		Why: "progress-based spend guard thresholds (warn_cost_usd, max_cost_usd, min_turns; #713). " +
+			"An older daemon drops the block and runs without the configured no-progress spend alert or cut limit",
+	},
+	{
 		Path: "attach.token_file",
 		Min:  "3.0.0-dev.1",
 		Why: "the file the attach bearer token is read from (#1201). An older daemon drops it and " +

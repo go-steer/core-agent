@@ -216,3 +216,56 @@ func TestSmallTierParentConstants_AreStable(t *testing.T) {
 		}
 	}
 }
+
+func TestValidate_SafetyProgressGuard(t *testing.T) {
+	t.Parallel()
+	fp := func(v float64) *float64 { return &v }
+	ip := func(v int) *int { return &v }
+
+	cases := []struct {
+		name    string
+		pg      *ProgressGuardConfig
+		wantErr bool
+	}{
+		{"nil", nil, false},
+		{"empty block", &ProgressGuardConfig{}, false},
+		{"explicit zeros disable", &ProgressGuardConfig{WarnCostUSD: fp(0), MaxCostUSD: fp(0), MinTurns: ip(0)}, false},
+		{"valid warn and max", &ProgressGuardConfig{WarnCostUSD: fp(0.50), MaxCostUSD: fp(1.50), MinTurns: ip(8)}, false},
+		{"valid max only", &ProgressGuardConfig{MaxCostUSD: fp(0.40)}, false},
+		{"negative warn", &ProgressGuardConfig{WarnCostUSD: fp(-0.01)}, true},
+		{"negative max", &ProgressGuardConfig{MaxCostUSD: fp(-1.0)}, true},
+		{"negative min_turns", &ProgressGuardConfig{MinTurns: ip(-1)}, true},
+		{"warn equals max", &ProgressGuardConfig{WarnCostUSD: fp(1.0), MaxCostUSD: fp(1.0)}, true},
+		{"warn exceeds max", &ProgressGuardConfig{WarnCostUSD: fp(2.0), MaxCostUSD: fp(1.0)}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := DefaultConfig()
+			c.Safety.ProgressGuard = tc.pg
+			err := c.Validate()
+			if tc.wantErr && err == nil {
+				t.Errorf("Validate(): got nil, want error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("Validate(): got %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestSafetyProgressGuard_UnmarshalsFromJSON(t *testing.T) {
+	t.Parallel()
+	var c Config
+	raw := `{"safety":{"watchdog":"enforce","progress_guard":{"warn_cost_usd":0.4,"max_cost_usd":1.2,"min_turns":6}}}`
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	pg := c.Safety.ProgressGuard
+	if pg == nil || pg.WarnCostUSD == nil || pg.MaxCostUSD == nil || pg.MinTurns == nil {
+		t.Fatalf("progress_guard did not unmarshal cleanly: %+v", pg)
+	}
+	if *pg.WarnCostUSD != 0.4 || *pg.MaxCostUSD != 1.2 || *pg.MinTurns != 6 {
+		t.Errorf("progress_guard = (%v, %v, %d), want (0.4, 1.2, 6)", *pg.WarnCostUSD, *pg.MaxCostUSD, *pg.MinTurns)
+	}
+}

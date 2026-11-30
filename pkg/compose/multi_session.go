@@ -762,6 +762,17 @@ func ReproduceAgent(deps SessionFactoryDeps, caller auth.Caller, sid string, ori
 	switch deps.WatchdogMode {
 	case config.WatchdogWarn, config.WatchdogFeedback, config.WatchdogEnforce:
 		w := watchdog.NewDefaultWatchdog()
+		if deps.Cfg != nil && deps.Cfg.Safety.ProgressGuard != nil {
+			warnUSD, maxUSD, minTurns, perr := ResolveProgressGuard(deps.Cfg.Safety.ProgressGuard)
+			if perr != nil {
+				broker.Close()
+				if bgClose != nil {
+					bgClose()
+				}
+				return nil, nil, fmt.Errorf("compose: progress_guard: %w", perr)
+			}
+			w.ConfigureSpendWithoutProgress(warnUSD, maxUSD, minTurns)
+		}
 		opts = append(opts, agent.WithWatchdog(w, func(a watchdog.Alert) {
 			fmt.Fprintf(os.Stderr, "core-agent: session %s watchdog %s\n", sid, a.String())
 		}))

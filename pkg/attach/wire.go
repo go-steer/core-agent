@@ -37,6 +37,7 @@ const (
 	EventPause         = wire.EventPause
 	EventWake          = wire.EventWake
 	EventGuardrailTrip = wire.EventGuardrailTrip
+	EventWatchdogAlert = wire.EventWatchdogAlert
 	EventAgent         = wire.EventAgent
 )
 
@@ -90,6 +91,7 @@ type (
 	TurnComplete  = wire.TurnComplete
 	TurnError     = wire.TurnError
 	GuardrailTrip = wire.GuardrailTrip
+	WatchdogAlert = wire.WatchdogAlert
 )
 
 // Turn-error classification. See wire.ClassifyTurnError.

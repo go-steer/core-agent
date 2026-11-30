@@ -16,17 +16,15 @@
 // detectors from docs/model-selection-design.md §"Piece 2".
 //
 // Every other detector in this package asks a question ABOUT the
-// calls: is this one identical to the last (repeat), does the recent
-// window have a period (cycle), does one name dominate it (dominance),
-// is it the same name over and over (toolname), did they all fail
-// (failure), did the tools say they did nothing (no-op) or kept
-// rewriting the same artifact (plan-churn), is the data coming back
-// data we already had (stall). Each of those is a comparison, and each
-// has an evasion, which is why there are eight of them: a model that
-// reworded its arguments beat the first four, a model whose calls all
-// succeeded beat the fifth, a tool that never opted into no_op or
-// updated_artifact beat the sixth and seventh, and a model whose
-// answers genuinely differ beats the eighth.
+// calls or spend: is this one identical to the last (repeat), does the
+// recent window have a period (cycle), does one call dominate it
+// (dominance), are recent calls near-duplicates (near-duplicate), is it
+// the same name over and over (toolname), did they all fail (failure),
+// did the tools say they did nothing (no-op) or kept rewriting the same
+// artifact (plan-churn), is the data coming back data we already had
+// (stall), or has the session burned budget across turns without
+// progress (spend-without-progress). Each of those is a comparison, and
+// each has an evasion, which is why they sit alongside this one.
 //
 // This one compares nothing. It counts how many tool calls went by
 // without the model saying a single word, and an agent can only evade

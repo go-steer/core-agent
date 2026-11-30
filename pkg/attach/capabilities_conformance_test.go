@@ -164,6 +164,30 @@ func TestSupportedEventTypes_AdvertisesGuardrailTrip(t *testing.T) {
 	}
 }
 
+func TestSupportedEventTypes_AdvertisesWatchdogAlert(t *testing.T) {
+	t.Parallel()
+	if !slices.Contains(supportedEventTypes, EventWatchdogAlert) {
+		t.Errorf("supportedEventTypes = %v, missing %q", supportedEventTypes, EventWatchdogAlert)
+	}
+}
+
+// TestConformance_WatchdogAlertV1_21_0 pins the wire shape of Warn
+// watchdog-alert frames (#713): Scope is omitted on Warn alerts (only
+// Critical alerts carry "session" or "turn"), and Cleared is omitted when
+// false.
+func TestConformance_WatchdogAlertV1_21_0(t *testing.T) {
+	t.Parallel()
+	assertMatchesConformanceFixture(t,
+		"testdata/conformance/watchdog-alert-v1.21.0.json",
+		WatchdogAlert{
+			Signal:   "spend-without-progress",
+			Severity: "warn",
+			Reason: "session spent $0.62 across 10 model turns (total session spend $0.62) " +
+				"with no substantive progress (no file/artifact write, report, alert, or " +
+				"task checkpoint) — early cost-rate alert ($0.50 threshold, before the session ceiling).",
+		})
+}
+
 // assertMatchesConformanceFixture marshals v, canonicalizes both the
 // output and the fixture (Go's encoder sorts map keys alphabetically;
 // the fixture is hand-written), and fails with a readable diff on

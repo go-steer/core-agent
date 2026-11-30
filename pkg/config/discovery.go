@@ -419,6 +419,7 @@ var fatalLeafTargets = []string{
 	"max_turns",
 	"max_wallclock_seconds",
 	"cost_rate_limit",
+	"progress_guard",
 }
 
 // isFatalUnknownKey reports whether an unknown key path must fail Load

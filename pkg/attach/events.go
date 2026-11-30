@@ -361,7 +361,13 @@ package attach
 // report_alert text or else its latest model message, instead of only
 // once it has finished. Additive: a pre-1.20.0 daemon never sets the
 // wake fields and leaves `last_report` empty until the subagent ends.
-const protocolVersion = "1.20.0"
+// v1.21.0 (#713): new non-terminal `watchdog-alert` event type
+// (EventWatchdogAlert / WatchdogAlert), surfacing Warn and Critical
+// watchdog alerts — including early spend-without-progress and
+// near-duplicate-tool-call alerts — directly on the operator SSE stream.
+// Advertised in Capabilities.EventTypes; older clients ignore unknown
+// SSE event types per spec §3.
+const protocolVersion = "1.21.0"
 
 // supportedEventTypes lists every event type this server emits.
 // Surfaced in the Capabilities event on stream open so consumers
@@ -379,6 +385,7 @@ var supportedEventTypes = []string{
 	EventPause,
 	EventWake,
 	EventGuardrailTrip,
+	EventWatchdogAlert,
 	"stream-chunk",
 	"tool-call",
 	"tool-result",

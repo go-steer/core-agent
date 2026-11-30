@@ -353,6 +353,12 @@ func TestNewDefaultWatchdog_OnlyProvableLoopsHalt(t *testing.T) {
 				}
 			}
 		}
+		if so, ok := s.(SignalSpendObserver); ok {
+			s.Reset()
+			if a := so.ObserveSpend(SpendObservation{SessionCostUSD: 100.0, Turns: 100}); a != nil {
+				alerts = append(alerts, *a)
+			}
+		}
 
 		for _, a := range alerts {
 			if a.Severity != SeverityCritical {

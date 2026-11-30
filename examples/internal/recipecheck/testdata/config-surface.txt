@@ -233,6 +233,9 @@ providers[].tiers
 providers[].usage.cached_tokens
 safety.bash_search_gate
 safety.parallel_subagent_writes
+safety.progress_guard.max_cost_usd
+safety.progress_guard.min_turns
+safety.progress_guard.warn_cost_usd
 safety.sandbox.container_image
 safety.sandbox.container_runtime
 safety.sandbox.driver

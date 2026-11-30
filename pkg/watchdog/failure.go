@@ -89,10 +89,58 @@ type ToolResult struct {
 	// consecutive rewrites of the SAME artifact without parsing any
 	// tool's private outcome vocabulary.
 	UpdatedArtifact string
+
+	// Progress is true when this invocation explicitly declared
+	// substantive forward progress — the reserved "progress": true key
+	// in the response (#713) — or was classified by the host as writing
+	// an artifact, mutating state, alerting, or recording a checkpoint.
+	// Read by SpendWithoutProgressSignal and NearDuplicateToolCallSignal
+	// to reset their no-progress baseline/window. Failed, NoOp, and
+	// in-place UpdatedArtifact results never count as progress.
+	Progress bool
 }
 
 // Failed reports whether the call errored.
 func (r ToolResult) Failed() bool { return r.Error != "" }
+
+// defaultProgressTools names built-in tools whose successful, non-no-op,
+// non-rewrite invocation represents concrete forward progress (artifact
+// write, VCS commit/proposal, operator alert, fresh plan, checkpoint,
+// completion report, or durable memory write) (#713).
+//
+// Deliberately excluded: bash (arbitrary shell commands, commonly used
+// for read-only kubectl/grep loops), spawn_agent (may return deferred
+// non-answers, #710), and all read-only / MCP query tools.
+var defaultProgressTools = map[string]bool{
+	"write_file":     true,
+	"edit_file":      true,
+	"delete_file":    true,
+	"vcs_commit":     true,
+	"vcs_publish":    true,
+	"vcs_propose":    true,
+	"alert":          true,
+	"mark_task_done": true,
+	"record_plan":    true,
+	"finish_task":    true,
+	"return_result":  true,
+	"persist_memory": true,
+}
+
+// IsProgressResult reports whether tr represents substantive forward
+// progress that resets no-progress detectors (#713). Failed calls,
+// self-declared no-ops (#907), and in-place artifact rewrites (#1300)
+// never count as progress even when the tool is in defaultProgressTools
+// or sets Progress.
+func IsProgressResult(tr ToolResult) bool {
+	if tr.Failed() || tr.NoOp || tr.UpdatedArtifact != "" {
+		return false
+	}
+	return tr.Progress || defaultProgressTools[tr.Name]
+}
+
+func isProgressResult(tr ToolResult) bool {
+	return IsProgressResult(tr)
+}
 
 // ToolResultObserver is the optional half of Watchdog: an
 // implementation that also wants to see tool *outcomes* implements it,

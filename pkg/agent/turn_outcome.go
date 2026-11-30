@@ -96,12 +96,15 @@ type guardrailState struct {
 	wakeFenced      bool
 	fencedLogReason string
 
-	// Watchdog runtime state (#159, #623, #1090).
+	// Watchdog runtime state (#159, #623, #713, #1090).
 	watchdogTripped       bool
 	watchdogReason        string
 	watchdogPending       []watchdog.Alert
 	watchdogTurnCut       bool
 	watchdogTurnCutStreak int
+	watchdogSpendSeeded   bool
+	watchdogLastCostUSD   float64
+	watchdogLastTurns     int
 }
 
 // turnAction is the decision the turn-outcome reducer reaches for a guardrail

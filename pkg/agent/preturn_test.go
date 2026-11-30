@@ -864,6 +864,55 @@ func TestPreTurn_1469_RunContentPreservesPendingAlertsInboxAndWatchdogFeedback(t
 	}
 }
 
+// TestPreTurn_713_SettleWatchdogSpendMustRunBeforePreflightWatchdog verifies
+// that settle-watchdog-spend runs before preflight-watchdog: when late
+// harness-appended spend pushes the 3rd consecutive no-progress turn cut over
+// the escalation bar, preflight-watchdog must refuse the turn. Transposing
+// the two steps lets the turn through despite the settled halt.
+func TestPreTurn_713_SettleWatchdogSpendMustRunBeforePreflightWatchdog(t *testing.T) {
+	t.Parallel()
+
+	newAgentAtTwoCuts := func(t *testing.T) *Agent {
+		t.Helper()
+		tr := usage.NewTracker()
+		w := watchdog.NewDefaultWatchdog()
+		w.ConfigureSpendWithoutProgress(0.20, 0.40, 2)
+		a := preTurnAgent(t,
+			WithUsageTracker(tr),
+			WithWatchdog(w, nil),
+			WithWatchdogEnforce(),
+		)
+		// Seed baseline at ($0, 0) as if Turn 2 started, then simulate two
+		// prior consecutive turn cuts and late harness spend crossing MaxCostUSD.
+		a.seedWatchdogSpendBaseline()
+		a.mu.Lock()
+		a.watchdogTurnCutStreak = maxConsecutiveWatchdogTurnCuts - 1
+		a.mu.Unlock()
+		for i := 0; i < 2; i++ {
+			tr.AppendUsage("harness", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 250.0})
+		} // $0.50 across 2 turns
+		return a
+	}
+
+	// Real pipeline: settle-watchdog-spend escalates to watchdogTripped=true,
+	// then preflight-watchdog refuses the turn.
+	aGood := newAgentAtTwoCuts(t)
+	if _, err := runPrep(t, aGood, preTurnSteps, "next turn"); !IsWatchdogTripped(err) {
+		t.Fatalf("real pipeline err = %v, want IsWatchdogTripped", err)
+	}
+
+	// Transposed pipeline: preflight-watchdog runs before settle-watchdog-spend,
+	// so the turn slips past preflight even though the 3rd cut just escalated.
+	aBad := newAgentAtTwoCuts(t)
+	swapped := transpose(t, preTurnSteps, "settle-watchdog-spend", "preflight-watchdog")
+	if _, err := runPrep(t, aBad, swapped, "next turn"); err != nil {
+		t.Fatalf("transposed pipeline err = %v, expected nil (proving step order is load-bearing)", err)
+	}
+	if tripped, _ := aBad.WatchdogTripped(); !tripped {
+		t.Fatal("expected settle-watchdog-spend to still set watchdogTripped after preflight ran")
+	}
+}
+
 type oneShotAlertManager struct {
 	pendingAlertManager
 	alert string

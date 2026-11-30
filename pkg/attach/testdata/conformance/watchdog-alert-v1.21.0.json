@@ -1,0 +1,5 @@
+{
+  "signal": "spend-without-progress",
+  "severity": "warn",
+  "reason": "session spent $0.62 across 10 model turns (total session spend $0.62) with no substantive progress (no file/artifact write, report, alert, or task checkpoint) — early cost-rate alert ($0.50 threshold, before the session ceiling)."
+}

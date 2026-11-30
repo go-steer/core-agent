@@ -45,6 +45,13 @@ import (
 //     parts and annotation-only parts such as a bare thought
 //     signature — are dropped, because Vertex rejects the entire
 //     request over one of them (see partCarriesData);
+//   - thought parts are dropped (#1624). Both callers send the history
+//     under a different system prompt and tool set than the turns that
+//     produced it, and Claude 5.5 binds each replayed thinking block to
+//     the system prompt and tools it was made under, so one such block
+//     fails the whole request with "bound to a different conversation".
+//     Neither call continues the model's reasoning, so nothing is lost:
+//     this is the API's own documented recovery (strip thinking, retry);
 //   - contents left with zero parts are dropped.
 //
 // Pairing is by call ID when present. Empty-ID calls and responses —
@@ -152,7 +159,7 @@ func normalizeToolPairs(contents []*genai.Content) []*genai.Content {
 		c := contents[i]
 		drop := func(j int) bool {
 			p := c.Parts[j]
-			if !partCarriesData(p) {
+			if !partCarriesData(p) || p.Thought {
 				return true
 			}
 			if p.FunctionCall != nil && !answered(partKeys[i][j]) {

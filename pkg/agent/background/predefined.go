@@ -159,6 +159,7 @@ func (m *Manager) resolvePredefinedSpec(name string, ov RefOverrides) (Spec, err
 	m.mu.Lock()
 	base, ok := m.predefined[name]
 	smallModelID := m.smallModelID
+	defaultSoft := m.defaultBudgets.SoftBudgetThreshold
 	m.mu.Unlock()
 	if !ok {
 		return Spec{}, m.unknownSubagentError(name)
@@ -206,8 +207,14 @@ func (m *Manager) resolvePredefinedSpec(name string, ov RefOverrides) (Spec, err
 		spec.Extras = nil
 	}
 
-	// Budgets: tighten only.
-	spec.Budgets = tightenBudgets(base.Budgets, ov.Budgets)
+	// Budgets: tighten only. Resolve inherited SoftBudgetThreshold against the
+	// manager default before tightening so an override cannot loosen the
+	// manager default when the spec left SoftBudgetThreshold unset.
+	effectiveBase := base.Budgets
+	if !isValidSoftThreshold(effectiveBase.SoftBudgetThreshold) && isValidSoftThreshold(defaultSoft) {
+		effectiveBase.SoftBudgetThreshold = defaultSoft
+	}
+	spec.Budgets = tightenBudgets(effectiveBase, ov.Budgets)
 	spec.curatedMaxCost = base.Budgets.MaxCost > 0
 	spec.InheritInput = base.InheritInput || ov.IncludeInput
 
@@ -255,6 +262,9 @@ func (m *Manager) resolveAdhocModel(choice string) (string, error) {
 // tightenBudgets returns base with each dimension replaced by ov's
 // value only when ov's is a strictly tighter positive cap. A zero or
 // looser override is ignored (treating zero as "no cap" = infinity).
+// FinalReport is operator-controlled and is never widened or disabled by a
+// per-spawn override; SoftBudgetThreshold may only tighten (a smaller
+// threshold in (0, 1) warns earlier).
 func tightenBudgets(base, ov Budgets) Budgets {
 	out := base
 	if v := tightenInt(base.MaxTurns, ov.MaxTurns); v != base.MaxTurns {
@@ -268,6 +278,9 @@ func tightenBudgets(base, ov Budgets) Budgets {
 	}
 	if ov.PerTurnTimeout > 0 && (base.PerTurnTimeout <= 0 || ov.PerTurnTimeout < base.PerTurnTimeout) {
 		out.PerTurnTimeout = ov.PerTurnTimeout
+	}
+	if isValidSoftThreshold(ov.SoftBudgetThreshold) && (!isValidSoftThreshold(base.SoftBudgetThreshold) || ov.SoftBudgetThreshold < base.SoftBudgetThreshold) {
+		out.SoftBudgetThreshold = ov.SoftBudgetThreshold
 	}
 	return out
 }

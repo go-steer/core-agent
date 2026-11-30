@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -510,5 +511,290 @@ func TestStripToFinalReport_AnthropicWire(t *testing.T) {
 	}
 	if tc := string(reqs[2]["tool_choice"]); !strings.Contains(tc, `"none"`) {
 		t.Errorf("chat final-report tool_choice = %s, want none", tc)
+	}
+}
+
+type customPreparerGate struct {
+	mu          sync.Mutex
+	allowErr    error
+	allowFinal  bool
+	granted     bool
+	prepared    bool
+	allowedList []string
+}
+
+func (g *customPreparerGate) Allow(string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.allowErr
+}
+
+func (g *customPreparerGate) AllowFinalReport(string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.allowFinal || g.granted {
+		return false
+	}
+	g.granted = true
+	return true
+}
+
+func (g *customPreparerGate) PrepareFinalReport(_ string, _ bool, req *adkmodel.LLMRequest, reason string) {
+	g.mu.Lock()
+	g.prepared = true
+	allowed := g.allowedList
+	g.mu.Unlock()
+	StripRequestForFinalReport(req, allowed, "custom nudge: "+reason)
+}
+
+func TestStripRequestForFinalReport_CustomAllowedTools(t *testing.T) {
+	t.Parallel()
+	req := &adkmodel.LLMRequest{
+		Tools: map[string]any{"read_file": 1, "return_result": 2, "report_done": 3, "grep": 4},
+		Config: &genai.GenerateContentConfig{
+			Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{
+				{Name: "read_file"},
+				{Name: "return_result"},
+				{Name: "report_done"},
+				{Name: "grep"},
+			}}},
+		},
+	}
+	StripRequestForFinalReport(req, []string{"return_result", "report_done", "undeclared_alias"}, "wrap up now")
+	if len(req.Tools) != 2 || req.Tools["return_result"] != 2 || req.Tools["report_done"] != 3 {
+		t.Errorf("req.Tools = %v, want only return_result and report_done", req.Tools)
+	}
+	if len(req.Config.Tools[0].FunctionDeclarations) != 4 {
+		t.Errorf("declarations altered: got %d, want 4", len(req.Config.Tools[0].FunctionDeclarations))
+	}
+	fcc := req.Config.ToolConfig.FunctionCallingConfig
+	if fcc == nil || fcc.Mode != genai.FunctionCallingConfigModeValidated ||
+		strings.Join(fcc.AllowedFunctionNames, ",") != "return_result,report_done" {
+		t.Errorf("FunctionCallingConfig = %+v, want VALIDATED [return_result, report_done]", fcc)
+	}
+	if len(req.Contents) != 1 || req.Contents[0].Parts[0].Text != "wrap up now" {
+		t.Errorf("Contents = %+v, want single nudge", req.Contents)
+	}
+}
+
+func TestStripRequestForFinalReport_ClearsPreExistingAnyConfigWhenNoAllowedToolDeclared(t *testing.T) {
+	t.Parallel()
+	req := &adkmodel.LLMRequest{
+		Tools: map[string]any{"read_file": 1},
+		Config: &genai.GenerateContentConfig{
+			Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{
+				{Name: "read_file"},
+			}}},
+			ToolConfig: &genai.ToolConfig{
+				FunctionCallingConfig: &genai.FunctionCallingConfig{
+					Mode:                 genai.FunctionCallingConfigModeAny,
+					AllowedFunctionNames: []string{"read_file"},
+				},
+			},
+		},
+	}
+	StripRequestForFinalReport(req, []string{"return_result"}, "wrap up now")
+	if req.Tools != nil {
+		t.Errorf("req.Tools = %v, want nil", req.Tools)
+	}
+	if req.Config.ToolConfig == nil || req.Config.ToolConfig.FunctionCallingConfig == nil {
+		t.Fatal("expected FunctionCallingConfig to be set to NONE")
+	}
+	fcc := req.Config.ToolConfig.FunctionCallingConfig
+	if fcc.Mode != genai.FunctionCallingConfigModeNone {
+		t.Errorf("FunctionCallingConfig.Mode = %q, want NONE", fcc.Mode)
+	}
+	if len(fcc.AllowedFunctionNames) != 0 {
+		t.Errorf("AllowedFunctionNames = %v, want empty", fcc.AllowedFunctionNames)
+	}
+}
+
+func TestTurnStepGate_ForwardsFinalReportPreparer(t *testing.T) {
+	t.Parallel()
+	parent := &customPreparerGate{
+		allowErr:    context.DeadlineExceeded,
+		allowFinal:  true,
+		allowedList: []string{"return_result"},
+	}
+	var sawReturnOnly bool
+	llm := &scriptedFacadeLLM{
+		name: "stub",
+		steps: []func(*adkmodel.LLMRequest) (*adkmodel.LLMResponse, error){
+			func(req *adkmodel.LLMRequest) (*adkmodel.LLMResponse, error) {
+				_, hasReturn := req.Tools["return_result"]
+				_, hasPing := req.Tools["ping_tool"]
+				sawReturnOnly = hasReturn && !hasPing
+				return &adkmodel.LLMResponse{
+					Content:      genai.NewContentFromText("synthesized", genai.RoleModel),
+					TurnComplete: true,
+				}, nil
+			},
+		},
+	}
+	var runs atomic.Int32
+	type retIn struct {
+		Result string `json:"result"`
+	}
+	retTool, err := functiontool.New(functiontool.Config{Name: "return_result", Description: "return"}, func(_ adkagent.Context, _ retIn) (retIn, error) {
+		return retIn{}, nil
+	})
+	if err != nil {
+		t.Fatalf("return_result tool: %v", err)
+	}
+	a, err := New(llm,
+		WithName("worker"),
+		WithTools([]adktool.Tool{newPingTool(t, &runs), retTool}),
+		WithMaxSteps(5),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := WithCallGate(context.Background(), parent)
+	var sb strings.Builder
+	for ev, err := range a.Run(ctx, "go") {
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		collectFinalText(&sb, ev)
+	}
+	if !parent.prepared {
+		t.Error("expected parent FinalReportPreparer to run through turnStepGate")
+	}
+	if !sawReturnOnly {
+		t.Error("expected FinalReportPreparer to keep return_result and withdraw ping_tool")
+	}
+	if got := sb.String(); got != "synthesized" {
+		t.Errorf("final text = %q, want %q", got, "synthesized")
+	}
+}
+
+type stubSubagentGateCtx struct {
+	adkagent.Context
+	agentName string
+	sessionID string
+}
+
+func (c stubSubagentGateCtx) AgentName() string { return c.agentName }
+func (c stubSubagentGateCtx) SessionID() string { return c.sessionID }
+
+type selectiveRefuseGate struct {
+	refuseName string
+	err        error
+}
+
+func (g selectiveRefuseGate) Allow(agentName string) error {
+	if agentName == g.refuseName {
+		return g.err
+	}
+	return nil
+}
+
+func TestSubagentFinalReportGate_ScopesToTargetAgentAndSession(t *testing.T) {
+	t.Parallel()
+	parentGate := selectiveRefuseGate{refuseName: "other-child", err: errors.New("outer child cap")}
+	g := &subagentFinalReportGate{
+		parent:          parentGate,
+		targetName:      "parent-specialist",
+		targetSessionID: "sess-parent-1",
+		allowFinal:      true,
+		reason:          "turn budget of 3",
+	}
+
+	diffNameChild := stubSubagentGateCtx{agentName: "nested-child", sessionID: "sess-child-1"}
+	sameNameChild := stubSubagentGateCtx{agentName: "parent-specialist", sessionID: "sess-parent-1__bg.parent-specialist"}
+	parentRefusedChild := stubSubagentGateCtx{agentName: "other-child", sessionID: "sess-child-2"}
+	targetParent := stubSubagentGateCtx{agentName: "parent-specialist", sessionID: "sess-parent-1"}
+
+	// Unrelated child and same-name child in derived session must NOT be refused
+	// and must NOT steal the target parent's FinalReport latch.
+	if err := g.AllowContext(diffNameChild); err != nil {
+		t.Errorf("different-name child was refused by parent subagentFinalReportGate: %v", err)
+	}
+	if err := g.AllowContext(sameNameChild); err != nil {
+		t.Errorf("same-name child in derived session was refused: %v", err)
+	}
+	if g.AllowFinalReportContext(diffNameChild) {
+		t.Error("different-name child stole parent's FinalReport latch")
+	}
+	if g.AllowFinalReportContext(sameNameChild) {
+		t.Error("same-name child stole parent's FinalReport latch")
+	}
+
+	// A parent-gate refusal for a child must NOT taint g.lastRefusedByParent for
+	// the target parent.
+	if err := g.AllowContext(parentRefusedChild); err == nil {
+		t.Fatal("expected outer parentGate refusal for other-child")
+	}
+
+	// Target parent is still refused by its own tripped reason and keeps its one
+	// FinalReport synthesis grant intact.
+	if err := g.AllowContext(targetParent); err == nil || !strings.Contains(err.Error(), "turn budget of 3") {
+		t.Fatalf("target AllowContext = %v, want turn budget of 3", err)
+	}
+	if !g.AllowFinalReportContext(targetParent) {
+		t.Error("target parent should receive its one FinalReport grant")
+	}
+	if g.AllowFinalReportContext(targetParent) {
+		t.Error("target parent must not receive a second FinalReport grant")
+	}
+}
+
+type stubErrAgentCtx struct {
+	adkagent.Context
+	err  error
+	vals context.Context
+}
+
+func (c stubErrAgentCtx) Err() error { return c.err }
+func (c stubErrAgentCtx) Value(key any) any {
+	if c.vals != nil {
+		return c.vals.Value(key)
+	}
+	return nil
+}
+
+func TestCancelBeforeToolCallback_RefusesDeadContext(t *testing.T) {
+	t.Parallel()
+	var runs atomic.Int32
+	ping := newPingTool(t, &runs)
+	retTool, err := functiontool.New(functiontool.Config{Name: "return_result", Description: "return"}, func(_ adkagent.Context, _ struct{}) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	if res, err := cancelBeforeToolCallback(stubErrAgentCtx{}, ping, nil); res != nil || err != nil {
+		t.Fatalf("live ctx = (%v, %v), want (nil, nil)", res, err)
+	}
+	if res, err := cancelBeforeToolCallback(stubErrAgentCtx{err: context.Canceled}, ping, nil); res != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled ctx = (%v, %v), want (nil, context.Canceled)", res, err)
+	}
+	// Ordinary/exploratory tool on DeadlineExceeded must be refused even without turnStopped.
+	if res, err := cancelBeforeToolCallback(stubErrAgentCtx{err: context.DeadlineExceeded}, ping, nil); res != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ordinary tool on deadline ctx = (%v, %v), want (nil, context.DeadlineExceeded)", res, err)
+	}
+	// Exempt completion tool on DeadlineExceeded (without consumer stop) must be allowed
+	// so MaxWallclock-deferred return_result/finish_task can still bank DoneDetail.
+	exemptCtx := stubErrAgentCtx{
+		err:  context.DeadlineExceeded,
+		vals: WithDeadlineExemptTools(context.Background(), "return_result"),
+	}
+	if res, err := cancelBeforeToolCallback(exemptCtx, retTool, nil); res != nil || err != nil {
+		t.Fatalf("exempt tool on deadline ctx = (%v, %v), want (nil, nil)", res, err)
+	}
+	// Ordinary tool on the same DeadlineExceeded ctx with exempt completion tools must still be refused.
+	if res, err := cancelBeforeToolCallback(exemptCtx, ping, nil); res != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("non-exempt tool on deadline ctx = (%v, %v), want (nil, context.DeadlineExceeded)", res, err)
+	}
+	// Exempt completion tool on Canceled or with turnStopped must still be refused.
+	var stopped atomic.Bool
+	stopped.Store(true)
+	stoppedExemptCtx := stubErrAgentCtx{
+		err:  context.DeadlineExceeded,
+		vals: withTurnStopped(WithDeadlineExemptTools(context.Background(), "return_result"), &stopped),
+	}
+	if res, err := cancelBeforeToolCallback(stoppedExemptCtx, retTool, nil); res != nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("exempt tool with turnStopped = (%v, %v), want (nil, context.DeadlineExceeded)", res, err)
 	}
 }

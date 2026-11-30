@@ -1395,10 +1395,18 @@ type AgentConfig struct {
 	// means unset.
 	MaxWallclockSeconds int `json:"max_wallclock_seconds,omitempty"`
 
-	// FinalReport grants a task subagent that hits its turn/cost/wallclock
-	// ceiling one more call, with only finish_task allowed and dispatched
-	// (the other tools stay declared), to emit its final report (#1402).
+	// FinalReport grants a capped agent or subagent (sync task subagent,
+	// per-turn max_steps, or async/autonomous background subagent) one final
+	// tool-withdrawn synthesis call at its turn, cost, or wallclock ceiling
+	// — keeping only finish_task or return_result dispatchable when present
+	// while preserving declared tools (#1402, #1500, #1623, #1304).
 	FinalReport bool `json:"final_report,omitempty"`
+
+	// SoftBudgetThreshold optionally arms a single soft wrap-up notice for
+	// autonomous/background subagents once cumulative spend reaches this
+	// fraction of budgets.max_cost_usd (in (0, 1), e.g. 0.80 for 80%) or
+	// within the final 2 turns of budgets.max_turns (#1304). Zero disables.
+	SoftBudgetThreshold float64 `json:"soft_budget_threshold,omitempty"`
 }
 
 // AutoContinueConfig tunes opt-in continuation of restart-interrupted
@@ -1920,6 +1928,14 @@ type SubagentBudgets struct {
 	MaxTurns            int     `json:"max_turns,omitempty" yaml:"max_turns,omitempty"`
 	MaxCostUSD          float64 `json:"max_cost_usd,omitempty" yaml:"max_cost_usd,omitempty"`
 	MaxWallclockSeconds int     `json:"max_wallclock_seconds,omitempty" yaml:"max_wallclock_seconds,omitempty"`
+	// FinalReport enables one tool-withdrawn final synthesis call when this
+	// subagent hits its turn, cost, or wallclock budget (#1304). Inherits
+	// agent.final_report when false.
+	FinalReport bool `json:"final_report,omitempty" yaml:"final_report,omitempty"`
+	// SoftBudgetThreshold optionally overrides agent.soft_budget_threshold
+	// for this subagent: fraction in (0, 1) (e.g. 0.80) at which a single
+	// soft wrap-up notice is injected (#1304). Zero inherits agent default.
+	SoftBudgetThreshold float64 `json:"soft_budget_threshold,omitempty" yaml:"soft_budget_threshold,omitempty"`
 }
 
 // MockConfig configures the mock providers (echo, scripted) and the
@@ -2502,18 +2518,8 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: tools.wait_and_verify.poll_allow[%d] is empty", i)
 		}
 	}
-	if c.Agent.MaxTurnCostUSD != nil {
-		if v := *c.Agent.MaxTurnCostUSD; v < 0 {
-			return fmt.Errorf("config: agent.max_turn_cost_usd=%v must be >= 0 (0 disables, positive enforces)", v)
-		}
-	}
-	if c.Agent.MaxSessionCostUSD != nil {
-		if v := *c.Agent.MaxSessionCostUSD; v < 0 {
-			return fmt.Errorf("config: agent.max_session_cost_usd=%v must be >= 0 (0 disables, positive enforces)", v)
-		}
-	}
-	if c.Agent.MaxWallclockSeconds < 0 {
-		return fmt.Errorf("config: agent.max_wallclock_seconds=%d must be >= 0 (0 disables, positive enforces)", c.Agent.MaxWallclockSeconds)
+	if err := validateAgentBudgets(&c.Agent); err != nil {
+		return err
 	}
 	if c.Session.TaskClass != "" {
 		// Validation matches pkg/taskclass.Classes() but we don't
@@ -2902,19 +2908,8 @@ func (c *Config) validateSubagents() error {
 		default:
 			return fmt.Errorf("config: subagents[%d].scheduler %q is unknown (want one of \"default\", \"sleep\", \"none\")", i, sa.Scheduler)
 		}
-		if b := sa.Budgets; b != nil {
-			// Negative is rejected rather than clamped: every dimension
-			// treats 0 as "unset", so a clamp would turn a typo'd -1 into
-			// an uncapped subagent the operator believes is bounded.
-			if b.MaxTurns < 0 {
-				return fmt.Errorf("config: subagents[%d].budgets.max_turns=%d must be >= 0 (0 = no declared cap)", i, b.MaxTurns)
-			}
-			if b.MaxCostUSD < 0 {
-				return fmt.Errorf("config: subagents[%d].budgets.max_cost_usd=%v must be >= 0 (0 = no declared cap)", i, b.MaxCostUSD)
-			}
-			if b.MaxWallclockSeconds < 0 {
-				return fmt.Errorf("config: subagents[%d].budgets.max_wallclock_seconds=%d must be >= 0 (0 = no declared cap)", i, b.MaxWallclockSeconds)
-			}
+		if err := validateSubagentBudgets(i, sa.Budgets); err != nil {
+			return err
 		}
 		if err := c.validateSubagentFields(i, sa); err != nil {
 			return err
@@ -3417,6 +3412,49 @@ func (c *Config) validateA2A() error {
 	}
 	if _, err := CompileJSONSchemaMap(c.A2A.OutputSchema); err != nil {
 		return fmt.Errorf("config: a2a.output_schema: %w", err)
+	}
+	return nil
+}
+
+func validateAgentBudgets(a *AgentConfig) error {
+	if a.MaxTurnCostUSD != nil {
+		if v := *a.MaxTurnCostUSD; v < 0 {
+			return fmt.Errorf("config: agent.max_turn_cost_usd=%v must be >= 0 (0 disables, positive enforces)", v)
+		}
+	}
+	if a.MaxSessionCostUSD != nil {
+		if v := *a.MaxSessionCostUSD; v < 0 {
+			return fmt.Errorf("config: agent.max_session_cost_usd=%v must be >= 0 (0 disables, positive enforces)", v)
+		}
+	}
+	if a.MaxWallclockSeconds < 0 {
+		return fmt.Errorf("config: agent.max_wallclock_seconds=%d must be >= 0 (0 disables, positive enforces)", a.MaxWallclockSeconds)
+	}
+	return validateSoftBudgetThreshold("agent.soft_budget_threshold", a.SoftBudgetThreshold)
+}
+
+func validateSubagentBudgets(i int, b *SubagentBudgets) error {
+	if b == nil {
+		return nil
+	}
+	// Negative is rejected rather than clamped: every dimension treats 0 as
+	// "unset", so a clamp would turn a typo'd -1 into an uncapped subagent
+	// the operator believes is bounded.
+	if b.MaxTurns < 0 {
+		return fmt.Errorf("config: subagents[%d].budgets.max_turns=%d must be >= 0 (0 = no declared cap)", i, b.MaxTurns)
+	}
+	if b.MaxCostUSD < 0 {
+		return fmt.Errorf("config: subagents[%d].budgets.max_cost_usd=%v must be >= 0 (0 = no declared cap)", i, b.MaxCostUSD)
+	}
+	if b.MaxWallclockSeconds < 0 {
+		return fmt.Errorf("config: subagents[%d].budgets.max_wallclock_seconds=%d must be >= 0 (0 = no declared cap)", i, b.MaxWallclockSeconds)
+	}
+	return validateSoftBudgetThreshold(fmt.Sprintf("subagents[%d].budgets.soft_budget_threshold", i), b.SoftBudgetThreshold)
+}
+
+func validateSoftBudgetThreshold(field string, v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v >= 1 {
+		return fmt.Errorf("config: %s=%v must be in [0, 1) (0 disables, e.g. 0.8 for 80%%)", field, v)
 	}
 	return nil
 }

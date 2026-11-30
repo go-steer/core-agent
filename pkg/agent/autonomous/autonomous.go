@@ -131,6 +131,7 @@ func Run(ctx context.Context, build BuildFunc, goal string, opts ...Option) (Run
 		turnBaseCtx:   ctx,
 		a:             a,
 		cfg:           &cfg,
+		bc:            newBudgetController(agent.CallGateFrom(ctx), &cfg, a, false, false),
 		goal:          goal,
 		initialPrompt: goal,
 		doneCh:        doneCh,
@@ -250,6 +251,31 @@ type turnResult struct {
 	// turnLoop can advance to the next turn where pre-turn compaction
 	// reduces history and resumes cleanly.
 	contextBudgetCut bool
+	// wallclockCapped is set when WithMaxWallclock elapsed mid-turn (#1304).
+	wallclockCapped bool
+	// finalReportUsed records that the one granted FinalReport synthesis
+	// call ran during this turn (#1304).
+	finalReportUsed bool
+	// softNoticeBreak is set when mid-turn spend crossed the soft wrap-up
+	// threshold on an investigative tool call and its FunctionResponses
+	// committed to the session, signalling executeTurn to persist the notice
+	// as a durable user event before continuing the same outer turn (#1304).
+	softNoticeBreak bool
+	// sawConsolidatedText records whether text came from consolidated
+	// non-partial events rather than streaming partials only (#1304).
+	sawConsolidatedText bool
+	// lastModelText records the visible (non-thought) text of the last
+	// consolidated non-partial model response in this turn, overwritten on
+	// each model step so earlier narration cannot masquerade as a finished
+	// answer when the final response is empty or thought-only (#1304).
+	lastModelText string
+	// completedModelCalls counts consolidated non-refused model responses
+	// observed during this turn, so FinalReport only fires after at least
+	// one call has gathered evidence.
+	completedModelCalls int
+	// emptyStall records that stalledDetail was synthesized over empty
+	// model prose, so it does not overwrite earlier substantive FinalText.
+	emptyStall bool
 	// calls are the tool calls this turn made, as the runtime saw them
 	// rather than as the model described them. They roll up into
 	// RunResult.Calls so a synchronous delegation can hand its parent
@@ -270,14 +296,14 @@ type turnResult struct {
 // the baseline the in-turn WithMaxCost check adds this turn's spend
 // to, so the bound covers the run as a whole rather than each turn
 // independently.
-func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan string, scheduleCh <-chan coretools.ScheduleEvent, cfg *autoConfig, turnNo int, priorCostUSD float64) (out turnResult, err error) {
+func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan string, scheduleCh <-chan coretools.ScheduleEvent, cfg *autoConfig, turnNo int, priorCostUSD float64, bc *budgetController, startedAt time.Time) (out turnResult, err error) {
 	var (
-		buf       strings.Builder
-		partials  strings.Builder
-		sawFinals bool
+		textCol turnTextCollector
 		// See the in-turn cost check at the bottom of the event loop.
-		doneToolNames   = cfg.doneToolNames()
-		deferredForDone bool
+		doneToolNames    = cfg.doneToolNames()
+		finalDoneTools   = append(append([]string(nil), doneToolNames...), agent.FinishTaskToolName)
+		deferredForDone  bool
+		pendingSoftCalls int
 		// Tools the driver injected itself. They don't count towards
 		// usedTools: calling one is a control-plane gesture, not a
 		// look at the world, and a scheduled worker calls
@@ -368,11 +394,27 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 		defer sideSettler.DiscardUnbilled()
 	}
 
+	// If a granted FinalReport call exits early (provider error, timeout, or
+	// cancellation before a consolidated model event), clear inFinalReport and
+	// mark it spent so callers can fall back cleanly to partial findings (#1304).
+	defer func() {
+		if bc != nil && bc.isInFinalReport() {
+			out.finalReportUsed = true
+			bc.forbidFurtherCalls()
+		}
+	}()
+
+	if len(finalDoneTools) > 0 {
+		ctx = agent.WithDeadlineExemptTools(ctx, finalDoneTools...)
+	}
+
 	var tap usage.TurnTap
 	for ev, err := range a.Run(ctx, prompt) {
 		if err != nil {
 			out.contextBudgetCut = a.ContextBudgetCut()
-			out.text = collectedText(&buf, &partials, sawFinals)
+			out.text = textCol.text()
+			out.sawConsolidatedText = textCol.sawFinals
+			out.lastModelText = textCol.lastModelText
 			return out, err
 		}
 		if ev == nil {
@@ -403,7 +445,7 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 			default:
 				if a.OutputSchema() != nil {
 					if err := agent.ValidateOutputValue(a.OutputSchema(), ev.Output); err != nil {
-						out.text = collectedText(&buf, &partials, sawFinals)
+						out.text = textCol.text()
 						return out, fmt.Errorf("subagent %q: output_schema validation failed: %w", a.AgentName(), err)
 					}
 				}
@@ -412,15 +454,19 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 			}
 		}
 		// We are already over the cost bound and only still here to let
-		// the done tool run (see the check at the bottom of the loop).
+		// the done tool run (see evalModelStepBudget below).
 		// The moment it has, stop — otherwise the runner would issue
 		// one more model call to narrate a run that is already over.
 		if deferredForDone {
+			if out.doneSignaled {
+				out.text = textCol.text()
+				return out, nil
+			}
 			select {
 			case detail := <-doneCh:
 				out.doneSignaled = true
 				out.doneDetail = detail
-				out.text = collectedText(&buf, &partials, sawFinals)
+				out.text = textCol.text()
 				return out, nil
 			default:
 			}
@@ -456,32 +502,11 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 			internalUsage.fold(&out)
 		}
 		// Text collection follows the same discipline as
-		// agent.collectFinalText: prefer the consolidated non-partial
-		// events, because those are the ones ADK emits in BOTH streaming
-		// and non-streaming mode. Collecting only partials (as this did
-		// before) left FinalText permanently empty for a non-streaming
-		// agent, which in turn left a synchronous subagent spawn with no
-		// deliverable to return to its parent (#641). Partials are still
-		// accumulated as a fallback so a provider that emits no
-		// consolidated event can't regress to empty either.
-		if ev.Content != nil {
-			for _, p := range ev.Content.Parts {
-				if p == nil || p.Text == "" {
-					continue
-				}
-				if ev.Partial {
-					partials.WriteString(p.Text)
-					continue
-				}
-				sawFinals = true
-				if buf.Len() > 0 {
-					buf.WriteByte('\n')
-				}
-				buf.WriteString(p.Text)
-			}
-		}
+		// agent.collectFinalText: prefer consolidated non-partial events
+		// and keep FinalReport text separate from earlier narration (#641, #1304).
+		textCol.observe(ev, bc)
 
-		if !ev.Partial && (len(ev.LongRunningToolIDs) > 0 || ev.RequestedInput != nil || hasConfirmationCall(ev)) {
+		if !ev.Partial && (len(ev.LongRunningToolIDs) > 0 || ev.RequestedInput != nil || hasConfirmationCall(ev) || len(ev.Actions.RequestedToolConfirmations) > 0) {
 			out.awaitingApproval = true
 		}
 
@@ -493,6 +518,9 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 		// this mean "the last response asked for a tool" — see the
 		// requestedTools doc comment.
 		if !ev.Partial && ev.Content != nil && ev.Content.Role == genai.RoleModel {
+			if !hasRefusedText(ev) {
+				out.completedModelCalls++
+			}
 			out.requestedTools = hasFunctionCall(ev)
 			// The same events, OR-ed instead of overwritten: "did the
 			// model do any work this turn" (#731). Scanned over the
@@ -502,42 +530,19 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 			out.usedTools = out.usedTools || hasFunctionCallExcept(ev, driverTools)
 		}
 
-		// In-turn WithMaxCost enforcement (#729). The between-turn
-		// budget checks at the top of the loop only run at a turn
-		// boundary, and a single turn is an unbounded tool loop — the
-		// #144 shape spends indefinitely without ever reaching one. So
-		// check the bound where the spend actually lands: right after
-		// each committed model call. Placed at the bottom of the body
-		// so this event's text is collected first; the tripping call's
-		// output is part of what the parent receives.
-		//
-		// Breaking the range is the whole mechanism: yield returns
-		// false, agent.Run's tapped iterator returns, and its cleanup
-		// cancels the per-turn context. Deliberately NOT Interrupt() —
-		// that records an operator-interrupt audit row, and this is a
-		// budget stop, not an operator one.
-		if cfg.maxCostUSD > 0 && priorCostUSD+out.costUSD >= cfg.maxCostUSD {
-			// One exception, taken at most once: if the call that
-			// crossed the bound is the model handing back its result,
-			// breaking here would drop the answer on the floor and
-			// report a budget stop instead — the exact failure #728
-			// exists to prevent, arriving through a different door.
-			// The tool hasn't run yet (it executes after this event),
-			// so let the loop take one more step and the done signal
-			// wins below. Bounded by deferredForDone: a model that
-			// keeps emitting done calls can't extend the turn twice.
-			if !deferredForDone && callsAnyTool(ev, append(doneToolNames, agent.FinishTaskToolName)) {
-				deferredForDone = true
-				continue
-			}
-			out.costCapped = true
-			log.Printf("autonomous: turn %d stopped mid-turn: cost $%.4f reached the $%.4f max-cost bound", turnNo, priorCostUSD+out.costUSD, cfg.maxCostUSD)
+		// In-turn WithMaxCost, WithMaxWallclock, FinalReport, and soft
+		// wrap-up notice enforcement (#729, #1304). Placed at the bottom
+		// of the body so this event's text and usage are recorded first.
+		if evalModelStepBudget(ev, bc, cfg, &out, turnNo, priorCostUSD, startedAt, finalDoneTools, driverTools, &deferredForDone, &pendingSoftCalls) {
 			break
 		}
 	}
 
 	out.contextBudgetCut = a.ContextBudgetCut()
-	out.text = collectedText(&buf, &partials, sawFinals)
+	rawText := textCol.text()
+	out.text = rawText
+	out.sawConsolidatedText = textCol.sawFinals
+	out.lastModelText = textCol.lastModelText
 	if out.contextBudgetCut {
 		return out, nil
 	}
@@ -546,11 +551,13 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 	// (the defers at the top of this function cover early exits idempotently).
 	harvestDoneSignal(doneCh, &out)
 	harvestScheduleSignal(scheduleCh, &out)
-	if out.stalledDetail != "" && !out.scheduleSignaled && !out.doneSignaled {
+	if out.stalledDetail != "" && !out.scheduleSignaled && !out.doneSignaled && !out.finalReportUsed && !out.costCapped && !out.wallclockCapped && !out.softNoticeBreak {
+		out.emptyStall = strings.TrimSpace(rawText) == ""
 		out.text = out.stalledDetail
 		out.requestedTools = false
-	} else if a.SubagentMode() == agent.SubagentModeTask && !out.doneSignaled && !out.requestedTools && !out.scheduleSignaled {
+	} else if a.SubagentMode() == agent.SubagentModeTask && !out.doneSignaled && !out.requestedTools && !out.scheduleSignaled && !out.costCapped && !out.wallclockCapped && !out.finalReportUsed && !out.softNoticeBreak {
 		if !agent.Refused(out.text) && !agent.Stalled(out.text) {
+			out.emptyStall = strings.TrimSpace(rawText) == ""
 			out.text = agent.StallText(a.AgentName(), out.text)
 		}
 	}
@@ -886,7 +893,8 @@ func callsAnyTool(ev *session.Event, names []string) bool {
 
 // budgetStop reports the first configured budget the run has already
 // exhausted, or "" when it may take another turn. Evaluated at a turn
-// boundary; the in-turn half of the cost bound lives in runOneTurn.
+// boundary; the in-turn halves of WithMaxCost and WithMaxWallclock live in
+// runOneTurn and turnLoop.executeTurn.
 //
 // Shared by Run and Resume so the two drivers can't drift on which
 // caps exist or in what order they bind — they were separate copies
@@ -945,6 +953,8 @@ type autoConfig struct {
 	maxCostUSD              float64
 	maxWallclock            time.Duration
 	perTurnTimeout          time.Duration
+	finalReport             bool
+	softBudgetThreshold     float64
 	doneToolName            string
 	doneToolNameExplicit    bool
 	doneToolDescription     string
@@ -1068,8 +1078,11 @@ func WithStopOnNaturalEnd() Option {
 }
 
 // WithMaxWallclock caps the wall-clock duration of the run, measured
-// from Run entry. Checked between turns; a single rogue turn
-// can still exceed this — pair with WithPerTurnTimeout to bound that.
+// from Run entry. Enforced both between turns and mid-turn via a derived
+// deadline (distinct from parent ctx cancellation). When paired with
+// WithFinalReport(true), expiry after at least one completed model call
+// grants a short bounded synthesis window detached from the expired
+// wallclock deadline while still honoring explicit parent cancellation.
 func WithMaxWallclock(d time.Duration) Option {
 	return func(c *autoConfig) { c.maxWallclock = d }
 }
@@ -1367,9 +1380,12 @@ type RunResult struct {
 	// turn that simply stopped calling tools, which is a different
 	// thing wearing the same field — see Returned.
 	DoneDetail string
-	// Returned reports whether the run ended because the model invoked
-	// the done/return tool, as opposed to any other path that reports
-	// StopReasonCompleted.
+	// Returned reports whether the model handed back a result by invoking
+	// the done/return tool (or finish_task), as opposed to ending via
+	// WithStopOnNaturalEnd or stopping without calling a return tool.
+	// It can be true on StopReasonCompleted, on a post-return turn error
+	// (#1002), or on a budget-capped run whose WithFinalReport(true)
+	// synthesis call invoked the return tool (#1304).
 	//
 	// The distinction is the delegation's return contract (#710).
 	// WithStopOnNaturalEnd makes "the model stopped asking for tools"

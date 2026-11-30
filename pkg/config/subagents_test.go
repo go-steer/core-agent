@@ -16,6 +16,7 @@ package config
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"testing"
 )
@@ -489,5 +490,84 @@ func TestSubagents_OmittedWhenEmpty(t *testing.T) {
 	}
 	if _, present := raw["subagents"]; present {
 		t.Error("empty Subagents should be omitted from JSON, but \"subagents\" key is present")
+	}
+}
+
+func TestValidate_SoftBudgetThresholdAndFinalReport(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr bool
+	}{
+		{
+			name:   "agent threshold disabled (0)",
+			mutate: func(c *Config) { c.Agent.SoftBudgetThreshold = 0 },
+		},
+		{
+			name:   "agent threshold 0.80",
+			mutate: func(c *Config) { c.Agent.SoftBudgetThreshold = 0.80; c.Agent.FinalReport = true },
+		},
+		{
+			name:    "agent threshold negative",
+			mutate:  func(c *Config) { c.Agent.SoftBudgetThreshold = -0.1 },
+			wantErr: true,
+		},
+		{
+			name:    "agent threshold 1.0",
+			mutate:  func(c *Config) { c.Agent.SoftBudgetThreshold = 1.0 },
+			wantErr: true,
+		},
+		{
+			name:    "agent threshold > 1",
+			mutate:  func(c *Config) { c.Agent.SoftBudgetThreshold = 1.2 },
+			wantErr: true,
+		},
+		{
+			name:    "agent threshold NaN",
+			mutate:  func(c *Config) { c.Agent.SoftBudgetThreshold = math.NaN() },
+			wantErr: true,
+		},
+		{
+			name:    "agent threshold Inf",
+			mutate:  func(c *Config) { c.Agent.SoftBudgetThreshold = math.Inf(1) },
+			wantErr: true,
+		},
+		{
+			name: "subagent budget final_report and soft_budget_threshold valid",
+			mutate: func(c *Config) {
+				c.Subagents = []SubagentSpec{{
+					Name: "worker",
+					Budgets: &SubagentBudgets{
+						MaxCostUSD:          1.0,
+						FinalReport:         true,
+						SoftBudgetThreshold: 0.75,
+					},
+				}}
+			},
+		},
+		{
+			name: "subagent budget soft_budget_threshold invalid",
+			mutate: func(c *Config) {
+				c.Subagents = []SubagentSpec{{
+					Name: "worker",
+					Budgets: &SubagentBudgets{
+						SoftBudgetThreshold: 1.0,
+					},
+				}}
+			},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := DefaultConfig()
+			tc.mutate(cfg)
+			err := cfg.Validate()
+			if (err != nil) != tc.wantErr {
+				t.Errorf("Validate() err = %v, wantErr=%v", err, tc.wantErr)
+			}
+		})
 	}
 }

@@ -484,6 +484,9 @@ func mergeFacadeAgentConfig(dst, src *config.AgentConfig) {
 	if src.FinalReport {
 		dst.FinalReport = true
 	}
+	if src.SoftBudgetThreshold != 0 {
+		dst.SoftBudgetThreshold = src.SoftBudgetThreshold
+	}
 }
 
 func mergeFacadeToolsConfig(dst, src *config.Config) {
@@ -937,7 +940,7 @@ func buildSingleFacadeSubagent(
 		if spec.Budgets.MaxWallclockSeconds > 0 {
 			budgets.MaxWallclock = time.Duration(spec.Budgets.MaxWallclockSeconds) * time.Second
 		}
-		budgets.FinalReport = loadedCfg.Agent.FinalReport
+		budgets.FinalReport = loadedCfg.Agent.FinalReport || spec.Budgets.FinalReport
 	}
 
 	returnContract := SubagentReturnContract("")

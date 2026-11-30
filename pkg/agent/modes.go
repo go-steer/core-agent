@@ -27,6 +27,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	adkagent "google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -218,7 +219,7 @@ func NewTaskAgent(cfg TaskAgentConfig) (adkagent.Agent, error) {
 		DisallowTransferToParent: true,
 		DisallowTransferToPeers:  true,
 		BeforeModelCallbacks:     gated(cfg.Name, cfg.OutputSchema, true, cfg.BeforeModelCallbacks),
-		BeforeToolCallbacks:      finishTaskToolCallbacks(cfg.OutputSchema),
+		BeforeToolCallbacks:      append([]llmagent.BeforeToolCallback{cancelBeforeToolCallback}, finishTaskToolCallbacks(cfg.OutputSchema)...),
 		AfterModelCallbacks:      cfg.AfterModelCallbacks,
 	})
 }
@@ -465,17 +466,17 @@ func RefuseOnGate(agentName string, taskMode bool, payload RefusalPayload) llmag
 		if gate == nil {
 			return nil, nil
 		}
-		err := gate.Allow(agentName)
+		err := callGateAllow(gate, ctx, agentName)
 		if err == nil {
 			return nil, nil
 		}
 		reason := err.Error()
 
+		if callGateAllowFinalReport(gate, ctx, agentName) {
+			callGatePrepareFinalReport(gate, ctx, agentName, taskMode, req, reason)
+			return nil, nil
+		}
 		if taskMode {
-			if frg, ok := gate.(FinalReportGate); ok && frg.AllowFinalReport(agentName) {
-				stripToFinalReport(req, reason)
-				return nil, nil
-			}
 			if args := payload(agentName, reason); args != nil {
 				return &adkmodel.LLMResponse{
 					Content: &genai.Content{
@@ -486,9 +487,6 @@ func RefuseOnGate(agentName string, taskMode bool, payload RefusalPayload) llmag
 					FinishReason: genai.FinishReasonStop,
 				}, nil
 			}
-		} else if frg, ok := gate.(FinalReportGate); ok && frg.AllowFinalReport(agentName) {
-			stripToChatFinalReport(req, reason)
-			return nil, nil
 		}
 
 		return &adkmodel.LLMResponse{
@@ -497,6 +495,51 @@ func RefuseOnGate(agentName string, taskMode bool, payload RefusalPayload) llmag
 			FinishReason: genai.FinishReasonStop,
 		}, nil
 	}
+}
+
+func callGateAllow(gate CallGate, ctx adkagent.Context, agentName string) error {
+	if gate == nil {
+		return nil
+	}
+	if ctx != nil {
+		if cg, ok := gate.(ContextCallGate); ok {
+			return cg.AllowContext(ctx)
+		}
+	}
+	return gate.Allow(agentName)
+}
+
+func callGateAllowFinalReport(gate CallGate, ctx adkagent.Context, agentName string) bool {
+	if gate == nil {
+		return false
+	}
+	if ctx != nil {
+		if cg, ok := gate.(ContextCallGate); ok {
+			return cg.AllowFinalReportContext(ctx)
+		}
+	}
+	if frg, ok := gate.(FinalReportGate); ok {
+		return frg.AllowFinalReport(agentName)
+	}
+	return false
+}
+
+func callGatePrepareFinalReport(gate CallGate, ctx adkagent.Context, agentName string, taskMode bool, req *adkmodel.LLMRequest, reason string) {
+	if ctx != nil {
+		if cg, ok := gate.(ContextCallGate); ok {
+			cg.PrepareFinalReportContext(ctx, taskMode, req, reason)
+			return
+		}
+	}
+	if prep, ok := gate.(FinalReportPreparer); ok {
+		prep.PrepareFinalReport(agentName, taskMode, req, reason)
+		return
+	}
+	if taskMode {
+		stripToFinalReport(req, reason)
+		return
+	}
+	stripToChatFinalReport(req, reason)
 }
 
 func gated(agentName string, schema *genai.Schema, taskMode bool, caller []llmagent.BeforeModelCallback) []llmagent.BeforeModelCallback {
@@ -531,27 +574,80 @@ type FinalReportGate interface {
 	AllowFinalReport(agentName string) bool
 }
 
+// FinalReportPreparer is an optional extension of FinalReportGate that
+// customizes how a granted final-report LLMRequest is prepared (for example
+// keeping return_result / report_done dispatchable on an autonomous run while
+// withdrawing exploratory tools, #1304).
+type FinalReportPreparer interface {
+	FinalReportGate
+	PrepareFinalReport(agentName string, taskMode bool, req *adkmodel.LLMRequest, reason string)
+}
+
+// ContextCallGate is an optional extension of CallGate for gates that scope
+// enforcement to a specific ADK invocation context (such as both AgentName
+// and SessionID, preventing a parent run's gate from leaking into a nested
+// subagent that shares the same name in a derived session, #1304).
+// RefuseOnGate prefers ContextCallGate when implemented.
+type ContextCallGate interface {
+	CallGate
+	AllowContext(ctx adkagent.Context) error
+	AllowFinalReportContext(ctx adkagent.Context) bool
+	PrepareFinalReportContext(ctx adkagent.Context, taskMode bool, req *adkmodel.LLMRequest, reason string)
+}
+
 type turnStepGate struct {
-	parent     CallGate
-	targetName string
-	maxSteps   int
-	allowFinal bool
-	mu         sync.Mutex
-	steps      int
-	granted    bool
+	parent              CallGate
+	targetName          string
+	targetSessionID     string
+	maxSteps            int
+	allowFinal          bool
+	mu                  sync.Mutex
+	steps               int
+	granted             bool
+	lastRefusedByParent bool
+}
+
+var _ ContextCallGate = (*turnStepGate)(nil)
+
+func (g *turnStepGate) matches(ctx adkagent.Context, agentName string) bool {
+	if ctx != nil && g.targetSessionID != "" && ctx.SessionID() != "" && ctx.SessionID() != g.targetSessionID {
+		return false
+	}
+	if g.targetName != "" && agentName != "" && agentName != g.targetName {
+		return false
+	}
+	return true
 }
 
 func (g *turnStepGate) Allow(agentName string) error {
+	return g.allow(nil, agentName)
+}
+
+func (g *turnStepGate) AllowContext(ctx adkagent.Context) error {
+	name := ""
+	if ctx != nil {
+		name = ctx.AgentName()
+	}
+	return g.allow(ctx, name)
+}
+
+func (g *turnStepGate) allow(ctx adkagent.Context, agentName string) error {
 	if g.parent != nil {
-		if err := g.parent.Allow(agentName); err != nil {
+		if err := callGateAllow(g.parent, ctx, agentName); err != nil {
+			if g.matches(ctx, agentName) {
+				g.mu.Lock()
+				g.lastRefusedByParent = true
+				g.mu.Unlock()
+			}
 			return err
 		}
 	}
-	if g.targetName != "" && agentName != g.targetName {
+	if !g.matches(ctx, agentName) {
 		return nil
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.lastRefusedByParent = false
 	g.steps++
 	if g.steps > g.maxSteps {
 		return fmt.Errorf("max_steps limit of %d", g.maxSteps)
@@ -560,13 +656,26 @@ func (g *turnStepGate) Allow(agentName string) error {
 }
 
 func (g *turnStepGate) AllowFinalReport(agentName string) bool {
-	if g.targetName != "" && agentName != g.targetName {
-		if frg, ok := g.parent.(FinalReportGate); ok {
-			return frg.AllowFinalReport(agentName)
-		}
-		return false
+	return g.allowFinalReport(nil, agentName)
+}
+
+func (g *turnStepGate) AllowFinalReportContext(ctx adkagent.Context) bool {
+	name := ""
+	if ctx != nil {
+		name = ctx.AgentName()
+	}
+	return g.allowFinalReport(ctx, name)
+}
+
+func (g *turnStepGate) allowFinalReport(ctx adkagent.Context, agentName string) bool {
+	if !g.matches(ctx, agentName) {
+		return callGateAllowFinalReport(g.parent, ctx, agentName)
 	}
 	g.mu.Lock()
+	if g.lastRefusedByParent {
+		g.mu.Unlock()
+		return callGateAllowFinalReport(g.parent, ctx, agentName)
+	}
 	if g.steps > g.maxSteps {
 		if g.allowFinal && !g.granted {
 			g.granted = true
@@ -577,21 +686,49 @@ func (g *turnStepGate) AllowFinalReport(agentName string) bool {
 		return false
 	}
 	g.mu.Unlock()
-	if frg, ok := g.parent.(FinalReportGate); ok {
-		return frg.AllowFinalReport(agentName)
-	}
-	return false
+	return callGateAllowFinalReport(g.parent, ctx, agentName)
 }
 
-func withTurnStepGate(ctx context.Context, agentName string, maxSteps int, finalReport bool) context.Context {
+func (g *turnStepGate) PrepareFinalReport(agentName string, taskMode bool, req *adkmodel.LLMRequest, reason string) {
+	g.prepareFinalReport(nil, agentName, taskMode, req, reason)
+}
+
+func (g *turnStepGate) PrepareFinalReportContext(ctx adkagent.Context, taskMode bool, req *adkmodel.LLMRequest, reason string) {
+	name := ""
+	if ctx != nil {
+		name = ctx.AgentName()
+	}
+	g.prepareFinalReport(ctx, name, taskMode, req, reason)
+}
+
+func (g *turnStepGate) prepareFinalReport(ctx adkagent.Context, agentName string, taskMode bool, req *adkmodel.LLMRequest, reason string) {
+	delegate := !g.matches(ctx, agentName)
+	if !delegate {
+		g.mu.Lock()
+		delegate = g.lastRefusedByParent || g.steps <= g.maxSteps
+		g.mu.Unlock()
+	}
+	if delegate {
+		callGatePrepareFinalReport(g.parent, ctx, agentName, taskMode, req, reason)
+		return
+	}
+	if taskMode {
+		stripToFinalReport(req, reason)
+		return
+	}
+	stripToChatFinalReport(req, reason)
+}
+
+func withTurnStepGate(ctx context.Context, agentName, sessionID string, maxSteps int, finalReport bool) context.Context {
 	if maxSteps <= 0 {
 		return ctx
 	}
 	return WithCallGate(ctx, &turnStepGate{
-		parent:     CallGateFrom(ctx),
-		targetName: agentName,
-		maxSteps:   maxSteps,
-		allowFinal: finalReport,
+		parent:          CallGateFrom(ctx),
+		targetName:      agentName,
+		targetSessionID: sessionID,
+		maxSteps:        maxSteps,
+		allowFinal:      finalReport,
 	})
 }
 
@@ -609,45 +746,90 @@ func withTurnStepGate(ctx context.Context, agentName string, maxSteps int, final
 //     never reaches the wire) keeps only what the call may still use,
 //     so a call to a withdrawn tool comes back as an error result and
 //     nothing runs;
-//   - in Chat mode the call also sets function calling to NONE (Anthropic
-//     tool_choice "none"), which lies outside the bound prefix.
-//
-//   - in Task mode the call sets function calling to VALIDATED with
-//     finish_task as the only allowed name. Gemini constrains the call to
-//     it, OpenAI Responses sends it as allowed_tools, and core-models
+//   - in Chat mode with no allowed return tool, the call also sets
+//     function calling to NONE (Anthropic tool_choice "none"), which
+//     lies outside the bound prefix;
+//   - when completion tools (such as finish_task or return_result) remain
+//     allowed, the call sets function calling to VALIDATED with the
+//     declared subset of allowed names. Gemini constrains the call to
+//     them, OpenAI Responses sends them as allowed_tools, and core-models
 //     sends Anthropic no tool_choice at all. ANY with one allowed name
 //     would be a forced tool_choice, which Claude 5.5 and thinking
 //     requests refuse.
 
-func stripToChatFinalReport(req *adkmodel.LLMRequest, reason string) {
+// StripRequestForFinalReport withdraws all tools from req except those listed
+// in allowedTools without altering req.Config.Tools declarations (preserving
+// signed thinking-block prefixes such as Claude 5.5, #1623).
+//
+// Dispatch (req.Tools) keeps only entries whose names appear in allowedTools
+// (nil when none match). When allowedTools is empty, FunctionCallingConfig is
+// set to NONE (if req declares any tools); when allowedTools is non-empty and
+// at least one allowed tool is declared in req.Config.Tools,
+// FunctionCallingConfig is set to VALIDATED with those declared names. If
+// nudge is non-empty, it is appended to req.Contents as a user-role message.
+func StripRequestForFinalReport(req *adkmodel.LLMRequest, allowedTools []string, nudge string) {
 	if req == nil {
 		return
 	}
-	req.Tools = nil
-	setFunctionCalling(req, &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone})
-	nudge := fmt.Sprintf(ChatFinalReportInstruction, reason)
-	req.Contents = append(req.Contents, genai.NewContentFromText(nudge, genai.RoleUser))
+	if len(allowedTools) == 0 {
+		req.Tools = nil
+		setFunctionCalling(req, &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone})
+	} else {
+		allowSet := make(map[string]struct{}, len(allowedTools))
+		for _, name := range allowedTools {
+			if name != "" {
+				allowSet[name] = struct{}{}
+			}
+		}
+		if req.Tools != nil {
+			kept := make(map[string]any, len(allowSet))
+			for name, t := range req.Tools {
+				if _, ok := allowSet[name]; ok {
+					kept[name] = t
+				}
+			}
+			if len(kept) == 0 {
+				req.Tools = nil
+			} else {
+				req.Tools = kept
+			}
+		}
+		var declaredAllowed []string
+		seen := make(map[string]struct{}, len(allowSet))
+		for _, name := range declaredFunctionNames(req) {
+			if _, ok := allowSet[name]; !ok {
+				continue
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			seen[name] = struct{}{}
+			declaredAllowed = append(declaredAllowed, name)
+		}
+		if len(declaredAllowed) > 0 {
+			setFunctionCalling(req, &genai.FunctionCallingConfig{
+				Mode:                 genai.FunctionCallingConfigModeValidated,
+				AllowedFunctionNames: declaredAllowed,
+			})
+		} else if req.Config != nil && req.Config.ToolConfig != nil && req.Config.ToolConfig.FunctionCallingConfig != nil {
+			// Clear any pre-existing FunctionCallingConfig (such as ANY) so a
+			// disallowed tool can never be forced when none of allowedTools
+			// are declared; leave an unset ToolConfig nil so undeclared names
+			// are never sent on Gemini.
+			setFunctionCalling(req, &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone})
+		}
+	}
+	if nudge != "" {
+		req.Contents = append(slices.Clone(req.Contents), genai.NewContentFromText(nudge, genai.RoleUser))
+	}
+}
+
+func stripToChatFinalReport(req *adkmodel.LLMRequest, reason string) {
+	StripRequestForFinalReport(req, nil, fmt.Sprintf(ChatFinalReportInstruction, reason))
 }
 
 func stripToFinalReport(req *adkmodel.LLMRequest, reason string) {
-	if req == nil {
-		return
-	}
-	if req.Tools != nil {
-		if ft, ok := req.Tools[FinishTaskToolName]; ok {
-			req.Tools = map[string]any{FinishTaskToolName: ft}
-		} else {
-			req.Tools = nil
-		}
-	}
-	if slices.Contains(declaredFunctionNames(req), FinishTaskToolName) {
-		setFunctionCalling(req, &genai.FunctionCallingConfig{
-			Mode:                 genai.FunctionCallingConfigModeValidated,
-			AllowedFunctionNames: []string{FinishTaskToolName},
-		})
-	}
-	nudge := fmt.Sprintf(FinalReportInstruction, reason)
-	req.Contents = append(req.Contents, genai.NewContentFromText(nudge, genai.RoleUser))
+	StripRequestForFinalReport(req, []string{FinishTaskToolName}, fmt.Sprintf(FinalReportInstruction, reason))
 }
 
 // setFunctionCalling sets fcc on a request that declares tools, copying
@@ -738,6 +920,7 @@ func buildInnerLLMAgent(o *options, model adkmodel.LLM, instructionProvider llma
 		Tools:               o.tools,
 		Toolsets:            toolsets,
 		OutputSchema:        o.outputSchema,
+		BeforeToolCallbacks: []llmagent.BeforeToolCallback{cancelBeforeToolCallback},
 		AfterModelCallbacks: o.afterModelCallbacks,
 	}
 	switch o.subagentMode {
@@ -746,7 +929,7 @@ func buildInnerLLMAgent(o *options, model adkmodel.LLM, instructionProvider llma
 		cfg.DisallowTransferToParent = true
 		cfg.DisallowTransferToPeers = true
 		cfg.BeforeModelCallbacks = gated(o.name, o.outputSchema, true, o.beforeModelCallbacks)
-		cfg.BeforeToolCallbacks = finishTaskToolCallbacks(o.outputSchema)
+		cfg.BeforeToolCallbacks = append(cfg.BeforeToolCallbacks, finishTaskToolCallbacks(o.outputSchema)...)
 		if o.outputSchema == nil && len(o.afterModelCallbacks) == 0 {
 			cfg.AfterModelCallbacks = []llmagent.AfterModelCallback{FinishOnStall(o.name, nil)}
 		}
@@ -1056,6 +1239,84 @@ func checkOutputSchema(s *genai.Schema, path string) error {
 		}
 	}
 	return nil
+}
+
+type turnStoppedKey struct{}
+
+func withTurnStopped(ctx context.Context, flag *atomic.Bool) context.Context {
+	if ctx == nil || flag == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, turnStoppedKey{}, flag)
+}
+
+func isTurnStopped(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	flag, ok := ctx.Value(turnStoppedKey{}).(*atomic.Bool)
+	return ok && flag != nil && flag.Load()
+}
+
+type deadlineExemptToolsKey struct{}
+
+// WithDeadlineExemptTools marks the named completion tools as exempt from
+// cancelBeforeToolCallback's DeadlineExceeded guard (while still refusing
+// when the consumer explicitly stopped the iterator or cancelled ctx with
+// context.Canceled). Used by pkg/agent/autonomous so MaxWallclock-deferred
+// return_result/finish_task calls can still bank DoneDetail without allowing
+// ordinary exploratory or mutating tools to dispatch past a deadline (#1304).
+func WithDeadlineExemptTools(ctx context.Context, names ...string) context.Context {
+	if ctx == nil || len(names) == 0 {
+		return ctx
+	}
+	set := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		if n != "" {
+			set[n] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, deadlineExemptToolsKey{}, set)
+}
+
+func isDeadlineExemptTool(ctx context.Context, t tool.Tool) bool {
+	if ctx == nil || t == nil {
+		return false
+	}
+	set, _ := ctx.Value(deadlineExemptToolsKey{}).(map[string]struct{})
+	_, ok := set[t.Name()]
+	return ok
+}
+
+// cancelBeforeToolCallback refuses to dispatch a tool handler once the turn
+// context is dead or the consumer has stopped the Run iterator. ADK's
+// workflow scheduler closes both ctx.Done() and eventItem.processed when a
+// consumer breaks out of Runner.Run (for example on a mid-turn MaxCost or
+// MaxWallclock exploratory-tool cutoff), so a random select pick on
+// <-processed can otherwise enter handleFunctionCalls with a dead context
+// and invoke a non-ctx-checking tool handler. Only tools explicitly marked
+// via WithDeadlineExemptTools (return_result/finish_task) may proceed on
+// bare DeadlineExceeded when the consumer did not stop the iterator (#1304).
+func cancelBeforeToolCallback(ctx adkagent.Context, t tool.Tool, _ map[string]any) (map[string]any, error) {
+	if ctx == nil {
+		return nil, nil
+	}
+	if isTurnStopped(ctx) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && isDeadlineExemptTool(ctx, t) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return nil, nil
 }
 
 func finishTaskToolCallbacks(schema *genai.Schema) []llmagent.BeforeToolCallback {

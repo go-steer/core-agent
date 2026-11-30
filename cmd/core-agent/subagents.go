@@ -120,7 +120,9 @@ type sessionBackgroundRecipe struct {
 	// because a per-session manager is built from this recipe and would
 	// otherwise silently fall back to the default instead of honoring
 	// the operator's setting (#653).
-	parallelWrites string
+	parallelWrites      string
+	finalReport         bool
+	softBudgetThreshold float64
 	// spawnToolNames are the DAEMON-bound spawn tools baked into the
 	// shared builtin list. They must be stripped from every session's
 	// surface and replaced with session-bound ones, or the session's
@@ -309,6 +311,8 @@ func (r sessionBackgroundRecipe) factory() compose.SessionBackgroundFactory {
 			background.WithSpawnPricingCheck(r.spawnPricing),
 			background.WithSyncWaitTimeout(r.syncWait),
 			background.WithParallelWritePolicy(r.parallelWrites),
+			background.WithFinalReport(r.finalReport),
+			background.WithSoftBudgetNotice(r.softBudgetThreshold),
 		)
 		if err != nil {
 			return compose.SessionSubagents{}, err
@@ -762,7 +766,7 @@ func assembleSubagent(spec config.SubagentSpec, finalReport bool, thinkingLevel 
 	}
 	if spec.Budgets != nil {
 		b := syncBudgets(spec.Budgets)
-		b.FinalReport = finalReport
+		b.FinalReport = finalReport || b.FinalReport
 		opts = append(opts, agent.WithSubagentBudgets(b))
 	}
 	return agent.New(llm, opts...)
@@ -857,6 +861,7 @@ func syncBudgets(b *config.SubagentBudgets) agent.SubagentBudgets {
 		MaxTurns:     b.MaxTurns,
 		MaxCostUSD:   b.MaxCostUSD,
 		MaxWallclock: time.Duration(b.MaxWallclockSeconds) * time.Second,
+		FinalReport:  b.FinalReport,
 	}
 }
 
@@ -865,9 +870,11 @@ func asyncBudgets(b *config.SubagentBudgets) background.Budgets {
 		return background.Budgets{}
 	}
 	return background.Budgets{
-		MaxTurns:     b.MaxTurns,
-		MaxCost:      b.MaxCostUSD,
-		MaxWallclock: time.Duration(b.MaxWallclockSeconds) * time.Second,
+		MaxTurns:            b.MaxTurns,
+		MaxCost:             b.MaxCostUSD,
+		MaxWallclock:        time.Duration(b.MaxWallclockSeconds) * time.Second,
+		FinalReport:         b.FinalReport,
+		SoftBudgetThreshold: b.SoftBudgetThreshold,
 	}
 }
 

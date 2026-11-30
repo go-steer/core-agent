@@ -83,10 +83,12 @@ This is what `pkg/agent/background` uses for a bounded delegation; see [Subagent
 | `WithMaxTurns(n)` | Number of `agent.Run` invocations. Default 50. |
 | `WithMaxTokens(in, out)` | Cumulative input / output token totals across all turns. |
 | `WithMaxCost(usd)` | Cumulative dollar cost. Requires `WithPricing`, `WithTracker`, or `WithSideTracker`. |
-| `WithMaxWallclock(d)` | Total wall-clock duration. |
+| `WithMaxWallclock(d)` | Total wall-clock duration (enforced between turns and mid-turn). |
 | `WithPerTurnTimeout(d)` | Per-turn `context.WithTimeout`; one rogue turn can't stall the run. |
+| `WithFinalReport(enabled)` | Grants one tool-withdrawn final synthesis call when a budget cap fires after work has started. |
+| `WithSoftBudgetNotice(threshold)` | Injects one wrap-up notice at `threshold` of `WithMaxCost` (e.g. `0.80`) or within the final 2 turns of `WithMaxTurns`. |
 
-Budgets are evaluated between turns, with one exception: `WithMaxCost` is also checked **inside** a turn, after each model call. A single turn is an unbounded tool loop, so a between-turn-only spend cap sits idle through exactly the runaway it exists to stop. When the bound is crossed mid-turn the driver stops draining the turn, and the run ends with `max_cost_exceeded` carrying whatever text the model had produced up to that point. Every other cap is still evaluated at a turn boundary: a turn already in flight when one of those fires runs to completion (or to per-turn timeout) before the driver stops.
+Budgets are evaluated between turns, and `WithMaxCost` and `WithMaxWallclock` are also enforced **inside** a turn. A single turn is an unbounded tool loop, so between-turn-only caps sit idle through the runaway they exist to stop. Without `WithFinalReport(true)`, crossing the bound mid-turn stops draining the turn and ends the run with `max_cost_exceeded` or `wallclock_exceeded` carrying whatever text the model had produced up to that point. With `WithFinalReport(true)`, hitting any budget cap after work has started grants one tool-withdrawn synthesis call (with only the return/done tool or `finish_task` callable, and a short detached window on wall-clock expiry) while keeping the honest budget stop reason. Pair it with `WithSoftBudgetNotice(autonomous.DefaultSoftBudgetThreshold)` to nudge long-running workers to wrap up cleanly around 80% spend or in their final two turns without softening the 100% hard ceiling.
 
 ### Surviving the context wall on long runs
 

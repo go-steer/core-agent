@@ -36,6 +36,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/agent/background"
 	"github.com/go-steer/core-agent/v3/pkg/attach"
+	"github.com/go-steer/core-agent/v3/pkg/compose"
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 	"github.com/go-steer/core-agent/v3/pkg/mcp"
@@ -1868,5 +1869,81 @@ func TestBuildDeclaredSubagents_RouterDescriptionNotInjectedIntoChildPrompt(t *t
 				}
 			}
 		})
+	}
+}
+
+func TestSubagentBudgets_PropagateFinalReportAndSoftThreshold(t *testing.T) {
+	t.Parallel()
+	sb := &config.SubagentBudgets{
+		MaxTurns:            8,
+		MaxCostUSD:          1.5,
+		MaxWallclockSeconds: 60,
+		FinalReport:         true,
+		SoftBudgetThreshold: 0.75,
+	}
+	syncB := syncBudgets(sb)
+	if !syncB.FinalReport || syncB.MaxTurns != 8 || syncB.MaxCostUSD != 1.5 {
+		t.Errorf("syncBudgets = %+v", syncB)
+	}
+	asyncB := asyncBudgets(sb)
+	if !asyncB.FinalReport || asyncB.SoftBudgetThreshold != 0.75 || asyncB.MaxTurns != 8 {
+		t.Errorf("asyncBudgets = %+v", asyncB)
+	}
+
+	// Per-session background recipe must carry finalReport and softBudgetThreshold
+	// onto each session's background.Manager and execute FinalReport on MaxTurns.
+	childLLM := &subagentIdentityCaptureLLM{
+		name: "capture",
+		reply: func(call int, _ *adkmodel.LLMRequest) *genai.Content {
+			if call == 1 {
+				return genai.NewContentFromText("turn 1", genai.RoleModel)
+			}
+			return &genai.Content{
+				Role:  genai.RoleModel,
+				Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "return_result", Args: map[string]any{"result": "session final report"}}}},
+			}
+		},
+	}
+	recipe := sessionBackgroundRecipe{
+		provider:            captureLLMProvider{llm: childLLM},
+		allowAdhoc:          true,
+		finalReport:         true,
+		softBudgetThreshold: 0.80,
+		spawnToolNames:      map[string]struct{}{},
+		live:                newSessionManagerSet(),
+	}
+	ss, err := recipe.factory()(compose.SessionScope{
+		SessionID: "sess-1",
+		ModelName: "capture",
+	})
+	if err != nil {
+		t.Fatalf("recipe.factory: %v", err)
+	}
+	defer ss.Close()
+	mgr := ss.Manager.(*background.Manager)
+	parentLLM, err := mock.NewEcho().Model(context.Background(), "echo")
+	if err != nil {
+		t.Fatalf("echo model: %v", err)
+	}
+	if _, err := agent.New(parentLLM, agent.WithBackgroundManager(mgr)); err != nil {
+		t.Fatalf("parent agent.New: %v", err)
+	}
+	h, err := mgr.Spawn(context.Background(), "", background.Spec{
+		Name:         "worker",
+		SystemPrompt: "watch",
+		Goal:         "check status",
+		Mode:         background.ModeStanding,
+		Budgets:      background.Budgets{MaxTurns: 1},
+	})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	select {
+	case <-h.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for subagent")
+	}
+	if got := h.LastReport(); got != "session final report" {
+		t.Errorf("LastReport() = %q, want %q", got, "session final report")
 	}
 }

@@ -1113,6 +1113,8 @@ func (s *runState) wireBackgroundSubagentTools() int {
 		background.WithSpawnPricingCheck(spawnPricingCheck),
 		background.WithSyncWaitTimeout(syncWait),
 		background.WithParallelWritePolicy(s.cfg.Safety.ParallelSubagentWrites),
+		background.WithFinalReport(s.cfg.Agent.FinalReport),
+		background.WithSoftBudgetNotice(s.cfg.Agent.SoftBudgetThreshold),
 	)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "core-agent: background agents: %v\n", err)
@@ -1127,14 +1129,16 @@ func (s *runState) wireBackgroundSubagentTools() int {
 	spawnTools := background.NewSpawnTools(bgMgr)
 	s.builtinTools = append(s.builtinTools, spawnTools...)
 	s.bgRecipe = sessionBackgroundRecipe{
-		provider:       s.provider,
-		smallModelID:   bgSmallModel,
-		spawnPricing:   spawnPricingCheck,
-		allowAdhoc:     allowAdhoc,
-		syncWait:       syncWait,
-		parallelWrites: s.cfg.Safety.ParallelSubagentWrites,
-		spawnToolNames: make(map[string]struct{}, len(spawnTools)),
-		live:           newSessionManagerSet(),
+		provider:            s.provider,
+		smallModelID:        bgSmallModel,
+		spawnPricing:        spawnPricingCheck,
+		allowAdhoc:          allowAdhoc,
+		syncWait:            syncWait,
+		parallelWrites:      s.cfg.Safety.ParallelSubagentWrites,
+		finalReport:         s.cfg.Agent.FinalReport,
+		softBudgetThreshold: s.cfg.Agent.SoftBudgetThreshold,
+		spawnToolNames:      make(map[string]struct{}, len(spawnTools)),
+		live:                newSessionManagerSet(),
 	}
 	s.addCleanup(func() {
 		s.bgRecipe.live.closeAll()

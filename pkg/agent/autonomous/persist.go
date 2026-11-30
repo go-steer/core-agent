@@ -66,6 +66,23 @@ type checkpointPayload struct {
 	AwaitingApproval       bool      `json:"awaiting_approval,omitempty"`
 	Returned               bool      `json:"returned,omitempty"`
 	ConsecutiveContextCuts int       `json:"consecutive_context_cuts,omitempty"`
+	SoftNoticeEmitted      bool      `json:"soft_notice_emitted,omitempty"`
+	HadModelWork           bool      `json:"had_model_work"`
+	FinalReportUsed        bool      `json:"final_report_used,omitempty"`
+	// hasHadModelWork distinguishes a checkpoint written by a version that
+	// records HadModelWork explicitly from a pre-v3.3 legacy checkpoint.
+	hasHadModelWork bool
+}
+
+// resolvedHadModelWork reports whether this checkpoint represents a run with
+// at least one completed model call. Checkpoints carrying the explicit
+// had_model_work field use it verbatim (so a failed first turn with Turn=1
+// stays false); pre-v3.3 checkpoints fall back to observed output/usage.
+func (p checkpointPayload) resolvedHadModelWork() bool {
+	if p.hasHadModelWork {
+		return p.HadModelWork
+	}
+	return p.InputTokens > 0 || p.OutputTokens > 0 || p.DoneDetail != ""
 }
 
 // toMap projects the typed payload into the untyped map[string]any
@@ -96,6 +113,13 @@ func (p checkpointPayload) toMap() map[string]any {
 	}
 	if p.ConsecutiveContextCuts > 0 {
 		m["consecutive_context_cuts"] = p.ConsecutiveContextCuts
+	}
+	if p.SoftNoticeEmitted {
+		m["soft_notice_emitted"] = true
+	}
+	m["had_model_work"] = p.HadModelWork
+	if p.FinalReportUsed {
+		m["final_report_used"] = true
 	}
 	return m
 }
@@ -151,6 +175,7 @@ func checkpointFromMap(m map[string]any) checkpointPayload {
 		}
 		return time.Time{}
 	}
+	_, hasHadModelWork := m["had_model_work"]
 	return checkpointPayload{
 		Turn:                   getInt("turn"),
 		InputTokens:            getInt("input_tokens"),
@@ -166,6 +191,10 @@ func checkpointFromMap(m map[string]any) checkpointPayload {
 		AwaitingApproval:       getBool("awaiting_approval"),
 		Returned:               getBool("returned"),
 		ConsecutiveContextCuts: getInt("consecutive_context_cuts"),
+		SoftNoticeEmitted:      getBool("soft_notice_emitted"),
+		HadModelWork:           getBool("had_model_work"),
+		FinalReportUsed:        getBool("final_report_used"),
+		hasHadModelWork:        hasHadModelWork,
 	}
 }
 

@@ -182,6 +182,7 @@ func Resume(ctx context.Context, build ResumeBuildFunc, ref SessionRef, opts ...
 		turnBaseCtx:   leaseCtx,
 		a:             a,
 		cfg:           &cfg,
+		bc:            newBudgetController(agent.CallGateFrom(ctx), &cfg, a, latest.SoftNoticeEmitted, latest.FinalReportUsed),
 		goal:          latest.Goal,
 		initialPrompt: prompt,
 		doneCh:        doneCh,
@@ -201,6 +202,9 @@ func Resume(ctx context.Context, build ResumeBuildFunc, ref SessionRef, opts ...
 		// would let the first idle turn after the restart overwrite it,
 		// which is #731 with an extra step.
 		haveSubstantive:        latest.FinalTextSubstantive,
+		hadWork:                latest.resolvedHadModelWork(),
+		finalReportUsed:        latest.FinalReportUsed,
+		softNoticeEmitted:      latest.SoftNoticeEmitted,
 		consecutiveContextCuts: restoredContextCuts,
 		lock:                   lock,
 	}

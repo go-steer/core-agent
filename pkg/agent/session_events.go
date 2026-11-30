@@ -299,7 +299,7 @@ func (a *Agent) prepareRunWithContentsContext(
 	sessionID string,
 ) (context.Context, func()) {
 	runCtx = withCostPreflight(runCtx, preflight)
-	runCtx = withTurnStepGate(runCtx, a.agentName, a.maxSteps, a.finalReport)
+	runCtx = withTurnStepGate(runCtx, a.agentName, sessionID, a.maxSteps, a.finalReport)
 	return withSubagentSessionEvents(runCtx, "", a.appName, a.userID, sessionID)
 }
 

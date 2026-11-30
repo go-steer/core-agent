@@ -94,19 +94,8 @@ func newReportAlertTool(mgr *Manager, from string, onReport func(text string)) t
 // reading a report list it had no way to know was truncated — the one
 // reader that could have asked a subagent to say it again.
 func (m *Manager) PrependPendingAlerts(prompt string) string {
-	var pending []Alert
-drain:
-	for {
-		select {
-		case a := <-m.alerts:
-			pending = append(pending, a)
-		default:
-			break drain
-		}
-	}
-	// Read the counter AFTER the drain: an eviction concurrent with it
-	// is better reported one turn late than not at all.
-	if dropped := m.takeDroppedAlerts(); dropped > 0 {
+	pending, dropped := m.drainPendingAlerts()
+	if dropped > 0 {
 		pending = append([]Alert{droppedAlert(dropped)}, pending...)
 	}
 	if len(pending) == 0 {

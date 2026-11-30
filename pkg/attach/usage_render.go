@@ -106,6 +106,9 @@ func RenderUsage(info UsageInfo) string {
 			if t.RequestedModel != "" && t.RequestedModel != t.Model {
 				modelLabel += " (requested " + abbrevModel(t.RequestedModel) + ")"
 			}
+			if t.Side {
+				modelLabel += " [side]"
+			}
 			fmt.Fprintf(&sb, "  #%d %s %s · in %s",
 				t.Turn, t.At.Format(time.TimeOnly), modelLabel, commas(t.InputTokens))
 			if t.InputTokensCached > 0 || t.InputTokensCacheWrite > 0 {

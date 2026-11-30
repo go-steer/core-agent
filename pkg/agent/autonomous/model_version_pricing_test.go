@@ -33,6 +33,7 @@ type versionedStubLLM struct {
 	requested string
 	served    []string
 	inTok     int32
+	cachedTok int32
 	outTok    int32
 	calls     int
 }
@@ -51,9 +52,10 @@ func (l *versionedStubLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReq
 			Content:      genai.NewContentFromText("working", genai.RoleModel),
 			ModelVersion: mv,
 			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
-				PromptTokenCount:     l.inTok,
-				CandidatesTokenCount: l.outTok,
-				TotalTokenCount:      l.inTok + l.outTok,
+				PromptTokenCount:        l.inTok,
+				CachedContentTokenCount: l.cachedTok,
+				CandidatesTokenCount:    l.outTok,
+				TotalTokenCount:         l.inTok + l.outTok,
 			},
 			TurnComplete: true,
 		}, nil)

@@ -22,6 +22,8 @@ import (
 
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
+
+	"github.com/go-steer/core-agent/v3/pkg/pricing"
 )
 
 const (
@@ -115,9 +117,6 @@ func RebuildTrackerFromEvents(
 	defaultModel string,
 	pricingFor func(model string) Pricing,
 ) error {
-	if pricingFor == nil {
-		pricingFor = func(string) Pricing { return Pricing{} }
-	}
 	return RebuildTrackerFromEventsWithResolver(ctx, t, events, defaultModel,
 		func(backend, served, requested string) (string, Pricing) {
 			return resolveRebuildModelPricing(backend, served, requested, pricingFor)
@@ -257,6 +256,12 @@ func resolveRebuildRequestedModel(ev *session.Event, served, defaultModel string
 }
 
 func resolveRebuildModelPricing(backend, served, requested string, pricingFor func(string) Pricing) (string, Pricing) {
+	if pricingFor == nil {
+		if backend != "" {
+			return ResolvePricingOn(backend, served, requested)
+		}
+		return ResolvePricing(served, requested, func(string) Pricing { return Pricing{} })
+	}
 	if backend != "" && !pricingForMatchesBackend(pricingFor, backend, served, requested) {
 		// When the event explicitly carries a billing backend (e.g. a
 		// subagent on a provider other than its parent's), price against
@@ -267,14 +272,15 @@ func resolveRebuildModelPricing(backend, served, requested string, pricingFor fu
 	}
 	billedModel, price := ResolvePricing(served, requested, pricingFor)
 	if served != "" && requested != "" && IsVersionedVariant(served, requested) && billedModel == served && !price.Unpriced {
-		// Preserve #1434 + operator overrides for callers of the public
+		// Preserve #1434 + operator overrides (including explicit $0 free
+		// alias overrides) for callers of the public
 		// RebuildTrackerFromEvents: when pricingFor(served) simply fell
 		// through to the default catalog rate while pricingFor(requested)
 		// carries a caller-pinned rate or operator override, keep that
 		// rate on the served snapshot ID rather than silently dropping to
 		// builtin (#1434, #1548).
 		pReq := pricingFor(requested)
-		if !pReq.Unpriced && !pReq.IsZero() && samePricingRates(price, PriceOn(price.Backend, served)) {
+		if !pReq.Unpriced && samePricingRates(price, PriceOn(price.Backend, served)) {
 			if !samePricingRates(pReq, PriceOn(pReq.Backend, requested)) {
 				return served, pReq
 			}
@@ -292,7 +298,15 @@ func samePricingRates(a, b Pricing) bool {
 		a.CachedInputPerMTok == b.CachedInputPerMTok &&
 		a.CacheCreationInputPerMTok == b.CacheCreationInputPerMTok &&
 		a.CacheCreation1hInputPerMTok == b.CacheCreation1hInputPerMTok &&
-		a.OutputPerMTok == b.OutputPerMTok
+		a.OutputPerMTok == b.OutputPerMTok &&
+		sameLongContext(a.LongContext, b.LongContext)
+}
+
+func sameLongContext(a, b *pricing.LongContext) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func pricingForMatchesBackend(pricingFor func(string) Pricing, backend, served, requested string) bool {

@@ -162,3 +162,68 @@ func TestSetOperatorEventEmitter_SideAppendEmitsTotalsOnlyUsageUpdate(t *testing
 		t.Errorf("captured %d frames after SetOperatorEventEmitter(nil), want 2", len(captured))
 	}
 }
+
+// TestSetOperatorEventEmitter_ConcurrentSideAppendsStayConsistent pins that
+// emitUsageUpdate reads Totals, ByModel, and LastTurn from a single atomic
+// tracker snapshot so cumulative totals and per-model sums never disagree when
+// background subagent side appends run concurrently (#1203).
+func TestSetOperatorEventEmitter_ConcurrentSideAppendsStayConsistent(t *testing.T) {
+	t.Parallel()
+	tracker := usage.NewTracker()
+	a := &Agent{tracker: tracker}
+
+	var (
+		mu       sync.Mutex
+		captured []wire.UsageUpdate
+	)
+	a.SetOperatorEventEmitter(func(eventType string, payload any) {
+		if eventType != wire.EventUsageUpdate {
+			return
+		}
+		if p, ok := payload.(wire.UsageUpdate); ok {
+			mu.Lock()
+			captured = append(captured, p)
+			mu.Unlock()
+		}
+	})
+
+	parentPrice := usage.Pricing{InputPerMTok: 10.0, OutputPerMTok: 30.0}
+	sidePrice := usage.Pricing{InputPerMTok: 1.0, OutputPerMTok: 4.0}
+	const n = 50
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range n {
+			tracker.AppendUsage("claude-opus-5", usage.TurnUsage{InputTokens: 1_000, OutputTokens: 100}, parentPrice)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range n {
+			tracker.AppendSideUsage("gemini-3.5-flash", usage.TurnUsage{InputTokens: 2_000, OutputTokens: 50}, sidePrice)
+		}
+	}()
+	wg.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(captured) != 2*n {
+		t.Fatalf("captured %d frames, want %d", len(captured), 2*n)
+	}
+	for i, frame := range captured {
+		var sumIn, sumOut, sumTurns int
+		var sumCost float64
+		for _, b := range frame.ByModel {
+			sumIn += b.TokensIn
+			sumOut += b.TokensOut
+			sumTurns += b.Turns
+			sumCost += b.CostUSD
+		}
+		if sumIn != frame.TokensInTotal || sumOut != frame.TokensOutTotal || sumTurns != frame.TurnsTotal || math.Abs(sumCost-frame.CostUSDTotal) > 1e-9 {
+			t.Fatalf("frame %d inconsistent snapshot: totals=(in=%d out=%d turns=%d cost=%.9f) != sum(ByModel)=(in=%d out=%d turns=%d cost=%.9f)",
+				i, frame.TokensInTotal, frame.TokensOutTotal, frame.TurnsTotal, frame.CostUSDTotal,
+				sumIn, sumOut, sumTurns, sumCost)
+		}
+	}
+}

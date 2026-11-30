@@ -1700,43 +1700,52 @@ func (a *Agent) SetOperatorEventEmitter(f func(eventType string, payload any)) {
 }
 
 func (a *Agent) emitUsageUpdate(includeLastTurn bool) {
-	totals := a.tracker.Totals()
+	// Read one atomic snapshot of turns under tracker.mu so Totals,
+	// ByModel, and LastTurn are mutually consistent even when concurrent
+	// background subagent side appends land mid-emission (#1203).
+	turns := a.tracker.All()
 	update := wire.UsageUpdate{
-		TokensInTotal:  totals.InputTokens,
-		TokensOutTotal: totals.OutputTokens,
-		CostUSDTotal:   totals.CostUSD,
-		TurnsTotal:     totals.Turns,
+		TurnsTotal: len(turns),
 	}
-	if byModel := a.tracker.TotalsByModel(); len(byModel) > 0 {
-		update.ByModel = make(map[string]wire.UsageByModel, len(byModel))
-		for model, t := range byModel {
-			update.ByModel[model] = wire.UsageByModel{
-				TokensIn:  t.InputTokens,
-				TokensOut: t.OutputTokens,
-				CostUSD:   t.CostUSD,
-				Turns:     t.Turns,
+	var (
+		last    usage.Turn
+		hasLast bool
+	)
+	if len(turns) > 0 {
+		update.ByModel = make(map[string]wire.UsageByModel)
+		for _, t := range turns {
+			update.TokensInTotal += t.InputTokens
+			update.TokensOutTotal += t.OutputTokens
+			update.CostUSDTotal += t.CostUSD
+			b := update.ByModel[t.Model]
+			b.TokensIn += t.InputTokens
+			b.TokensOut += t.OutputTokens
+			b.CostUSD += t.CostUSD
+			b.Turns++
+			update.ByModel[t.Model] = b
+			if includeLastTurn && !t.Side {
+				last = t
+				hasLast = true
 			}
 		}
 	}
 	// The onAppend callback fires after tracker.AppendUsage lands a
-	// conversation turn, so Last() gives the just-committed record.
-	// Ship it inline as LastTurn so remote surfaces can render
-	// authoritative per-turn cost (with cache discount + operator
-	// pricing overrides applied server-side) without duplicating the
-	// pricing catalog lookup. Side appends (onSideAppend) omit
-	// LastTurn so totals tick live without replacing the conversation's
-	// last turn on attached surfaces (#1203).
-	if includeLastTurn {
-		if last, ok := a.tracker.Last(); ok {
-			update.LastTurn = &wire.UsageLastTurn{
-				TokensIn:           last.InputTokens,
-				TokensInCached:     last.CachedInputTokens,
-				TokensInCacheWrite: last.CacheCreationInputTokens,
-				TokensOut:          last.OutputTokens,
-				CostUSD:            last.CostUSD,
-				Model:              last.Model,
-				RequestedModel:     last.RequestedModel,
-			}
+	// conversation turn, so the last non-side turn gives the
+	// just-committed record. Ship it inline as LastTurn so remote
+	// surfaces can render authoritative per-turn cost (with cache
+	// discount + operator pricing overrides applied server-side)
+	// without duplicating the pricing catalog lookup. Side appends
+	// (onSideAppend) omit LastTurn so totals tick live without
+	// replacing the conversation's last turn on attached surfaces (#1203).
+	if includeLastTurn && hasLast {
+		update.LastTurn = &wire.UsageLastTurn{
+			TokensIn:           last.InputTokens,
+			TokensInCached:     last.CachedInputTokens,
+			TokensInCacheWrite: last.CacheCreationInputTokens,
+			TokensOut:          last.OutputTokens,
+			CostUSD:            last.CostUSD,
+			Model:              last.Model,
+			RequestedModel:     last.RequestedModel,
 		}
 	}
 	a.emit(wire.EventUsageUpdate, update)

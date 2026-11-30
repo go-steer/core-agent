@@ -16,6 +16,7 @@ package background
 
 import (
 	"context"
+	"fmt"
 	"iter"
 	"sync"
 	"sync/atomic"
@@ -623,9 +624,25 @@ func TestSpawnAgentWait_ParentMutationWaitsBehindSharedTreeWriter(t *testing.T) 
 				Run(adkagent.Context, any) (map[string]any, error)
 			})
 
+			enteredSelect := make(chan struct{})
+			var selectOnce sync.Once
+			waitCtx := &selectCheckpointCtx{
+				Context: context.Background(),
+				onDone: func() {
+					if h, ok := mgr.Get("writer-1"); ok && h != nil {
+						h.mu.Lock()
+						claimed := h.sync == syncClaimed
+						h.mu.Unlock()
+						if claimed {
+							selectOnce.Do(func() { close(enteredSelect) })
+						}
+					}
+				},
+			}
+
 			spawnDone := make(chan error, 1)
 			go func() {
-				_, runErr := spawnRN.Run(&refusalToolCtx{StrictContextMock: adkagent.NewStrictContextMock(context.Background())}, map[string]any{
+				_, runErr := spawnRN.Run(&refusalToolCtx{StrictContextMock: adkagent.NewStrictContextMock(waitCtx)}, map[string]any{
 					"agent": "writer",
 					"goal":  "edit",
 					"wait":  true,
@@ -639,34 +656,17 @@ func TestSpawnAgentWait_ParentMutationWaitsBehindSharedTreeWriter(t *testing.T) 
 				t.Fatal("writer child never started")
 			}
 
-			// Wait until spawnRN has provably entered awaitResultWithRelease
-			// and claimed the handle, then sample mu.TryLock across a short
-			// window while the child remains gated so any post-claim release
-			// would be caught deterministically.
-			claimDeadline := time.Now().Add(5 * time.Second)
-			for {
-				h, ok := mgr.Get("writer-1")
-				if ok && h != nil {
-					h.mu.Lock()
-					claimed := h.sync == syncClaimed
-					h.mu.Unlock()
-					if claimed {
-						break
-					}
-				}
-				if time.Now().After(claimDeadline) {
-					t.Fatal("spawn_agent never reached awaitResult sync claim")
-				}
-				time.Sleep(1 * time.Millisecond)
+			// Wait deterministically until awaitResultWithRelease has claimed
+			// the handle, bypassed beforeWait, and entered its blocking select.
+			select {
+			case <-enteredSelect:
+			case <-time.After(5 * time.Second):
+				t.Fatal("spawn_agent never reached awaitResult select after sync claim")
 			}
 
-			probeUntil := time.Now().Add(20 * time.Millisecond)
-			for time.Now().Before(probeUntil) {
-				if mu.TryLock() {
-					mu.Unlock()
-					t.Fatalf("policy=%s: mutation lock was released while shared-tree writer child is still running", policy)
-				}
-				time.Sleep(2 * time.Millisecond)
+			if mu.TryLock() {
+				mu.Unlock()
+				t.Fatalf("policy=%s: mutation lock was released while shared-tree writer child is still running", policy)
 			}
 			finishChild()
 			if err := <-spawnDone; err != nil {
@@ -1031,6 +1031,107 @@ func TestAwaitResultWithRelease_ReusedNamePreservesOtherHandleAlerts(t *testing.
 			t.Errorf("rem[1] = %+v, want h2-done terminal alert", rem[1])
 		}
 	})
+
+	t.Run("equal_timestamp_same_name_reclaims_only_exact_entry", func(t *testing.T) {
+		t.Parallel()
+		mgr, _ := newFakeManager(t)
+		newTestParent(t, mgr)
+		defer mgr.Close()
+
+		h1Done := make(chan struct{})
+		close(h1Done)
+		h1 := &Handle{Name: "remote-w", Branch: "remote.remote-w", status: StatusCompleted, done: h1Done}
+		h2Done := make(chan struct{})
+		close(h2Done)
+		h2 := &Handle{Name: "remote-w", Branch: "remote.remote-w", status: StatusCompleted, done: h2Done}
+
+		// Identical wall-clock timestamp (no monotonic reading) and identical
+		// From/Kind/Text, matching two remote spawner completions sharing a
+		// coarse timestamp (#1563).
+		fixedTS := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+		mgr.pushTerminalAlert(h1, Alert{From: "remote-w", Kind: "completed", Text: "ok", Timestamp: fixedTS})
+		mgr.pushAlert(Alert{From: "other", Kind: "alert", Text: "between", Timestamp: fixedTS})
+		mgr.pushTerminalAlert(h2, Alert{From: "remote-w", Kind: "completed", Text: "ok", Timestamp: fixedTS})
+
+		// Reclaiming h1 must remove ONLY h1's entry (index 0), preserving
+		// "between" followed by h2's entry in exact order.
+		mgr.reclaimTerminalAlert(h1)
+		// Calling reclaimTerminalAlert(h1) again must NOT touch h2's entry
+		// even though all exported Alert fields are identical.
+		mgr.reclaimTerminalAlert(h1)
+
+		rem := drainAll(mgr)
+		if len(rem) != 2 {
+			t.Fatalf("remaining alerts = %+v, want 2 ([between, h2])", rem)
+		}
+		if rem[0].From != "other" || rem[0].Text != "between" {
+			t.Errorf("rem[0] = %+v, want other/between first (proving h1 was dropped, not h2)", rem[0])
+		}
+		if rem[1].From != "remote-w" || rem[1].Kind != "completed" || rem[1].Text != "ok" {
+			t.Errorf("rem[1] = %+v, want h2's completed alert preserved", rem[1])
+		}
+	})
+}
+
+// TestPushAlertAndReclaimTerminalAlert_ConcurrentNoSilentDrop stresses
+// concurrent pushAlert and reclaimTerminalAlert calls under -race to prove
+// serialization under m.mu prevents pushAlert from racing reclaim's
+// drain/restore and silently discarding an unrelated alert (#1563).
+func TestPushAlertAndReclaimTerminalAlert_ConcurrentNoSilentDrop(t *testing.T) {
+	t.Parallel()
+	const (
+		reclaimers = 40
+		pushers    = 40
+	)
+	mgr, err := NewManager(
+		WithProvider(&dwellProvider{g: &dwellGauge{}}, "m"),
+		WithAlertBuffer(reclaimers+pushers+16),
+	)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	newTestParent(t, mgr)
+	defer mgr.Close()
+
+	handles := make([]*Handle, reclaimers)
+	for i := range handles {
+		done := make(chan struct{})
+		close(done)
+		handles[i] = &Handle{Name: "r", Branch: "bg.r", status: StatusCompleted, done: done}
+		mgr.pushTerminalAlert(handles[i], Alert{From: "r", Kind: "completed", Text: "reclaim-me", Timestamp: time.Now()})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for _, h := range handles {
+			mgr.reclaimTerminalAlert(h)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range pushers {
+			mgr.pushAlert(Alert{From: "keep", Kind: "alert", Text: fmt.Sprintf("keep-%d", i), Timestamp: time.Now()})
+		}
+	}()
+	wg.Wait()
+
+	var kept int
+	for {
+		select {
+		case a := <-mgr.alerts:
+			if a.From != "keep" {
+				t.Errorf("unexpected non-reclaimed alert: %+v", a)
+			}
+			kept++
+		default:
+			if kept != pushers {
+				t.Fatalf("kept %d pushed alerts, want %d (alert dropped during concurrent reclaim)", kept, pushers)
+			}
+			return
+		}
+	}
 }
 
 type selectCheckpointCtx struct {
@@ -1046,23 +1147,39 @@ func (c *selectCheckpointCtx) Done() <-chan struct{} {
 }
 
 type lockProbingRemoteSpawner struct {
-	mu           *coretools.MutationSerializer
-	spawnCalled  atomic.Bool
-	statusCalled atomic.Bool
-	spawnLockErr atomic.Bool
-	statLockErr  atomic.Bool
+	mu              *coretools.MutationSerializer
+	events          chan RemoteAgentEvent
+	closeOnce       sync.Once
+	spawnCalled     atomic.Bool
+	statusCalled    atomic.Bool
+	spawnLockErr    atomic.Bool
+	statLockErr     atomic.Bool
+	spawnHasActx    atomic.Bool
+	spawnHasInvCtx  atomic.Bool
+	statusHasActx   atomic.Bool
+	statusHasInvCtx atomic.Bool
+}
+
+func (s *lockProbingRemoteSpawner) closeEvents() {
+	s.closeOnce.Do(func() {
+		if s.events != nil {
+			close(s.events)
+		}
+	})
 }
 
 func (s *lockProbingRemoteSpawner) Spawn(ctx context.Context, spec RemoteAgentSpec) (RemoteAgentHandle, error) {
 	s.spawnCalled.Store(true)
+	_, okActx := ctx.(adkagent.Context)
+	s.spawnHasActx.Store(okActx)
+	_, okInv := ctx.(adkagent.InvocationContext)
+	s.spawnHasInvCtx.Store(okInv)
 	coretools.ReleaseMutationLock(ctx)
 	if s.mu.TryLock() {
 		s.mu.Unlock()
 		s.spawnLockErr.Store(true)
 	}
-	events := make(chan RemoteAgentEvent)
-	close(events)
-	return &lockProbingRemoteHandle{id: spec.ID, events: events, spawner: s}, nil
+	return &lockProbingRemoteHandle{id: spec.ID, events: s.events, spawner: s}, nil
 }
 
 type lockProbingRemoteHandle struct {
@@ -1074,6 +1191,10 @@ type lockProbingRemoteHandle struct {
 func (h *lockProbingRemoteHandle) ID() string { return h.id }
 func (h *lockProbingRemoteHandle) Status(ctx context.Context) (RemoteAgentStatus, error) {
 	h.spawner.statusCalled.Store(true)
+	_, okActx := ctx.(adkagent.Context)
+	h.spawner.statusHasActx.Store(okActx)
+	_, okInv := ctx.(adkagent.InvocationContext)
+	h.spawner.statusHasInvCtx.Store(okInv)
 	coretools.ReleaseMutationLock(ctx)
 	if h.spawner.mu.TryLock() {
 		h.spawner.mu.Unlock()
@@ -1081,12 +1202,16 @@ func (h *lockProbingRemoteHandle) Status(ctx context.Context) (RemoteAgentStatus
 	}
 	return RemoteStatusRunning, nil
 }
-func (h *lockProbingRemoteHandle) Stop(context.Context) error      { return nil }
+func (h *lockProbingRemoteHandle) Stop(context.Context) error {
+	h.spawner.closeEvents()
+	return nil
+}
 func (h *lockProbingRemoteHandle) Events() <-chan RemoteAgentEvent { return h.events }
 
 // TestSpawnRemoteAgent_SpawnerCannotReleaseParentMutationLock pins that
 // NewSpawnRemoteAgentTool strips the mutation-lock release hook before
-// handing ctx to a consumer RemoteAgentSpawner (#1563).
+// handing ctx to a consumer RemoteAgentSpawner while preserving
+// adkagent.Context / adkagent.InvocationContext type-assertability (#1563).
 func TestSpawnRemoteAgent_SpawnerCannotReleaseParentMutationLock(t *testing.T) {
 	t.Parallel()
 
@@ -1095,7 +1220,14 @@ func TestSpawnRemoteAgent_SpawnerCannotReleaseParentMutationLock(t *testing.T) {
 	defer mgr.Close()
 
 	var mu coretools.MutationSerializer
-	spawner := &lockProbingRemoteSpawner{mu: &mu}
+	spawner := &lockProbingRemoteSpawner{
+		mu:     &mu,
+		events: make(chan RemoteAgentEvent),
+	}
+	// Close the fake remote stream before mgr.Close() (LIFO defer order),
+	// keeping it open across all spawn/status/lock assertions below.
+	defer spawner.closeEvents()
+
 	tl, err := NewSpawnRemoteAgentTool(spawner, mgr)
 	if err != nil {
 		t.Fatalf("NewSpawnRemoteAgentTool: %v", err)
@@ -1117,6 +1249,14 @@ func TestSpawnRemoteAgent_SpawnerCannotReleaseParentMutationLock(t *testing.T) {
 	}
 	if !spawner.spawnCalled.Load() || !spawner.statusCalled.Load() {
 		t.Fatalf("probes did not execute: spawnCalled=%v statusCalled=%v", spawner.spawnCalled.Load(), spawner.statusCalled.Load())
+	}
+	if !spawner.spawnHasActx.Load() || !spawner.spawnHasInvCtx.Load() {
+		t.Fatalf("RemoteAgentSpawner.Spawn lost agent.Context/InvocationContext type-assertability: actx=%v inv=%v",
+			spawner.spawnHasActx.Load(), spawner.spawnHasInvCtx.Load())
+	}
+	if !spawner.statusHasActx.Load() || !spawner.statusHasInvCtx.Load() {
+		t.Fatalf("RemoteAgentHandle.Status lost agent.Context/InvocationContext type-assertability: actx=%v inv=%v",
+			spawner.statusHasActx.Load(), spawner.statusHasInvCtx.Load())
 	}
 	if spawner.spawnLockErr.Load() {
 		t.Fatal("RemoteAgentSpawner.Spawn unlocked parent's mutation lock")
@@ -1281,9 +1421,25 @@ func TestSpawnAgentWait_OrchestratorChildHoldsParentLockUnderRefuse(t *testing.T
 		Run(adkagent.Context, any) (map[string]any, error)
 	})
 
+	enteredSelect := make(chan struct{})
+	var selectOnce sync.Once
+	waitCtx := &selectCheckpointCtx{
+		Context: context.Background(),
+		onDone: func() {
+			if h, ok := mgr.Get("orch-1"); ok && h != nil {
+				h.mu.Lock()
+				claimed := h.sync == syncClaimed
+				h.mu.Unlock()
+				if claimed {
+					selectOnce.Do(func() { close(enteredSelect) })
+				}
+			}
+		},
+	}
+
 	spawnDone := make(chan error, 1)
 	go func() {
-		_, runErr := spawnRN.Run(&refusalToolCtx{StrictContextMock: adkagent.NewStrictContextMock(context.Background())}, map[string]any{
+		_, runErr := spawnRN.Run(&refusalToolCtx{StrictContextMock: adkagent.NewStrictContextMock(waitCtx)}, map[string]any{
 			"agent": "orch",
 			"goal":  "orchestrate",
 			"wait":  true,
@@ -1297,33 +1453,22 @@ func TestSpawnAgentWait_OrchestratorChildHoldsParentLockUnderRefuse(t *testing.T
 		t.Fatal("orchestrator child never started")
 	}
 
-	claimDeadline := time.Now().Add(5 * time.Second)
-	for {
-		h, ok := mgr.Get("orch-1")
-		if ok && h != nil {
-			h.mu.Lock()
-			claimed := h.sync == syncClaimed
-			h.mu.Unlock()
-			if claimed {
-				if h.writesFS {
-					t.Fatal("orchestrator writesFS = true, want false so it can spawn a writer grandchild under refuse")
-				}
-				break
-			}
-		}
-		if time.Now().After(claimDeadline) {
-			t.Fatal("spawn_agent never reached awaitResult sync claim")
-		}
-		time.Sleep(1 * time.Millisecond)
+	select {
+	case <-enteredSelect:
+	case <-time.After(5 * time.Second):
+		t.Fatal("spawn_agent never reached awaitResult select after sync claim")
 	}
 
-	probeUntil := time.Now().Add(20 * time.Millisecond)
-	for time.Now().Before(probeUntil) {
-		if mu.TryLock() {
-			mu.Unlock()
-			t.Fatal("parent mutation lock released while spawner-capable orchestrator child is waiting under refuse")
-		}
-		time.Sleep(2 * time.Millisecond)
+	h, ok := mgr.Get("orch-1")
+	if !ok || h == nil {
+		t.Fatal("missing orch-1 handle")
+	}
+	if h.writesFS {
+		t.Fatal("orchestrator writesFS = true, want false so it can spawn a writer grandchild under refuse")
+	}
+	if mu.TryLock() {
+		mu.Unlock()
+		t.Fatal("parent mutation lock released while spawner-capable orchestrator child is waiting under refuse")
 	}
 	finishChild()
 	if err := <-spawnDone; err != nil {
@@ -1394,5 +1539,181 @@ func TestSpawnAgentWait_OrchestratorChildReleasesLockUnderWorktreePolicy(t *test
 	if barrier.timedOut.Load() || barrier.maxInFlight.Load() < 2 {
 		t.Fatalf("worktree-policy orchestrator wait:true fan-out did not overlap: maxInFlight=%d timedOut=%v",
 			barrier.maxInFlight.Load(), barrier.timedOut.Load())
+	}
+}
+
+// TestSpawn_BuildModelCannotReleaseParentMutationLock pins that launch passes
+// WithoutMutationLock(ctx) to rs.buildModel so a consumer ModelFactory or
+// Provider.Model cannot release the parent's mutation lock while preserving
+// unrelated context values (#1563).
+func TestSpawn_BuildModelCannotReleaseParentMutationLock(t *testing.T) {
+	t.Parallel()
+
+	type customKey struct{}
+	var (
+		mu             coretools.MutationSerializer
+		factoryCalled  atomic.Bool
+		factoryLockErr atomic.Bool
+		factorySawVal  atomic.Bool
+	)
+	prov := &dwellProvider{g: &dwellGauge{dwell: 0}}
+	mgr, err := NewManager(
+		WithProvider(prov, "controlled"),
+		WithMaxConcurrent(4),
+		WithAlertBuffer(8),
+	)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.SetSubagentTemplates([]SubagentTemplate{{
+		Name:        "probe",
+		Instruction: "probe model factory",
+		Tools:       []tool.Tool{newNamedStubTool(t, "grep")},
+		ModelFactory: func(ctx context.Context) (adkmodel.LLM, error) {
+			factoryCalled.Store(true)
+			factorySawVal.Store(ctx.Value(customKey{}) == "kept")
+			coretools.ReleaseMutationLock(ctx)
+			if mu.TryLock() {
+				mu.Unlock()
+				factoryLockErr.Store(true)
+			}
+			return prov.Model(ctx, "controlled")
+		},
+	}}); err != nil {
+		t.Fatalf("SetSubagentTemplates: %v", err)
+	}
+	newTestParent(t, mgr)
+	defer mgr.Close()
+
+	wrapped := coretools.SerializeMutating([]tool.Tool{NewSpawnAgentTool(mgr)}, &mu)
+	rn := wrapped[0].(interface {
+		Run(adkagent.Context, any) (map[string]any, error)
+	})
+	baseCtx := context.WithValue(context.Background(), customKey{}, "kept")
+	res, err := rn.Run(&refusalToolCtx{StrictContextMock: adkagent.NewStrictContextMock(baseCtx)}, map[string]any{
+		"agent": "probe",
+		"goal":  "check",
+		"wait":  false,
+	})
+	if err != nil {
+		t.Fatalf("spawn_agent Run: %v", err)
+	}
+	if gotErr, _ := res["error"].(string); gotErr != "" {
+		t.Fatalf("spawn_agent refused: %s", gotErr)
+	}
+	if !factoryCalled.Load() {
+		t.Fatal("ModelFactory was not called")
+	}
+	if !factorySawVal.Load() {
+		t.Fatal("ModelFactory lost unrelated context value")
+	}
+	if factoryLockErr.Load() {
+		t.Fatal("ModelFactory unlocked parent's mutation lock")
+	}
+}
+
+// TestSpawnAgentWait_SingleTurnTemplateReleasesLockUnderRefuse pins that a
+// single_turn template registered with spawn_agent (or write tools) cannot
+// actually invoke them (buildSpawnTools discards tools for single_turn), so
+// classifySpawnWriteExposure does not retain the parent mutation lock under
+// "refuse" (#1563).
+func TestSpawnAgentWait_SingleTurnTemplateReleasesLockUnderRefuse(t *testing.T) {
+	t.Parallel()
+	barrier := newOverlapBarrier(3 * time.Second)
+	prov := &barrierProvider{b: barrier}
+	mgr, err := NewManager(
+		WithProvider(prov, "barrier"),
+		WithMaxConcurrent(8),
+		WithAlertBuffer(16),
+		WithParallelWritePolicy("refuse"),
+		WithSyncWaitTimeout(15*time.Second),
+	)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// Unit-level classification check on effective tool grant.
+	useWT, writesFS, holdsLock := mgr.classifySpawnWriteExposure(resolvedSpawn{
+		subagentMode: agent.SubagentModeSingleTurn,
+		tools:        []tool.Tool{NewSpawnAgentTool(mgr), newNamedStubTool(t, "write_file")},
+	})
+	if useWT || writesFS || holdsLock {
+		t.Fatalf("single_turn classifySpawnWriteExposure = (useWT=%v, writesFS=%v, holdsLock=%v), want all false",
+			useWT, writesFS, holdsLock)
+	}
+
+	if err := mgr.SetSubagentTemplates([]SubagentTemplate{
+		{
+			Name:         "single_a",
+			Instruction:  "single turn A",
+			SubagentMode: agent.SubagentModeSingleTurn,
+			Tools:        []tool.Tool{newNamedStubTool(t, "grep"), NewSpawnAgentTool(mgr)},
+			ModelFactory: func(ctx context.Context) (adkmodel.LLM, error) {
+				return prov.Model(ctx, "barrier")
+			},
+		},
+		{
+			Name:         "single_b",
+			Instruction:  "single turn B",
+			SubagentMode: agent.SubagentModeSingleTurn,
+			Tools:        []tool.Tool{newNamedStubTool(t, "grep"), NewSpawnAgentTool(mgr)},
+			ModelFactory: func(ctx context.Context) (adkmodel.LLM, error) {
+				return prov.Model(ctx, "barrier")
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SetSubagentTemplates: %v", err)
+	}
+
+	parentLLM := &multiCallParentLLM{
+		calls: []*genai.FunctionCall{
+			{ID: "call-a", Name: SpawnAgentToolName, Args: map[string]any{"agent": "single_a", "goal": "A", "wait": true}},
+			{ID: "call-b", Name: SpawnAgentToolName, Args: map[string]any{"agent": "single_b", "goal": "B", "wait": true}},
+		},
+	}
+	parent, err := agent.New(parentLLM,
+		agent.WithTools(NewSpawnTools(mgr)),
+		agent.WithBackgroundManager(mgr),
+	)
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	runParentTurn(t, parent)
+
+	if ran := barrier.ran.Load(); ran != 2 {
+		t.Fatalf("single_turn children ran = %d, want 2", ran)
+	}
+	if barrier.timedOut.Load() || barrier.maxInFlight.Load() < 2 {
+		t.Fatalf("single_turn wait:true fan-out under refuse did not overlap: maxInFlight=%d timedOut=%v",
+			barrier.maxInFlight.Load(), barrier.timedOut.Load())
+	}
+}
+
+func TestPushAlert_NonPositiveAlertBufferDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	mgr, _ := newFakeManager(t, WithAlertBuffer(0))
+	if cap(mgr.Alerts()) <= 0 {
+		t.Fatalf("cap(mgr.Alerts()) = %d, want > 0 default buffer", cap(mgr.Alerts()))
+	}
+	mgr.pushAlert(Alert{From: "w1", Kind: "alert", Text: "hello"})
+	select {
+	case got := <-mgr.Alerts():
+		if got.Text != "hello" {
+			t.Fatalf("alert text = %q, want hello", got.Text)
+		}
+	default:
+		t.Fatal("expected buffered alert after pushAlert")
+	}
+
+	// Defensive guard: even a hand-constructed unbuffered alert channel must
+	// drop instead of spinning forever while holding m.mu.
+	unbuf := &Manager{alerts: make(chan Alert)}
+	unbuf.mu.Lock()
+	dropped := unbuf.enqueueAlertLocked(nil, Alert{From: "w2", Kind: "alert", Text: "dropped"})
+	gotDropped := unbuf.droppedAlerts
+	unbuf.mu.Unlock()
+	if len(dropped) != 1 || gotDropped != 1 {
+		t.Fatalf("unbuffered enqueue: dropped=%d droppedAlerts=%d, want 1/1", len(dropped), gotDropped)
 	}
 }

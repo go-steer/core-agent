@@ -42,7 +42,9 @@ import (
 //	for ev, err := range agent.Run(ctx, prompt) {
 //	    tap.Observe(ev)
 //	    if u, ok := tap.Commit(ev); ok {
-//	        tracker.AppendUsage(model, u, pricing)
+//	        u.RequestedModel = requestedModel
+//	        billedModel, price := usage.ResolvePricingFor(u.ModelVersion, requestedModel, cfg)
+//	        tracker.AppendUsage(billedModel, u, price)
 //	    }
 //	    // ... other per-event work
 //	}
@@ -54,7 +56,9 @@ import (
 //	    stampLiveCounter(peek)  // reflects running total mid-turn
 //	}
 //	if u, ok := tap.Commit(ev); ok {
-//	    turn := tracker.AppendUsage(model, u, pricing)
+//	    u.RequestedModel = requestedModel
+//	    billedModel, price := usage.ResolvePricingFor(u.ModelVersion, requestedModel, cfg)
+//	    turn := tracker.AppendUsage(billedModel, u, price)
 //	    stampFinalCost(turn.CostUSD)
 //	}
 type TurnTap struct {

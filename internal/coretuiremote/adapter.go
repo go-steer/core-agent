@@ -536,17 +536,7 @@ func (a *Adapter) Run(ctx context.Context, prompt string) iter.Seq2[coretui.Even
 				if isReplay(frame.Event.Timestamp, a.connectedAt) {
 					continue
 				}
-				ev := a.translateStreamEvent(frame.Event)
-				a.applyPricing(&ev)
-				// Remember the per-event usage so LastTurn() can
-				// surface it after the iterator ends. The final
-				// non-partial event with UsageMetadata typically
-				// carries the turn's cumulative tokens for Gemini.
-				if ev.Usage != nil && !ev.Partial {
-					a.mu.Lock()
-					a.lastTurn = *ev.Usage
-					a.mu.Unlock()
-				}
+				ev := a.projectAgentEvent(frame.Event)
 				// Only yield non-empty events so the TUI doesn't see
 				// echo frames for the inject itself or other no-op
 				// events that don't carry text / tool calls / usage.
@@ -569,6 +559,27 @@ func (a *Adapter) Run(ctx context.Context, prompt string) iter.Seq2[coretui.Even
 	}
 }
 
+// projectAgentEvent translates one raw session.Event into a
+// coretui.Event, keeping branched (subagent/subtask) events from
+// overwriting a.lastTurn or core-tui's live per-turn footer / context
+// gauge (#1203).
+func (a *Adapter) projectAgentEvent(raw *session.Event) coretui.Event {
+	ev := a.translateStreamEvent(raw)
+	if raw.Branch != "" {
+		ev.Usage = nil
+		ev.CostUSD = 0
+		ev.Model = ""
+		return ev
+	}
+	a.applyPricing(&ev)
+	if ev.Usage != nil && !ev.Partial {
+		a.mu.Lock()
+		a.lastTurn = *ev.Usage
+		a.mu.Unlock()
+	}
+	return ev
+}
+
 // isTurnEnd decides whether the just-yielded event should close the
 // per-turn iterator. Two signals, in order of preference:
 //
@@ -583,6 +594,9 @@ func (a *Adapter) Run(ctx context.Context, prompt string) iter.Seq2[coretui.Even
 //     on model.LLMResponse but isn't persisted as a session.Event
 //     column the broadcaster re-emits with value=true).
 func isTurnEnd(raw *session.Event, ev coretui.Event) bool {
+	if raw != nil && raw.Branch != "" {
+		return false
+	}
 	if raw != nil && raw.TurnComplete {
 		return true
 	}
@@ -750,13 +764,7 @@ func (a *Adapter) events(ctx context.Context) iter.Seq2[coretui.Event, error] {
 						debugf("Events: frame seq=%d has nil Event (skipped)", frame.Seq)
 						continue
 					}
-					ev := a.translateStreamEvent(frame.Event)
-					a.applyPricing(&ev)
-					if ev.Usage != nil && !ev.Partial {
-						a.mu.Lock()
-						a.lastTurn = *ev.Usage
-						a.mu.Unlock()
-					}
+					ev := a.projectAgentEvent(frame.Event)
 					if isEmptyEvent(ev) {
 						debugf("Events: frame seq=%d author=%q empty after translate (skipped)", frame.Seq, frame.Event.Author)
 						continue

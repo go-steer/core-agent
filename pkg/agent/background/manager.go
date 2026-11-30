@@ -144,10 +144,12 @@ type Manager struct {
 	// counter for auto-derived names ("cluster-1", "cluster-2", ...).
 	instanceSeq map[string]int
 
-	agents  map[string]*Handle
-	alerts  chan Alert
-	onAlert func(Alert) // optional synchronous hook, set via OnAlert
-	closed  bool
+	agents       map[string]*Handle
+	alerts       chan Alert
+	alertMeta    []queuedAlert // parallel queue identity mirror under mu; bounded by cap(alerts)
+	nextAlertSeq uint64        // monotonic sequence ID assigned to queued alerts under mu
+	onAlert      func(Alert)   // optional synchronous hook, set via OnAlert
+	closed       bool
 
 	// droppedAlerts counts alerts pushAlert evicted to make room
 	// since the last PrependPendingAlerts drain. Read-and-cleared
@@ -203,14 +205,14 @@ type Handle struct {
 	worktreeCleanup func()
 	cleanupOnDone   bool
 
-	mu            sync.Mutex
-	status        Status
-	result        *autonomous.RunResult
-	err           error
-	cancel        context.CancelFunc
-	done          chan struct{}
-	sync          syncClaim
-	terminalAlert *Alert
+	mu               sync.Mutex
+	status           Status
+	result           *autonomous.RunResult
+	err              error
+	cancel           context.CancelFunc
+	done             chan struct{}
+	sync             syncClaim
+	terminalAlertSeq uint64
 
 	// wake is the schedule event the subagent is sleeping on, zero when
 	// no wake is pending. Fed by the autonomous driver's schedule hook,
@@ -762,7 +764,8 @@ func WithDefaultScheduler(s coretools.Scheduler) ManagerOption {
 
 // WithAlertBuffer sets the alert channel buffer. When full,
 // the oldest pending alert is dropped to make room (with a warning
-// logged). Default 256.
+// logged). Default 256; non-positive values fall back to the default
+// so the drop-oldest queue is always buffered.
 func WithAlertBuffer(n int) ManagerOption {
 	return func(c *bgMgrConfig) { c.alertBuffer = n }
 }
@@ -882,6 +885,9 @@ func NewManager(opts ...ManagerOption) (*Manager, error) {
 			return nil, fmt.Errorf("background: duplicate predefined subagent name %q", s.Name)
 		}
 		predefined[s.Name] = s
+	}
+	if cfg.alertBuffer <= 0 {
+		cfg.alertBuffer = 256
 	}
 	m := &Manager{
 		provider:         cfg.provider,
@@ -1020,6 +1026,14 @@ func (m *Manager) Parent() *agent.Agent {
 // (REPL vs headless vs autonomous).
 func (m *Manager) Alerts() <-chan Alert { return m.alerts }
 
+// queuedAlert pairs a queued Alert with its monotonic sequence ID so
+// reclaimTerminalAlert removes only the exact entry belonging to its
+// handle without modifying the exported Alert struct (#1563).
+type queuedAlert struct {
+	seq   uint64
+	alert Alert
+}
+
 // pushAlert enqueues a non-blocking with drop-oldest backpressure.
 // When the channel is full, the oldest pending alert is dropped (and
 // the drop is logged and counted for the next drain) so a stuck
@@ -1032,67 +1046,109 @@ func (m *Manager) Alerts() <-chan Alert { return m.alerts }
 // that the enqueue is a push into something nothing is scheduled to
 // read.
 func (m *Manager) pushAlert(a Alert) {
+	m.pushAlertForHandle(nil, a)
+}
+
+// pushTerminalAlert enqueues a on m.alerts and records its monotonic
+// sequence ID on h so reclaimTerminalAlert can remove this exact
+// handle's entry without touching earlier or later handles that reused
+// the same name or shared a timestamp (#1551, #1563).
+func (m *Manager) pushTerminalAlert(h *Handle, a Alert) {
+	m.pushAlertForHandle(h, a)
+}
+
+func (m *Manager) pushAlertForHandle(h *Handle, a Alert) {
 	m.mu.Lock()
 	hook := m.onAlert
 	m.mu.Unlock()
 	if hook != nil {
 		hook(a)
 	}
+	m.mu.Lock()
+	dropped := m.enqueueAlertLocked(h, a)
+	m.mu.Unlock()
+	for _, d := range dropped {
+		log.Printf("Manager: alert buffer full, dropped: from=%q kind=%q", d.From, d.Kind)
+	}
+	m.wakeParent()
+}
+
+// enqueueAlertLocked sends a onto m.alerts with drop-oldest eviction
+// while holding m.mu so pushAlert cannot race reclaimTerminalAlert's
+// drain/restore (#1563). Returns any evicted alerts so the caller can
+// log them outside m.mu.
+func (m *Manager) enqueueAlertLocked(h *Handle, a Alert) []Alert {
+	m.nextAlertSeq++
+	seq := m.nextAlertSeq
+	if cap(m.alerts) == 0 {
+		// Defensive guard against an unbuffered channel: never busy-spin
+		// while holding m.mu.
+		select {
+		case m.alerts <- a:
+		default:
+			m.droppedAlerts++
+			return []Alert{a}
+		}
+		return nil
+	}
+	var dropped []Alert
 	for {
 		select {
 		case m.alerts <- a:
-			m.wakeParent()
-			return
+			m.alertMeta = append(m.alertMeta, queuedAlert{seq: seq, alert: a})
+			m.trimAlertMetaLocked()
+			if h != nil {
+				h.mu.Lock()
+				h.terminalAlertSeq = seq
+				h.mu.Unlock()
+			}
+			return dropped
 		default:
-			// Drop oldest, retry once.
+			// Drop oldest, retry.
 			select {
-			case dropped := <-m.alerts:
-				m.mu.Lock()
+			case ev := <-m.alerts:
 				m.droppedAlerts++
-				m.mu.Unlock()
-				log.Printf("Manager: alert buffer full, dropped: from=%q kind=%q",
-					dropped.From, dropped.Kind)
+				dropped = append(dropped, ev)
 			default:
-				// Channel emptied between the failed send and our
-				// drop attempt — try the send again.
+				// An external Alerts() reader freed a slot between the
+				// failed send and our drop attempt — retry the send.
 			}
 		}
 	}
 }
 
-// pushTerminalAlert records a as h's terminal alert before enqueuing
-// it on m.alerts so reclaimTerminalAlert can match this exact handle's
-// alert without touching earlier or later handles that reused the same
-// name (#1551, #1563).
-func (m *Manager) pushTerminalAlert(h *Handle, a Alert) {
-	if h != nil {
-		h.mu.Lock()
-		cp := a
-		h.terminalAlert = &cp
-		h.mu.Unlock()
+// trimAlertMetaLocked keeps m.alertMeta aligned with the remaining tail
+// of the FIFO m.alerts channel (bounded by cap(m.alerts)) even when
+// external readers drain Alerts() directly without holding m.mu.
+func (m *Manager) trimAlertMetaLocked() {
+	keep := len(m.alerts)
+	if excess := len(m.alertMeta) - keep; excess > 0 {
+		copy(m.alertMeta, m.alertMeta[excess:])
+		clear(m.alertMeta[keep:])
+		m.alertMeta = m.alertMeta[:keep]
 	}
-	m.pushAlert(a)
 }
 
 // reclaimTerminalAlert removes h's already-enqueued terminal alert from
-// m.alerts while preserving intermediate "alert" messages, alerts from
-// other subagents, and terminal alerts belonging to earlier or later
-// handles that reused the same name (#1551, #1563). A handle that never
+// m.alerts by its monotonic entry ID while preserving intermediate
+// "alert" messages, alerts from other subagents, and terminal alerts
+// belonging to earlier or later handles that reused the same name or
+// carried an identical timestamp (#1551, #1563). A handle that never
 // pushed a terminal alert (e.g. shouldAlert was false) reclaims nothing.
 func (m *Manager) reclaimTerminalAlert(h *Handle) {
 	if m == nil || h == nil {
 		return
 	}
-	h.mu.Lock()
-	if h.terminalAlert == nil {
-		h.mu.Unlock()
-		return
-	}
-	target := *h.terminalAlert
-	h.mu.Unlock()
-
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	h.mu.Lock()
+	targetSeq := h.terminalAlertSeq
+	h.mu.Unlock()
+	if targetSeq == 0 {
+		return
+	}
+
 	var all []Alert
 drain:
 	for {
@@ -1103,23 +1159,60 @@ drain:
 			break drain
 		}
 	}
-	dropIdx := -1
-	for i := len(all) - 1; i >= 0; i-- {
-		a := all[i]
-		if a.From == target.From && a.Kind == target.Kind && a.Text == target.Text && a.Timestamp.Equal(target.Timestamp) {
-			dropIdx = i
-			break
-		}
+	if len(all) == 0 {
+		clear(m.alertMeta)
+		m.alertMeta = m.alertMeta[:0]
+		return
 	}
-	for i, a := range all {
-		if i == dropIdx {
+
+	aligned := alignQueuedAlerts(all, m.alertMeta)
+	kept := make([]queuedAlert, 0, len(aligned))
+	for _, entry := range aligned {
+		if entry.seq == targetSeq {
 			continue
 		}
 		select {
-		case m.alerts <- a:
+		case m.alerts <- entry.alert:
+			kept = append(kept, entry)
 		default:
 		}
 	}
+	m.alertMeta = kept
+	m.trimAlertMetaLocked()
+}
+
+func alertEqual(a, b Alert) bool {
+	return a.From == b.From && a.Kind == b.Kind && a.Text == b.Text && a.Timestamp.Equal(b.Timestamp)
+}
+
+func alignQueuedAlerts(all []Alert, meta []queuedAlert) []queuedAlert {
+	if len(all) <= len(meta) {
+		tail := meta[len(meta)-len(all):]
+		match := true
+		for i := range all {
+			if !alertEqual(all[i], tail[i].alert) {
+				match = false
+				break
+			}
+		}
+		if match {
+			return tail
+		}
+	}
+	out := make([]queuedAlert, len(all))
+	j := 0
+	for i, a := range all {
+		for j < len(meta) && !alertEqual(a, meta[j].alert) {
+			j++
+		}
+		if j < len(meta) {
+			out[i] = meta[j]
+			j++
+		} else {
+			out[i] = queuedAlert{alert: a}
+		}
+	}
+	return out
 }
 
 // wakeParent fires the parent agent's wake signal so a driver parked
@@ -1173,14 +1266,27 @@ func (m *Manager) wakeParent() {
 	}
 }
 
-// takeDroppedAlerts returns the number of alerts evicted since the
-// last call and resets the counter.
-func (m *Manager) takeDroppedAlerts() int {
+// drainPendingAlerts drains every currently-queued alert from m.alerts,
+// clears the parallel sequence metadata, and returns the count of alerts
+// evicted since the last drain under a single m.mu acquisition.
+func (m *Manager) drainPendingAlerts() ([]Alert, int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var pending []Alert
+drain:
+	for {
+		select {
+		case a := <-m.alerts:
+			pending = append(pending, a)
+		default:
+			break drain
+		}
+	}
+	clear(m.alertMeta)
+	m.alertMeta = m.alertMeta[:0]
 	n := m.droppedAlerts
 	m.droppedAlerts = 0
-	return n
+	return pending, n
 }
 
 // HasPendingAlerts reports whether PrependPendingAlerts would return
@@ -1196,12 +1302,9 @@ func (m *Manager) HasPendingAlerts() bool {
 	if m == nil {
 		return false
 	}
-	if len(m.alerts) > 0 {
-		return true
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.droppedAlerts > 0
+	return len(m.alerts) > 0 || m.droppedAlerts > 0
 }
 
 // List returns all currently-tracked handles, sorted by start time.

@@ -801,10 +801,27 @@ func TestPreflight_ZeroTokenOrIncompleteResponseLeavesNoExplicitEstimate(t *test
 			ctx, _ = child.AttachSideUsageSettler(ctx, tr)
 
 			llm := newRoleSanitizingLLM(&staticRespLLM{name: pricedModel, resp: tc.resp}, "", childOwner)
-			for range llm.GenerateContent(ctx, bigPreflightRequest(400_000), false) {
+			var gotResps int
+			for resp, err := range llm.GenerateContent(ctx, bigPreflightRequest(400_000), false) {
+				if err != nil {
+					t.Fatalf("%s: GenerateContent error: %v", tc.name, err)
+				}
+				if resp != tc.resp {
+					t.Errorf("%s: got response %+v, want %+v", tc.name, resp, tc.resp)
+				}
+				gotResps++
+			}
+			if gotResps != 1 {
+				t.Fatalf("%s: got %d responses, want 1", tc.name, gotResps)
 			}
 			if n, usd := retainedEstimates(parent); n != 0 {
 				t.Errorf("%s left %d phantom explicit estimate(s) ($%.6f), want 0", tc.name, n, usd)
+			}
+			parent.mu.Lock()
+			reserved := parent.turnPreflightReservedUSD
+			parent.mu.Unlock()
+			if reserved != 0 {
+				t.Errorf("%s left reserved spend $%.6f, want 0", tc.name, reserved)
 			}
 		})
 	}

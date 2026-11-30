@@ -631,6 +631,7 @@ Announcement frequency differs by what the row describes. `window-unknown` and `
       "turn": 1,
       "ts": "2026-07-19T14:03:12Z",
       "model": "gemini-3.1-pro",
+      "requested_model": "gemini-3.1-pro-alias",
       "input_tokens": 3200,
       "input_tokens_cached": 2100,
       "input_tokens_uncached": 1100,
@@ -640,6 +641,17 @@ Announcement frequency differs by what the row describes. `window-unknown` and `
       "total_tokens": 3620,
       "cost_usd": 0.0089,
       "cost_usd_uncached_reference": 0.0270
+    },
+    {
+      "turn": 2,
+      "ts": "2026-07-19T14:03:15Z",
+      "model": "gemini-3.5-flash",
+      "input_tokens": 950,
+      "input_tokens_uncached": 950,
+      "output_tokens": 180,
+      "total_tokens": 1130,
+      "cost_usd": 0.0004,
+      "side": true
     }
   ],
   "digest_methods": {
@@ -651,14 +663,23 @@ Announcement frequency differs by what the row describes. `window-unknown` and `
 
 Field notes:
 
-- **`overall` / `per_model`** — cumulative totals + per-model breakdown. `_cached` / `_uncached` split lets you compute the cache-savings percentage as `1 - cost_usd / cost_usd_uncached_reference`. The reference is the same traffic with the cache switched off — same output and thinking tokens, every input token billed fresh — so it is never below `cost_usd`, and the percentage is `0` rather than negative on a session that cached nothing.
+- **`overall` / `per_model`** — cumulative totals + per-model breakdown. `per_model` is keyed by the served/billed model ID (the provider's echoed `ModelVersion` when catalogued, falling back to the requested model otherwise; [#1548](https://github.com/go-steer/core-agent/issues/1548)). `_cached` / `_uncached` split lets you compute the cache-savings percentage as `1 - cost_usd / cost_usd_uncached_reference`. The reference is the same traffic with the cache switched off — same output and thinking tokens, every input token billed fresh — so it is never below `cost_usd`, and the percentage is `0` rather than negative on a session that cached nothing.
 - **`input_tokens_cached` / `input_tokens_cache_write` / `input_tokens_uncached`** — three **disjoint** subsets of `input_tokens`; they sum to it. `_cache_write` is tokens billed at a premium for *establishing* a cache entry (Anthropic's `cache_creation_input_tokens`: 1.25× the base input rate), as opposed to `_cached`, which is the discounted *read* of an existing entry. Providers that don't bill writes per token (Gemini/Vertex charge cache storage per hour instead) report `0`, and the key is omitted (v2.9+, [#263](https://github.com/go-steer/core-agent/issues/263)).
 - **`per_turn`** — the v2.7-dev.3 addition. Submission-ordered list, `turn` is 1-based. `total_tokens` matches Google's `UsageMetadata.TotalTokenCount` convention.
+- **`per_turn[].model` / `per_turn[].requested_model`** — `model` carries the served model ID that priced the call (falling back to the requested model when the provider echo is empty or uncatalogued; [#1548](https://github.com/go-steer/core-agent/issues/1548)). `requested_model` is populated only when the served `model` differs from what was requested, and is omitted when empty or equal to `model`.
+- **`per_turn[].side`** — `"side": true` for side calls recorded via `AppendSideUsage` (delegated and background subagents, subtasks, auto-mode approver, digest summarizers; [#1203](https://github.com/go-steer/core-agent/issues/1203)), omitted when false. Side calls count in `overall` and `per_model`, while clients computing conversation context fill or last-turn gauges should skip `side: true` entries.
 - **`ts`** — RFC3339. Marks the model call, not the operator submission.
 - **`tool_use_tokens`** — the reverse of what this line used to claim: it is sourced from genai's `tool_use_prompt_token_count`, so it is populated by Gemini/Vertex and always `0` on the Anthropic adapter, which never sets the field. Note that it is **not** priced — genai documents it as an additive component of `total_token_count`, i.e. billable input the ledger does not yet charge for ([#934](https://github.com/go-steer/core-agent/issues/934)).
 - **`digest_methods`** — MCP pruner attribution ([Digest & MCP wrap](/concepts/mcp/#agentic-wrap)). `counts` is calls per strategy; `bytes_saved` is aggregate response-size reduction.
 
 `omitempty` on secondary fields — a JSON consumer should treat missing keys as `0` / absent.
+
+### `usage-update` SSE frames
+
+Live `event: usage-update` frames carry cumulative `tokens_in_total`, `tokens_out_total`, `cost_usd_total`, `turns_total`, an optional `by_model` map (keyed by served/billed model ID), and an optional `last_turn` object (`tokens_in`, `tokens_in_cached?`, `tokens_in_cache_write?`, `tokens_out`, `cost_usd`, `model?`, `requested_model?`):
+
+- **Conversation turns** emit `usage-update` with `last_turn` populated. `last_turn.model` uses the same served-ID semantics as `per_turn[].model`, and `last_turn.requested_model` is omitted when empty or equal to `last_turn.model` ([#1548](https://github.com/go-steer/core-agent/issues/1548)).
+- **Side-usage appends** (subagents, subtasks, approver, digest summarizers) emit **totals-only** `usage-update` frames mid-turn with `last_turn` omitted ([#1203](https://github.com/go-steer/core-agent/issues/1203)), updating live session totals and `by_model` without overwriting the parent conversation's per-turn footer or context fill gauge. Stream-open snapshots omit `last_turn` the same way.
 
 ## Peer / hub endpoints
 
@@ -787,7 +808,7 @@ Two limits a client should know:
 - **The wait is bounded** (2s). A wedged pump or a subscriber replaying a long backlog degrades to the old unordered delivery rather than stalling the turn — the daemon logs a line naming the seq it gave up on. Ordering is the strong default, not a wire guarantee a client can assume without a fallback.
 - **It does not delay the answer.** Only the terminal frame is held; the `agent` frames themselves are neither slowed nor reordered, so what an operator sees appears exactly as soon as it did before.
 
-`status-update` (idle) and the cumulative `usage-update` follow the terminal frame, in that order.
+`status-update` (idle) and the cumulative `usage-update` follow the terminal frame, in that order. Side-usage appends (subagents, subtasks, approver, digest summarizers) may also emit totals-only `usage-update` frames (`last_turn` omitted) mid-turn; see [`usage-update` SSE frames](#usage-update-sse-frames).
 
 ### `capabilities` frame
 

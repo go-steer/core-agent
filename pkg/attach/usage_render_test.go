@@ -212,6 +212,46 @@ func TestRenderUsage_ServedModelDiffersFromRequested(t *testing.T) {
 	}
 }
 
+func TestRenderUsage_MarksSideTurns(t *testing.T) {
+	t.Parallel()
+	info := UsageInfo{
+		Overall: UsageTotals{
+			Turns: 3, InputTokens: 200_000, InputTokensUncached: 200_000, OutputTokens: 1_300, CostUSD: 0.44,
+		},
+		PerTurn: []UsageTurn{
+			{
+				Turn: 1, At: time.Date(2026, 11, 15, 10, 0, 0, 0, time.UTC),
+				Model: "claude-opus-5", InputTokens: 40_000, OutputTokens: 300, CostUSD: 0.30,
+				Side: false,
+			},
+			{
+				Turn: 2, At: time.Date(2026, 11, 15, 10, 0, 5, 0, time.UTC),
+				Model: "claude-haiku-4-5", InputTokens: 150_000, OutputTokens: 500, CostUSD: 0.12,
+				Side: true,
+			},
+			{
+				Turn: 3, At: time.Date(2026, 11, 15, 10, 0, 10, 0, time.UTC),
+				Model: "gemini-4-carbon", RequestedModel: "gemini-4-hydrogen",
+				InputTokens: 10_000, OutputTokens: 500, CostUSD: 0.02,
+				Side: true,
+			},
+		},
+	}
+	got := RenderUsage(info)
+	line1 := extractLineWith(t, got, "#1 ")
+	if strings.Contains(line1, "[side]") {
+		t.Errorf("non-side turn #1 must not carry [side] tag: %q", line1)
+	}
+	line2 := extractLineWith(t, got, "#2 ")
+	if !strings.Contains(line2, "claude-haiku-4-5 [side]") {
+		t.Errorf("side turn #2 missing [side] tag: %q", line2)
+	}
+	line3 := extractLineWith(t, got, "#3 ")
+	if !strings.Contains(line3, "4-carbon (requested 4-hydrogen) [side]") {
+		t.Errorf("switched side turn #3 missing served/requested + [side] tag: %q", line3)
+	}
+}
+
 func TestRenderUsage_LongSessionTruncation(t *testing.T) {
 	t.Parallel()
 	// 50 turns → per-turn section caps at 20 with a "(last 20 of 50)"

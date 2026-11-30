@@ -946,11 +946,11 @@ type triggerDeadlineCtx struct {
 	dl   time.Time
 }
 
-func newTriggerDeadlineCtx(parent context.Context) *triggerDeadlineCtx {
+func newTriggerDeadlineCtx(parent context.Context, remaining time.Duration) *triggerDeadlineCtx {
 	return &triggerDeadlineCtx{
 		Context: parent,
 		done:    make(chan struct{}),
-		dl:      time.Now().Add(time.Hour),
+		dl:      time.Now().Add(remaining),
 	}
 }
 
@@ -1015,7 +1015,7 @@ func TestDeadlineExceeded_CountsAsTransientFailureAndEscalatesMechanically(t *te
 	plantEvent(t, a, genai.RoleUser, "history over threshold during slow summarizer")
 
 	runTimedOutTurn := func() {
-		ctx := newTriggerDeadlineCtx(context.Background())
+		ctx := newTriggerDeadlineCtx(context.Background(), time.Hour)
 		curCtxMu.Lock()
 		curCtx = ctx
 		curCtxMu.Unlock()
@@ -1190,17 +1190,18 @@ func (s *hookAppendService) AppendEvent(ctx context.Context, sess session.Sessio
 	return s.Service.AppendEvent(ctx, sess, ev)
 }
 
-// If the caller's turn deadline is still live on entry to
-// fallBackToMechanicalCompaction and expires mid-mechanicalCompact,
-// the detached mechanicalFallbackTimeout context must still persist
-// the mechanical boundary against the ctx-aware SQLite store.
+// If the caller's turn deadline has less than mechanicalFallbackTimeout
+// left on entry to fallBackToMechanicalCompaction and expires
+// mid-mechanicalCompact, the detached mechanicalFallbackTimeout context
+// must still persist the mechanical boundary against the ctx-aware
+// SQLite store.
 func TestDeadlineExpiresDuringMechanicalFallback_StillPersistsBoundary(t *testing.T) {
 	t.Parallel()
 	h, cleanup := openTestEventLog(t)
 	defer cleanup()
 	createTestSession(t, h, "core-agent", "u", "s-1234-dl-mid")
 
-	callerCtx := newTriggerDeadlineCtx(context.Background())
+	callerCtx := newTriggerDeadlineCtx(context.Background(), mechanicalFallbackTimeout/2)
 	svc := &hookAppendService{
 		Service: h.Service,
 		onMech: func(mechCtx context.Context, next func(context.Context) error) error {
@@ -1248,9 +1249,57 @@ func TestDeadlineExpiresDuringMechanicalFallback_StillPersistsBoundary(t *testin
 	}
 }
 
-// A deadline-bearing caller context that is explicitly canceled while
-// mechanicalCompact runs must propagate cancellation to mechCtx via
-// AfterFunc and roll back cleanly without logging a storage failure.
+// When the caller's turn deadline still has plenty of time remaining
+// (>= mechanicalFallbackTimeout), fallBackToMechanicalCompaction must
+// keep the caller's longer deadline rather than shrinking it to 5s.
+func TestFarCallerDeadline_PreservedDuringMechanicalFallback(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-dl-far")
+
+	callerCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	callerDL, _ := callerCtx.Deadline()
+
+	var seenDL time.Time
+	var seenOK bool
+	svc := &hookAppendService{
+		Service: h.Service,
+		onMech: func(mechCtx context.Context, next func(context.Context) error) error {
+			seenDL, seenOK = mechCtx.Deadline()
+			return next(mechCtx)
+		},
+	}
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1234-dl-far"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history with long turn deadline")
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(callerCtx)
+
+	if !seenOK || !seenDL.Equal(callerDL) {
+		t.Fatalf("mechCtx deadline = (%v, %v), want preserved caller deadline %v", seenDL, seenOK, callerDL)
+	}
+	if b := latestBoundaryEvent(t, a); b == nil || b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Fatalf("boundary = %v, want persisted mechanical boundary", b)
+	}
+}
+
+// A deadline-bearing caller context that detaches into
+// mechanicalFallbackTimeout (<5s remaining) and is explicitly canceled
+// while mechanicalCompact runs must propagate cancellation to mechCtx
+// via AfterFunc and roll back cleanly without logging a storage failure.
 func TestDeadlineContextCanceledDuringMechanicalFallback_StillAborts(t *testing.T) {
 	t.Parallel()
 	h, cleanup := openTestEventLog(t)
@@ -1259,7 +1308,7 @@ func TestDeadlineContextCanceledDuringMechanicalFallback_StillAborts(t *testing.
 
 	parent, cancelParent := context.WithCancel(context.Background())
 	defer cancelParent()
-	callerCtx, cancelTimeout := context.WithTimeout(parent, time.Hour)
+	callerCtx, cancelTimeout := context.WithTimeout(parent, mechanicalFallbackTimeout-500*time.Millisecond)
 	defer cancelTimeout()
 
 	svc := &hookAppendService{

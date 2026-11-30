@@ -241,10 +241,12 @@ func (a *Agent) mechanicalCompact(ctx context.Context) (CompactionResult, error)
 	return CompactionResult{SummaryEventID: id, SummaryText: summary}, nil
 }
 
-// mechanicalFallbackTimeout bounds local mechanical compaction
-// persistence when the caller's turn deadline (e.g. perTurnTimeout)
-// expired during the summarizer call and escalation is writing the
-// fallback boundary against a ctx-aware session store.
+// mechanicalFallbackTimeout is the minimum persistence budget granted
+// to local mechanical compaction when the caller's turn deadline (e.g.
+// perTurnTimeout) has already expired or has less than this budget
+// remaining, so escalation can still write the fallback boundary
+// against a ctx-aware session store without cutting short a longer
+// remaining turn deadline.
 const mechanicalFallbackTimeout = 5 * time.Second
 
 // fallBackToMechanicalCompaction is the escalation runPendingCompaction
@@ -268,15 +270,14 @@ const mechanicalFallbackTimeout = 5 * time.Second
 // already the fallback path; a fallback that can fail the turn it was
 // added to protect is not a fallback.
 func (a *Agent) fallBackToMechanicalCompaction(ctx context.Context, summarizerErr error) {
-	// Detach any caller deadline — whether already expired during the
-	// summarizer call or about to expire while mechanicalCompact runs —
-	// into a bounded mechanicalFallbackTimeout so a turn timeout (e.g.
-	// perTurnTimeout) does not abort local fallback persistence against
-	// a ctx-aware session store (#974, #1234). Explicit cancellation
-	// (context.Canceled) stays wired so an operator interrupt still
-	// aborts cleanly below.
+	// Guarantee at least mechanicalFallbackTimeout for local fallback
+	// persistence when the caller's turn deadline has already expired or
+	// has less than mechanicalFallbackTimeout left, while preserving any
+	// longer remaining caller deadline intact (#974, #1234). Explicit
+	// cancellation (context.Canceled) stays wired so an operator
+	// interrupt still aborts cleanly below.
 	mechCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); hasDeadline || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if dl, hasDeadline := ctx.Deadline(); (hasDeadline && time.Until(dl) < mechanicalFallbackTimeout) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		var cancel context.CancelFunc
 		mechCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), mechanicalFallbackTimeout)
 		defer cancel()

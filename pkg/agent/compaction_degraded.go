@@ -52,6 +52,7 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -82,17 +83,26 @@ import (
 const AssumedContextWindowSize = 128_000
 
 // MechanicalCompactionAfterFailures is how many consecutive summarizer
-// failures it takes before compaction falls back to mechanical
-// truncation.
+// failures (of any kind) it takes before compaction falls back to
+// mechanical truncation.
 //
-// Two, not one: a single failure is frequently a transient the very next
-// attempt clears (models.RetryPolicy already absorbs the common 429),
-// and spending a whole compaction window on a mechanical truncation that
-// a retry would have summarized properly is a real loss. Two consecutive
-// failures against a threshold that keeps re-arming is a summarizer that
-// is not coming back on this turn. The old behaviour — pure exponential
-// backoff — reached 32-turn cooldowns while history grew the entire
-// time, so the bound this replaces was no bound at all.
+// Two, not one: a single transient failure (429, 5xx, timeout) is
+// frequently a blip the next attempt clears (models.RetryPolicy already
+// absorbs the common 429), and spending a whole compaction window on a
+// mechanical truncation that a retry would have summarized properly is
+// a real loss. Two consecutive failures against a threshold that keeps
+// re-arming is a summarizer that is not coming back on this turn. The
+// old behaviour — pure exponential backoff — reached 32-turn cooldowns
+// while history grew the entire time, so the bound this replaces was no
+// bound at all.
+//
+// Deterministic empty-summary failures (ErrEmptySummary) short-circuit
+// this threshold and fall back to mechanical truncation immediately on
+// the first occurrence (#1234): a short per-incident session never
+// outlives a multi-turn backoff to reach a second attempt. They still
+// increment the shared consecutive-failure counter, which resets only
+// on a successful summary, so the next refill cycle probes once and
+// escalates immediately if the summarizer fails again.
 const MechanicalCompactionAfterFailures = 2
 
 // MechanicalCompactionKey marks a boundary event whose summary was
@@ -231,10 +241,20 @@ func (a *Agent) mechanicalCompact(ctx context.Context) (CompactionResult, error)
 	return CompactionResult{SummaryEventID: id, SummaryText: summary}, nil
 }
 
+// mechanicalFallbackTimeout is the minimum persistence budget granted
+// to local mechanical compaction when the caller's turn deadline (e.g.
+// perTurnTimeout) has already expired or has less than this budget
+// remaining, so escalation can still write the fallback boundary
+// against a ctx-aware session store without cutting short a longer
+// remaining turn deadline.
+const mechanicalFallbackTimeout = 5 * time.Second
+
 // fallBackToMechanicalCompaction is the escalation runPendingCompaction
-// takes once the summarizer has failed enough times in a row to stop
-// being worth waiting for. summarizerErr is the failure that triggered
-// it, carried only so the operator notice can name the cause.
+// takes immediately on an empty summary (ErrEmptySummary, #1234) or
+// once consecutive summarizer failures reach
+// MechanicalCompactionAfterFailures in a row (#974). summarizerErr is
+// the failure that triggered it, carried only so the operator notice
+// can name the cause.
 //
 // Clears the exponential cooldown on success. The cooldown exists to
 // stop us re-paying for a doomed summarizer call every turn; once the
@@ -250,18 +270,66 @@ func (a *Agent) mechanicalCompact(ctx context.Context) (CompactionResult, error)
 // already the fallback path; a fallback that can fail the turn it was
 // added to protect is not a fallback.
 func (a *Agent) fallBackToMechanicalCompaction(ctx context.Context, summarizerErr error) {
-	res, err := a.mechanicalCompact(ctx)
+	// Guarantee at least mechanicalFallbackTimeout for local fallback
+	// persistence when the caller's turn deadline has already expired or
+	// has less than mechanicalFallbackTimeout left, while preserving any
+	// longer remaining caller deadline intact (#974, #1234). Explicit
+	// cancellation (context.Canceled) stays wired so an operator
+	// interrupt still aborts cleanly below.
+	mechCtx := ctx
+	if dl, hasDeadline := ctx.Deadline(); (hasDeadline && time.Until(dl) < mechanicalFallbackTimeout) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		var cancel context.CancelFunc
+		mechCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), mechanicalFallbackTimeout)
+		defer cancel()
+		stopCancel := context.AfterFunc(ctx, func() {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				cancel()
+			}
+		})
+		defer stopCancel()
+		if errors.Is(ctx.Err(), context.Canceled) {
+			cancel()
+		}
+	}
+	res, err := a.mechanicalCompact(mechCtx)
 	switch {
 	case errors.Is(err, errNothingToTruncate):
 		// The window is already empty, so there was nothing for the
-		// escalation to do. Not worth an operator's attention.
+		// escalation to do. Clear any armed cooldown (nothing to back
+		// off from) and stay quiet — not worth an operator's attention.
+		a.mu.Lock()
+		a.compactionCooldown = 0
+		a.mu.Unlock()
+		return
+	case err != nil && errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled):
+		// The caller explicitly cancelled while the mechanical fallback
+		// was reading/appending to the session store — storage did not
+		// fail. Requiring both ctx.Err() and err to report Canceled
+		// keeps an unrelated storage error that coincides with
+		// cancellation visible on the failure branch below. Restore the
+		// prior failure count, clear the armed backoff, and re-arm
+		// pending so the next turn tries cleanly without logging or
+		// writing a spurious fallback-failure row.
+		a.mu.Lock()
+		if a.compactionFailures > 0 {
+			a.compactionFailures--
+		}
+		a.compactionCooldown = 0
+		a.compactionPending = true
+		a.mu.Unlock()
 		return
 	case err != nil:
 		// Both strategies are down. This is the one case with no
 		// remaining defence against context growth, so it is reported
-		// as a failure rather than as a degradation.
-		log.Printf("agent:%s mechanical compaction fallback also failed: %v", a.logSessionSuffix(), err)
-		a.recordContextReductionFailure(wire.ContextReductionCompaction, err, 0, 0)
+		// as a failure rather than as a degradation — carrying the
+		// backoff that stays armed in memory so the log and failure
+		// row agree with the agent's state.
+		a.mu.Lock()
+		failures, cooldown := a.compactionFailures, a.compactionCooldown
+		a.mu.Unlock()
+		log.Printf("agent:%s mechanical compaction fallback also failed (backing off %d turns): %v",
+			a.logSessionSuffix(), cooldown, err)
+		a.recordContextReductionFailure(wire.ContextReductionCompaction, err, failures, cooldown)
 		return
 	}
 	a.mu.Lock()

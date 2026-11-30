@@ -16,6 +16,8 @@ package models
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"iter"
 	"testing"
 
@@ -70,5 +72,34 @@ func TestAdapt_StreamedCallCountsOnce(t *testing.T) {
 	}
 	if commits != 1 || input != 100 {
 		t.Errorf("committed %d turns, %d input tokens; want 1 turn, 100 tokens", commits, input)
+	}
+}
+
+type emptyResponseLLM struct{}
+
+func (emptyResponseLLM) Name() string { return "empty-resp" }
+
+func (emptyResponseLLM) GenerateContent(_ context.Context, _ *llm.Request, _ bool) iter.Seq2[*llm.Response, error] {
+	return func(yield func(*llm.Response, error) bool) {
+		yield(nil, fmt.Errorf("gemini: empty (%w)", llm.ErrEmptyResponse))
+	}
+}
+
+// TestAdapt_EmptyResponseMatchesSentinel pins that models.Adapt (used
+// by pkg/models/profiles as well as the direct facades) preserves
+// errors.Is(err, models.ErrEmptyResponse) for core-models'
+// llm.ErrEmptyResponse sentinel (#1234).
+func TestAdapt_EmptyResponseMatchesSentinel(t *testing.T) {
+	t.Parallel()
+	m := Adapt(emptyResponseLLM{})
+	var got error
+	for _, err := range m.GenerateContent(context.Background(), &adkmodel.LLMRequest{}, false) {
+		got = err
+	}
+	if !errors.Is(got, ErrEmptyResponse) {
+		t.Fatalf("adapted error %v does not match models.ErrEmptyResponse", got)
+	}
+	if !errors.Is(got, llm.ErrEmptyResponse) {
+		t.Fatalf("adapted error %v does not match core-models llm.ErrEmptyResponse", got)
 	}
 }

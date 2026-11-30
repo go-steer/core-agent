@@ -12,62 +12,48 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// The summarizer's text-less-response path (#908).
+// The summarizer's text-less-response path (#908, #1234).
 //
-// `model returned no summary text` fired twice on a live GKE session and
-// said nothing about why. What follows is what the code establishes
-// about how that branch is reached — not a diagnosis of the live run,
-// which is not settled.
+// `model returned no summary text` can arrive by two routes:
 //
-// The Gemini adapter already has an empty-response layer (#220):
-// wrapEmptyTailDetection synthesises ErrEmptyResponse when a call
-// produces no USABLE response, and retryOnceOnEmpty retries the whole
-// call once before surfacing it. Both would reach runSummarizer as an
-// ERROR, and the message would have been `...: generate: ...`. So the
-// message we actually saw means the adapter judged the response usable
-// and returned it with a nil error, and the summarizer still found no
-// text on it. pkg/models/gemini.isUsableResponse says when that happens:
-// a response counts as usable if it has parts, OR a non-STOP finish
-// reason, OR an error code.
+//  1. A response the Gemini adapter judged usable (core-models
+//     dialect/gemini/wrap.go:usable — it carries parts, a non-STOP
+//     finish reason, or an error code) that still yields no answer text:
+//     a candidate with no parts and MAX_TOKENS / SAFETY / RECITATION, a
+//     thought-signature-only or thought-only part, or (before #1234
+//     added models.WithoutBuiltins to runSummarizer) a server-side
+//     built-in invocation.
 //
-// ADK's converter (internal/llminternal/converters.Genai2LLMResponse)
-// supplies the shape that satisfies the second and third of those with
-// no text at all: a candidate with no content parts and a finish reason
-// other than STOP is converted into a SUCCESSFUL LLMResponse carrying
-// ErrorCode/FinishReason and a nil Content. MAX_TOKENS, SAFETY,
-// RECITATION and friends all land there. The other reachable shape is a
-// response whose parts carry no `.Text` — a thought-signature-only part,
-// or a server-side built-in invocation (the summarizer request declares
-// no function tools, so Gemini 3 built-ins ARE injected into it).
+//  2. A bare STOP or candidate-less response that the Gemini adapter
+//     synthesises into models.ErrEmptyResponse after its own single
+//     retry (#220). summarizeWithRetry classifies models.ErrEmptyResponse
+//     as *EmptySummaryError too (without burning another retry on top of
+//     the adapter's), matching /btw in btw.go so every empty-summary
+//     shape lands under ErrEmptySummary.
 //
-// Note what this rules out. A Vertex 429 surfaces from the genai client
-// as a transport error, becomes `failed to call model` inside ADK, and
-// reaches runSummarizer through the `err != nil` arm with a completely
-// different message. The 429s in the same live session are correlated;
-// nothing here shows them to be the mechanism.
+// Note what this rules out. A Vertex 429, 5xx, or network timeout
+// reaches runSummarizer through the `err != nil` arm without matching
+// models.ErrEmptyResponse, stays wrapped as `generate: <err>`, and does
+// NOT match ErrEmptySummary.
 //
-// Two things follow, and both are worth doing whatever the ultimate
-// provider-side cause turns out to be:
+// Three things follow:
+//
+//   - Suppress server-side built-ins (models.WithoutBuiltins in
+//     runSummarizer) so the summarizer cannot invoke google_search /
+//     url_context / web_search instead of writing summary prose (#1234).
 //
 //   - Say why. The provider's explanation is right there on the response
-//     and was being discarded. /btw already extracts it for its own
-//     one-shot call (emptyAnswerDetail in btw.go); the summarizer is the
-//     other one-shot caller and never got the same treatment. This is
-//     also the evidence that would settle the live case: with it, the
-//     next occurrence names its finish reason in the log and in the
-//     eventlog row.
+//     and is carried into EmptySummaryError.Detail in the same vocabulary
+//     /btw uses (emptyAnswerDetail in btw.go).
 //
-//   - Retry the ones a retry can fix. An empty summary with no
-//     explanation is the shape #220 documents as usually transient, and
-//     one retry is cheap next to losing a compaction. An empty summary
-//     the provider EXPLAINED with a terminal reason is a property of the
-//     input, and a byte-identical retry buys a second bill and the same
-//     answer. The split is below.
-//
-// The retry is capped at one extra attempt inside a single call, so the
-// no-infinite-retry property the pending-drain paths rely on is
-// unchanged: they still clear their pending flag on failure, and
-// compaction still backs off exponentially on top.
+//   - Retry the ones a retry can fix, and fall back mechanically when
+//     summarization still comes back empty. An empty summary with no
+//     terminal explanation is retried once inside a single call; an
+//     empty summary the provider EXPLAINED with a terminal reason is not
+//     retried. On the automatic compaction path (runPendingCompaction),
+//     any ErrEmptySummary falls back to mechanical truncation
+//     immediately rather than waiting behind a multi-turn backoff (#1234),
+//     while transient provider errors still back off exponentially.
 
 package agent
 
@@ -92,13 +78,16 @@ import (
 // difference is invisible in a wrapped error string.
 var ErrEmptySummary = errors.New("model returned no summary text")
 
-// EmptySummaryError reports a summarizer call that completed without
-// error and produced no text.
+// EmptySummaryError reports a summarizer call that produced no summary
+// text — either a completed response carrying no answer text, or a
+// provider-synthesized models.ErrEmptyResponse (bare STOP / empty
+// candidate list).
 //
 // Detail is the provider's own explanation, in the vocabulary /btw
-// already uses: "finish_reason=MAX_TOKENS", "error=SAFETY: ...". It is
-// empty when the provider offered none, which is itself a signal — that
-// is the unexplained shape, and the one this code retries.
+// already uses: "finish_reason=STOP", "finish_reason=MAX_TOKENS",
+// "error=SAFETY: ...". It is empty when the provider offered none,
+// which is itself a signal — that is the unexplained shape, and the
+// one this code retries.
 //
 // Attempts is how many summarizer calls were made before giving up, so a
 // reader can tell a retried-and-still-empty failure from one that was
@@ -212,8 +201,9 @@ func retryableEmptySummary(at summarizerAttempt) bool {
 // real spend and the /stats total (and therefore the cost ceilings that
 // read it) must not under-report because the call produced nothing.
 //
-// A cancelled context ends the loop rather than spending a retry on a
-// caller that has already gone away.
+// A cancelled context ends the loop and returns ctx.Err() rather than
+// spending a retry or reporting an empty summary on a caller that has
+// already gone away.
 func (a *Agent) summarizeWithRetry(ctx context.Context, operation string, req *adkmodel.LLMRequest) (string, error) {
 	const maxAttempts = 2
 	var last summarizerAttempt
@@ -222,6 +212,25 @@ func (a *Agent) summarizeWithRetry(ctx context.Context, operation string, req *a
 		attempts++
 		at, err := a.summarizeOnce(ctx, req)
 		if err != nil {
+			if ctx.Err() != nil {
+				if errors.Is(err, ctx.Err()) {
+					return "", fmt.Errorf("agent: %s: generate: %w", operation, err)
+				}
+				return "", fmt.Errorf("agent: %s: generate: %w", operation, ctx.Err())
+			}
+			if errors.Is(err, models.ErrEmptyResponse) {
+				// The provider adapter already synthesized and retried a
+				// bare empty response (#220, #1234). Classify it as
+				// ErrEmptySummary without burning another retry on top
+				// of the adapter's, matching AskSideQuestion in btw.go
+				// so callers and auto-compaction's immediate mechanical
+				// fallback treat every text-less outcome uniformly.
+				detail := at.detail
+				if detail == "" {
+					detail = last.detail
+				}
+				return "", &EmptySummaryError{Operation: operation, Detail: detail, Attempts: attempts}
+			}
 			return "", fmt.Errorf("agent: %s: generate: %w", operation, err)
 		}
 		if at.text != "" {
@@ -231,8 +240,15 @@ func (a *Agent) summarizeWithRetry(ctx context.Context, operation string, req *a
 			}
 			return at.text, nil
 		}
+		// A stream that ended empty because the caller's context was
+		// cancelled or timed out is a cancellation, not an empty summary;
+		// returning ErrEmptySummary here would trigger immediate lossy
+		// mechanical truncation on an aborted turn.
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("agent: %s: generate: %w", operation, ctx.Err())
+		}
 		last = at
-		if attempts >= maxAttempts || ctx.Err() != nil || !retryableEmptySummary(at) {
+		if attempts >= maxAttempts || !retryableEmptySummary(at) {
 			break
 		}
 		log.Printf("agent:%s %s: model returned no summary text (%s) — retrying once",
@@ -273,9 +289,11 @@ func (a *Agent) summarizeOnce(ctx context.Context, req *adkmodel.LLMRequest) (su
 		if err != nil {
 			// Record what the failed attempt already burned before
 			// bailing — a partial stream that then errors still cost
-			// prompt tokens.
+			// prompt tokens. Return whatever diagnostic detail was
+			// already observed (e.g. a flushed finish_reason=STOP
+			// preceding models.ErrEmptyResponse).
 			a.recordInternalLLMUsage(a.model.Name(), lastModelVersion, lastIn, lastOut, lastMeta, lastCustom)
-			return summarizerAttempt{}, err
+			return out, err
 		}
 		if resp != nil && resp.ModelVersion != "" {
 			lastModelVersion = resp.ModelVersion
@@ -304,7 +322,7 @@ func (a *Agent) summarizeOnce(ctx context.Context, req *adkmodel.LLMRequest) (su
 			continue
 		}
 		for _, p := range resp.Content.Parts {
-			if p != nil && p.Text != "" {
+			if p != nil && !p.Thought && p.Text != "" {
 				b.WriteString(p.Text)
 			}
 		}

@@ -20,16 +20,24 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"iter"
+	"log"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 
+	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
+	"github.com/go-steer/core-agent/v3/pkg/models"
 	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
 
@@ -389,6 +397,1080 @@ func TestMechanicalCompact_EmptyWindowIsNotReportedAsAFailure(t *testing.T) {
 	a.fallBackToMechanicalCompaction(context.Background(), errors.New("summarizer down"))
 	if got := countContextReductionDegradedRows(t, a); got != 0 {
 		t.Errorf("degraded rows for an empty window = %d, want 0", got)
+	}
+}
+
+// ---------------------------------------------------------------
+// #1234 — immediate mechanical fallback on empty summary
+// ---------------------------------------------------------------
+
+// A short per-incident session lives 2–3 turns and never outlives a
+// two-turn backoff to reach MechanicalCompactionAfterFailures. When the
+// summarizer returns an empty summary (STOP-no-text, provider
+// ErrEmptyResponse, or terminal MAX_TOKENS), auto-compaction must fall
+// back to mechanical truncation on the FIRST failure, clear cooldown,
+// and record both the failure row (without cooldown_turns) and the
+// degraded row (#1234).
+func TestEmptySummary_FallsBackMechanicallyOnFirstAttempt(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		llm  func() adkmodel.LLM
+	}{
+		{
+			name: "STOP with thought-signature-only part",
+			llm:  func() adkmodel.LLM { return &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}} },
+		},
+		{
+			name: "provider ErrEmptyResponse on bare STOP",
+			llm: func() adkmodel.LLM {
+				return &providerEmptyLLM{
+					flushed: &adkmodel.LLMResponse{FinishReason: genai.FinishReasonStop, TurnComplete: true},
+					err:     fmt.Errorf("gemini: empty (%w)", models.ErrEmptyResponse),
+				}
+			},
+		},
+		{
+			name: "terminal MAX_TOKENS",
+			llm: func() adkmodel.LLM {
+				return &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessWithReason(genai.FinishReasonMaxTokens)}}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, cleanup := openTestEventLog(t)
+			defer cleanup()
+			sid := "s-1234-" + strings.ReplaceAll(tc.name, " ", "-")
+			createTestSession(t, h, "core-agent", "u", sid)
+
+			a, err := New(tc.llm(),
+				WithEventLog(h),
+				WithSession("u", sid),
+				WithCompactor(NewDefaultCompactor()),
+			)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			plantEvent(t, a, genai.RoleUser, "investigate pod crashloop in prod")
+			plantEvent(t, a, genai.RoleModel, "checked events, saw OOMKill")
+
+			// Single compaction attempt — no extra turns to burn off a backoff.
+			a.mu.Lock()
+			a.compactionPending = true
+			a.mu.Unlock()
+			a.runPendingCompaction(context.Background())
+
+			boundary := latestBoundaryEvent(t, a)
+			if boundary == nil {
+				t.Fatal("no mechanical boundary written on first empty summary; short session stayed unbounded")
+			}
+			if boundary.CustomMetadata[MechanicalCompactionKey] != true {
+				t.Errorf("boundary metadata = %v, want %s=true", boundary.CustomMetadata, MechanicalCompactionKey)
+			}
+			text := boundaryText(boundary)
+			if !strings.Contains(text, "MECHANICALLY") || !strings.Contains(text, "investigate pod crashloop in prod") {
+				t.Errorf("unexpected mechanical boundary text:\n%s", text)
+			}
+
+			a.mu.Lock()
+			cooldown, failures := a.compactionCooldown, a.compactionFailures
+			a.mu.Unlock()
+			if cooldown != 0 {
+				t.Errorf("compactionCooldown = %d after immediate mechanical fallback, want 0", cooldown)
+			}
+			if failures != 1 {
+				t.Errorf("compactionFailures = %d, want 1", failures)
+			}
+
+			// Both durable rows land: failure (with no cooldown_turns) + degraded.
+			var failEv *session.Event
+			for _, ev := range allEventLogEvents(t, a) {
+				if op, _, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction {
+					failEv = ev
+					break
+				}
+			}
+			if failEv == nil {
+				t.Fatal("missing context-reduction-failed row")
+			}
+			if _, hasCooldown := failEv.CustomMetadata["cooldown_turns"]; hasCooldown {
+				t.Errorf("failure row carried cooldown_turns=%v on immediate fallback, want omitted", failEv.CustomMetadata["cooldown_turns"])
+			}
+			op, detail := findContextReductionDegradedRow(t, a)
+			if op != wire.ContextReductionMechanical {
+				t.Errorf("degraded op = %q, want %q", op, wire.ContextReductionMechanical)
+			}
+			if !strings.Contains(detail, "model returned no summary text") {
+				t.Errorf("degraded detail = %q, want empty-summary cause", detail)
+			}
+		})
+	}
+}
+
+// End-to-end short-session check via Agent.Run: turn 1 pushes context
+// over threshold; turn 2's pre-turn compaction gets finish_reason=STOP
+// with no text and must bound the window mechanically BEFORE turn 2's
+// model call runs, so turn 2's request sees the mechanical summary
+// instead of the full pre-boundary history (#1234).
+type sideCallSplitLLM struct {
+	mu           sync.Mutex
+	mainResp     string
+	mainTokensIn int32
+	summarizer   *adkmodel.LLMResponse
+	mainReqs     []*adkmodel.LLMRequest
+}
+
+func (l *sideCallSplitLLM) Name() string { return "gemini-3.5-flash" }
+
+func (l *sideCallSplitLLM) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	l.mu.Lock()
+	isSide := models.SideCallName(ctx) == "summarizer"
+	if isSide {
+		resp := l.summarizer
+		l.mu.Unlock()
+		return func(yield func(*adkmodel.LLMResponse, error) bool) {
+			yield(resp, nil)
+		}
+	}
+	l.mainReqs = append(l.mainReqs, req)
+	text := l.mainResp
+	inTok := l.mainTokensIn
+	l.mu.Unlock()
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		yield(&adkmodel.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: text}}},
+			FinishReason: genai.FinishReasonStop,
+			TurnComplete: true,
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount:     inTok,
+				CandidatesTokenCount: 50,
+				TotalTokenCount:      inTok + 50,
+			},
+		}, nil)
+	}
+}
+
+func TestEmptySummary_ShortSessionEndToEndBoundsContextOnTurn2(t *testing.T) {
+	t.Parallel()
+	// gemini-3.5-flash has a 1M window and mid-tier threshold 0.65
+	// (650K tokens). Turn 1 reports 700K input tokens so post-turn
+	// flags compactionPending; turn 2's summarizer returns STOP-no-text.
+	tr := usage.NewTracker()
+	llm := &sideCallSplitLLM{
+		mainResp:     "turn 1 reply",
+		mainTokensIn: 700_000,
+		summarizer:   textlessStop(),
+	}
+	a, err := New(llm,
+		WithUsageTracker(tr),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	// Turn 1: lands an incident prompt and crosses the compaction threshold.
+	// Feed usage through usage.TurnTap inline (the same discipline
+	// pkg/runner uses) so wrapWithCleanup's real post-turn hook
+	// (maybeMarkCompactionPending) sees the 700K fill and flags pending.
+	var tap usage.TurnTap
+	for ev, err := range a.Run(context.Background(), "INCIDENT-TURN-1-PAYLOAD") {
+		if err != nil {
+			t.Fatalf("turn 1 Run: %v", err)
+		}
+		tap.Observe(ev)
+		if u, ok := tap.Commit(ev); ok {
+			tr.AppendUsage(llm.Name(), u, usage.Pricing{})
+		}
+	}
+	if !a.compactionPendingForTest() {
+		t.Fatalf("compactionPending = false after turn 1 crossed threshold (used=%d)", tr.ContextWindowUsed())
+	}
+
+	// Turn 2: follow-up in the same short session. Pre-turn compaction
+	// hits STOP-no-text and must fall back mechanically immediately.
+	llm.mu.Lock()
+	llm.mainResp = "turn 2 reply"
+	llm.mainTokensIn = 5_000
+	llm.mu.Unlock()
+	for _, err := range a.Run(context.Background(), "follow-up check") {
+		if err != nil {
+			t.Fatalf("turn 2 Run: %v", err)
+		}
+	}
+
+	llm.mu.Lock()
+	reqs := append([]*adkmodel.LLMRequest(nil), llm.mainReqs...)
+	llm.mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("main requests = %d, want 2", len(reqs))
+	}
+	turn2Text := contentsText(reqs[1].Contents)
+	if !strings.Contains(turn2Text, "MECHANICALLY") {
+		t.Errorf("turn 2 request did not receive the mechanical compaction boundary; session stayed over threshold:\n%s", turn2Text)
+	}
+	// Slicing must drop the raw pre-boundary turn 1 user+model contents
+	// so turn 2 receives only [framed mechanical boundary, follow-up].
+	if got := len(reqs[1].Contents); got != 2 {
+		t.Errorf("turn 2 Contents len = %d, want 2 (sliced mechanical boundary + follow-up prompt)", got)
+	}
+}
+
+// After an immediate empty-summary mechanical fallback, cooldown is 0
+// so the next refill cycle probes the summarizer once; if it recovers,
+// compactionFailures resets to 0 and the new boundary is a real summary.
+func TestEmptySummary_RecoveryProbeResetsFailureCount(t *testing.T) {
+	t.Parallel()
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{
+		textlessStop(), // attempt 1 of cycle 1
+		textlessStop(), // retry of cycle 1
+		summaryResponse("# Current state\nreal summary recovered"),
+	}}
+	a, err := New(llm, WithCompactor(NewDefaultCompactor()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "turn 1")
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	if b := latestBoundaryEvent(t, a); b == nil || b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Fatalf("cycle 1 boundary = %v, want mechanical boundary", b)
+	}
+
+	// Refill cycle 2: summarizer now answers.
+	plantEvent(t, a, genai.RoleUser, "turn 2")
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	b := latestBoundaryEvent(t, a)
+	if b == nil {
+		t.Fatal("cycle 2 wrote no boundary")
+	}
+	if b.CustomMetadata[MechanicalCompactionKey] == true {
+		t.Errorf("cycle 2 boundary is still mechanical; want recovered real summary")
+	}
+	if !strings.Contains(boundaryText(b), "real summary recovered") {
+		t.Errorf("cycle 2 boundary text = %q, want recovered summary", boundaryText(b))
+	}
+	a.mu.Lock()
+	failures, cooldown := a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if failures != 0 || cooldown != 0 {
+		t.Errorf("after recovery: failures=%d cooldown=%d, want 0/0", failures, cooldown)
+	}
+}
+
+// When immediate mechanical fallback engages, the daemon log must say
+// so rather than claiming "backing off 2 turns" (#1234).
+// Not parallel: captures global logger.
+func TestEmptySummary_FallbackLogOmitsBackoff(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm, WithCompactor(NewDefaultCompactor()))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history over threshold")
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	got := buf.String()
+	if !strings.Contains(got, "auto-compaction failed") || !strings.Contains(got, "falling back to mechanical compaction") {
+		t.Errorf("log = %q, want auto-compaction failed + falling back to mechanical compaction", got)
+	}
+	if strings.Contains(got, "backing off") {
+		t.Errorf("log = %q, must not claim backing off on immediate fallback", got)
+	}
+}
+
+// Guard: if ErrEmptySummary triggers immediate mechanical fallback AND
+// mechanicalCompact itself fails (e.g. broken session store), the
+// backoff cooldown stays armed so subsequent turns don't retry-loop.
+type failAppendOnceService struct {
+	session.Service
+	mu         sync.Mutex
+	failAppend bool
+}
+
+func (s *failAppendOnceService) AppendEvent(ctx context.Context, sess session.Session, ev *session.Event) error {
+	s.mu.Lock()
+	fail := s.failAppend
+	s.mu.Unlock()
+	if fail {
+		return errors.New("simulated storage write failure")
+	}
+	return s.Service.AppendEvent(ctx, sess, ev)
+}
+
+func TestEmptySummary_MechanicalFallbackFailureKeepsBackoffArmed(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-mechfail")
+
+	svc := &failAppendOnceService{Service: h.Service}
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1234-mechfail"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history to compact")
+
+	svc.mu.Lock()
+	svc.failAppend = true
+	svc.mu.Unlock()
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	a.mu.Lock()
+	cooldown, failures := a.compactionCooldown, a.compactionFailures
+	a.mu.Unlock()
+	if cooldown != 2 {
+		t.Errorf("compactionCooldown = %d after failed mechanical fallback, want 2 to avoid retry loop", cooldown)
+	}
+	if failures != 1 {
+		t.Errorf("compactionFailures = %d, want 1", failures)
+	}
+	// The fallback-failure row written to the durable eventlog must
+	// surface the backoff that stayed armed in memory.
+	var fallbackRow *session.Event
+	for _, ev := range allEventLogEvents(t, a) {
+		if op, reason, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction && strings.Contains(reason, "mechanicalCompact") {
+			fallbackRow = ev
+			break
+		}
+	}
+	if fallbackRow == nil {
+		t.Fatal("missing fallback context-reduction-failed row")
+	}
+	if got := fallbackRow.CustomMetadata["cooldown_turns"]; got != float64(2) && got != 2 {
+		t.Errorf("fallback failure row cooldown_turns = %v (%T), want 2", got, got)
+	}
+	if got := fallbackRow.CustomMetadata["consecutive_failures"]; got != float64(1) && got != 1 {
+		t.Errorf("fallback failure row consecutive_failures = %v (%T), want 1", got, got)
+	}
+}
+
+// Contrast guard for #1234: a transient 429 rate-limit error must STILL
+// back off on failure 1 (no mechanical truncation yet, cooldown_turns
+// recorded on the failure row) and only escalate to mechanical
+// compaction once MechanicalCompactionAfterFailures consecutive
+// failures accumulate.
+func TestTransientRateLimit_StillBacksOffBeforeMechanicalFallback(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-429")
+
+	llm := &captureLLM{err: errors.New("Error 429, Status: RESOURCE_EXHAUSTED")}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSession("u", "s-1234-429"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history over threshold")
+
+	// Turn 1: transient 429 -> backs off 2 turns, NO mechanical boundary.
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	if b := latestBoundaryEvent(t, a); b != nil {
+		t.Fatalf("transient 429 truncated mechanically on first failure; want backoff first")
+	}
+	a.mu.Lock()
+	cooldown, failures := a.compactionCooldown, a.compactionFailures
+	a.mu.Unlock()
+	if failures != 1 || cooldown != 2 {
+		t.Errorf("after 1st 429: failures=%d cooldown=%d, want 1/2", failures, cooldown)
+	}
+	var sawCooldown bool
+	for _, ev := range allEventLogEvents(t, a) {
+		if op, _, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction {
+			if ev.CustomMetadata["cooldown_turns"] != nil {
+				sawCooldown = true
+			}
+		}
+	}
+	if !sawCooldown {
+		t.Errorf("failure row after transient 429 missing cooldown_turns")
+	}
+
+	// Turns 2 and 3: skipped by cooldown (still 1 LLM attempt).
+	for range 2 {
+		a.mu.Lock()
+		a.compactionPending = true
+		a.mu.Unlock()
+		a.runPendingCompaction(context.Background())
+	}
+	llm.mu.Lock()
+	callsDuringCooldown := len(llm.reqs)
+	llm.mu.Unlock()
+	if callsDuringCooldown != 1 {
+		t.Errorf("LLM calls during 2-turn cooldown = %d, want 1", callsDuringCooldown)
+	}
+
+	// Turn 4: 2nd failure reaches MechanicalCompactionAfterFailures -> mechanical fallback.
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	if b := latestBoundaryEvent(t, a); b == nil || b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Fatalf("after %d consecutive 429s, boundary = %v, want mechanical boundary", MechanicalCompactionAfterFailures, b)
+	}
+	// The 2nd failure escalated straight to mechanical compaction
+	// (clearing cooldown to 0), so its failure row must omit cooldown_turns.
+	var failRows []*session.Event
+	for _, ev := range allEventLogEvents(t, a) {
+		if op, _, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction {
+			failRows = append(failRows, ev)
+		}
+	}
+	if len(failRows) != 2 {
+		t.Fatalf("failure rows = %d, want 2", len(failRows))
+	}
+	if _, hasCooldown := failRows[1].CustomMetadata["cooldown_turns"]; hasCooldown {
+		t.Errorf("2nd failure row carried cooldown_turns=%v despite immediate mechanical fallback, want omitted", failRows[1].CustomMetadata["cooldown_turns"])
+	}
+}
+
+// An explicitly cancelled caller context (context.Canceled, e.g.
+// operator interrupt) during pre-turn compaction must never trigger
+// lossy mechanical truncation, increment failure counts, or write
+// failure/degraded rows — even when a prior failure already sat one
+// step below MechanicalCompactionAfterFailures. Pending is re-armed so
+// the next uncancelled turn compacts cleanly.
+func TestCancelledContext_DoesNotTriggerMechanicalFallback(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		priorFailures int
+	}{
+		{"cancelled on fresh session", 0},
+		{"cancelled with prior failure at threshold minus one", MechanicalCompactionAfterFailures - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h, cleanup := openTestEventLog(t)
+			defer cleanup()
+			sid := "s-1234-cancel-" + strings.ReplaceAll(tc.name, " ", "-")
+			createTestSession(t, h, "core-agent", "u", sid)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			llm := &cancelOnCallLLM{
+				cancel: cancel,
+				resp:   textlessStop(),
+			}
+			a, err := New(llm,
+				WithEventLog(h),
+				WithSession("u", sid),
+				WithCompactor(NewDefaultCompactor()),
+			)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			plantEvent(t, a, genai.RoleUser, "history that must not be mechanically truncated on cancel")
+
+			a.mu.Lock()
+			a.compactionFailures = tc.priorFailures
+			a.compactionPending = true
+			a.mu.Unlock()
+
+			a.runPendingCompaction(ctx)
+			if got := llm.callCount(); got != 1 {
+				t.Errorf("summarizer callCount = %d, want 1 (should reach summarizer before cancel)", got)
+			}
+
+			if b := latestBoundaryEvent(t, a); b != nil {
+				t.Fatalf("cancelled compaction wrote a mechanical boundary: %v", b)
+			}
+			a.mu.Lock()
+			pending, failures, cooldown := a.compactionPending, a.compactionFailures, a.compactionCooldown
+			a.mu.Unlock()
+			if !pending {
+				t.Errorf("compactionPending = false after cancel, want true (re-armed for next turn)")
+			}
+			if failures != tc.priorFailures {
+				t.Errorf("compactionFailures = %d, want unchanged %d", failures, tc.priorFailures)
+			}
+			if cooldown != 0 {
+				t.Errorf("compactionCooldown = %d, want 0", cooldown)
+			}
+			if n := countContextReductionRows(t, a); n != 0 {
+				t.Errorf("failure rows = %d after cancel, want 0", n)
+			}
+			if n := countContextReductionDegradedRows(t, a); n != 0 {
+				t.Errorf("degraded rows = %d after cancel, want 0", n)
+			}
+		})
+	}
+}
+
+// triggerDeadlineCtx is a deterministic deadline-bearing context whose
+// DeadlineExceeded fires only when expire() is called, avoiding wall-clock
+// races against SQLite pre-summarizer reads under load.
+type triggerDeadlineCtx struct {
+	context.Context
+	once sync.Once
+	done chan struct{}
+	mu   sync.Mutex
+	err  error
+	dl   time.Time
+}
+
+func newTriggerDeadlineCtx(parent context.Context, remaining time.Duration) *triggerDeadlineCtx {
+	return &triggerDeadlineCtx{
+		Context: parent,
+		done:    make(chan struct{}),
+		dl:      time.Now().Add(remaining),
+	}
+}
+
+func (c *triggerDeadlineCtx) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	dl := c.dl
+	c.mu.Unlock()
+	return dl, true
+}
+
+func (c *triggerDeadlineCtx) Done() <-chan struct{} { return c.done }
+
+func (c *triggerDeadlineCtx) Err() error {
+	c.mu.Lock()
+	err := c.err
+	c.mu.Unlock()
+	return err
+}
+
+func (c *triggerDeadlineCtx) expire() {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = context.DeadlineExceeded
+		c.dl = time.Now()
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
+// Unlike explicit context.Canceled, a caller deadline expiry (e.g. the
+// autonomous loop's perTurnTimeout) during a slow summarizer call IS a
+// real timeout: turn 1 must NOT silently re-arm and must NOT
+// immediately truncate — it records a transient failure with backoff —
+// and once MechanicalCompactionAfterFailures consecutive timeouts
+// accumulate, mechanical truncation bounds the window against the real
+// ctx-aware eventlog store (#974, #1234).
+func TestDeadlineExceeded_CountsAsTransientFailureAndEscalatesMechanically(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-deadline")
+
+	var curCtxMu sync.Mutex
+	var curCtx *triggerDeadlineCtx
+	llm := &cancelOnCallLLM{
+		cancel: func() {
+			curCtxMu.Lock()
+			c := curCtx
+			curCtxMu.Unlock()
+			c.expire()
+		},
+		resp: textlessStop(),
+	}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSession("u", "s-1234-deadline"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history over threshold during slow summarizer")
+
+	runTimedOutTurn := func() {
+		ctx := newTriggerDeadlineCtx(context.Background(), time.Hour)
+		curCtxMu.Lock()
+		curCtx = ctx
+		curCtxMu.Unlock()
+		a.mu.Lock()
+		a.compactionPending = true
+		a.mu.Unlock()
+		a.runPendingCompaction(ctx)
+	}
+
+	// Turn 1: deadline exceeded -> transient failure, backoff=2, NO mechanical truncation yet.
+	runTimedOutTurn()
+	if got := llm.callCount(); got != 1 {
+		t.Fatalf("turn 1 callCount = %d, want 1", got)
+	}
+	if b := latestBoundaryEvent(t, a); b != nil {
+		t.Fatalf("turn 1 deadline exceeded truncated mechanically; want backoff first")
+	}
+	a.mu.Lock()
+	pending, failures, cooldown := a.compactionPending, a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if pending {
+		t.Errorf("compactionPending = true after deadline exceeded, want false (must back off, not re-arm silently)")
+	}
+	if failures != 1 || cooldown != 2 {
+		t.Errorf("after 1st deadline exceeded: failures=%d cooldown=%d, want 1/2", failures, cooldown)
+	}
+	if n := countContextReductionRows(t, a); n != 1 {
+		t.Errorf("failure rows after 1st timeout = %d, want 1", n)
+	}
+
+	// Turns 2 and 3: skipped by cooldown (no new LLM calls).
+	for range 2 {
+		a.mu.Lock()
+		a.compactionPending = true
+		a.mu.Unlock()
+		a.runPendingCompaction(context.Background())
+	}
+	if got := llm.callCount(); got != 1 {
+		t.Errorf("callCount during cooldown = %d, want 1", got)
+	}
+
+	// Turn 4: 2nd consecutive deadline exceeded -> escalates to mechanical truncation
+	// and succeeds against the ctx-aware SQLite eventlog.
+	runTimedOutTurn()
+	if got := llm.callCount(); got != 2 {
+		t.Fatalf("turn 4 callCount = %d, want 2", got)
+	}
+	b := latestBoundaryEvent(t, a)
+	if b == nil || b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Fatalf("after %d consecutive timeouts, boundary = %v, want mechanical boundary", MechanicalCompactionAfterFailures, b)
+	}
+	a.mu.Lock()
+	failures, cooldown = a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if failures != 2 || cooldown != 0 {
+		t.Errorf("after mechanical fallback on 2nd timeout: failures=%d cooldown=%d, want 2/0", failures, cooldown)
+	}
+	if op, _ := findContextReductionDegradedRow(t, a); op != wire.ContextReductionMechanical {
+		t.Errorf("degraded op = %q, want %q", op, wire.ContextReductionMechanical)
+	}
+}
+
+// cancelOnAppendService cancels the caller's context when AppendEvent
+// is invoked for a compaction boundary and returns ctx.Err(), simulating
+// an operator interrupt landing while mechanicalCompact is writing to a
+// ctx-aware session store.
+type cancelOnAppendService struct {
+	session.Service
+	mu     sync.Mutex
+	armed  bool
+	cancel func()
+}
+
+func (s *cancelOnAppendService) AppendEvent(ctx context.Context, sess session.Session, ev *session.Event) error {
+	s.mu.Lock()
+	armed := s.armed
+	cancel := s.cancel
+	s.mu.Unlock()
+	if armed && ev != nil && ev.CustomMetadata != nil && ev.CustomMetadata[MechanicalCompactionKey] == true {
+		if cancel != nil {
+			cancel()
+		}
+		return ctx.Err()
+	}
+	return s.Service.AppendEvent(ctx, sess, ev)
+}
+
+// If the caller explicitly cancels ctx while mechanicalCompact is
+// executing inside fallBackToMechanicalCompaction, storage did not
+// fail: prior compactionFailures must be restored, cooldown cleared,
+// compactionPending re-armed, and NO "mechanical compaction fallback
+// also failed" log or fallback failure row written.
+// Not parallel: captures global logger.
+func TestCancelledDuringMechanicalFallback_RestoresStateAndRearmsPending(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-cancel-mech")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc := &cancelOnAppendService{Service: h.Service, cancel: cancel}
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1234-cancel-mech"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history to compact")
+
+	svc.mu.Lock()
+	svc.armed = true
+	svc.mu.Unlock()
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(ctx)
+
+	if b := latestBoundaryEvent(t, a); b != nil {
+		t.Fatalf("cancelled mechanical fallback wrote boundary: %v", b)
+	}
+	a.mu.Lock()
+	pending, failures, cooldown := a.compactionPending, a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if !pending {
+		t.Errorf("compactionPending = false after cancelled fallback, want true")
+	}
+	if failures != 0 {
+		t.Errorf("compactionFailures = %d, want 0 (restored)", failures)
+	}
+	if cooldown != 0 {
+		t.Errorf("compactionCooldown = %d, want 0 (backoff cleared)", cooldown)
+	}
+	if strings.Contains(buf.String(), "mechanical compaction fallback also failed") {
+		t.Errorf("cancelled fallback logged spurious storage failure: %q", buf.String())
+	}
+	for _, ev := range allEventLogEvents(t, a) {
+		if op, reason, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction && strings.Contains(reason, "mechanicalCompact") {
+			t.Errorf("cancelled fallback wrote spurious fallback failure row: %q", reason)
+		}
+	}
+}
+
+// hookAppendService intercepts AppendEvent calls for mechanical
+// compaction boundaries so tests can simulate deadline expiry, explicit
+// cancellation, or storage errors occurring mid-fallback.
+type hookAppendService struct {
+	session.Service
+	mu     sync.Mutex
+	onMech func(ctx context.Context, next func(context.Context) error) error
+}
+
+func (s *hookAppendService) AppendEvent(ctx context.Context, sess session.Session, ev *session.Event) error {
+	s.mu.Lock()
+	fn := s.onMech
+	s.mu.Unlock()
+	if fn != nil && ev != nil && ev.CustomMetadata != nil && ev.CustomMetadata[MechanicalCompactionKey] == true {
+		return fn(ctx, func(c context.Context) error {
+			return s.Service.AppendEvent(c, sess, ev)
+		})
+	}
+	return s.Service.AppendEvent(ctx, sess, ev)
+}
+
+// If the caller's turn deadline has less than mechanicalFallbackTimeout
+// left on entry to fallBackToMechanicalCompaction and expires
+// mid-mechanicalCompact, the detached mechanicalFallbackTimeout context
+// must still persist the mechanical boundary against the ctx-aware
+// SQLite store.
+func TestDeadlineExpiresDuringMechanicalFallback_StillPersistsBoundary(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-dl-mid")
+
+	callerCtx := newTriggerDeadlineCtx(context.Background(), mechanicalFallbackTimeout/2)
+	svc := &hookAppendService{
+		Service: h.Service,
+		onMech: func(mechCtx context.Context, next func(context.Context) error) error {
+			callerCtx.expire()
+			if !errors.Is(callerCtx.Err(), context.DeadlineExceeded) {
+				return errors.New("expected callerCtx to be expired")
+			}
+			if mechCtx.Err() != nil {
+				return fmt.Errorf("mechCtx expired with caller deadline: %w", mechCtx.Err())
+			}
+			return next(mechCtx)
+		},
+	}
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1234-dl-mid"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history with shrinking turn deadline")
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(callerCtx)
+
+	b := latestBoundaryEvent(t, a)
+	if b == nil || b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Fatalf("boundary = %v, want persisted mechanical boundary despite caller deadline expiry", b)
+	}
+	a.mu.Lock()
+	cooldown := a.compactionCooldown
+	a.mu.Unlock()
+	if cooldown != 0 {
+		t.Errorf("compactionCooldown = %d, want 0 after successful mechanical fallback", cooldown)
+	}
+	for _, ev := range allEventLogEvents(t, a) {
+		if op, reason, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction && strings.Contains(reason, "mechanicalCompact") {
+			t.Errorf("unexpected fallback failure row: %q", reason)
+		}
+	}
+}
+
+// When the caller's turn deadline still has plenty of time remaining
+// (>= mechanicalFallbackTimeout), fallBackToMechanicalCompaction must
+// keep the caller's longer deadline rather than shrinking it to 5s.
+func TestFarCallerDeadline_PreservedDuringMechanicalFallback(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-dl-far")
+
+	callerCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	callerDL, _ := callerCtx.Deadline()
+
+	var seenDL time.Time
+	var seenOK bool
+	svc := &hookAppendService{
+		Service: h.Service,
+		onMech: func(mechCtx context.Context, next func(context.Context) error) error {
+			seenDL, seenOK = mechCtx.Deadline()
+			return next(mechCtx)
+		},
+	}
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1234-dl-far"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history with long turn deadline")
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(callerCtx)
+
+	if !seenOK || !seenDL.Equal(callerDL) {
+		t.Fatalf("mechCtx deadline = (%v, %v), want preserved caller deadline %v", seenDL, seenOK, callerDL)
+	}
+	if b := latestBoundaryEvent(t, a); b == nil || b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Fatalf("boundary = %v, want persisted mechanical boundary", b)
+	}
+}
+
+// A deadline-bearing caller context that detaches into
+// mechanicalFallbackTimeout (<5s remaining) and is explicitly canceled
+// while mechanicalCompact runs must propagate cancellation to mechCtx
+// via AfterFunc and roll back cleanly without logging a storage failure.
+func TestDeadlineContextCanceledDuringMechanicalFallback_StillAborts(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-dl-cancel")
+
+	parent, cancelParent := context.WithCancel(context.Background())
+	defer cancelParent()
+	callerCtx, cancelTimeout := context.WithTimeout(parent, mechanicalFallbackTimeout-500*time.Millisecond)
+	defer cancelTimeout()
+
+	svc := &hookAppendService{
+		Service: h.Service,
+		onMech: func(mechCtx context.Context, next func(context.Context) error) error {
+			cancelParent()
+			select {
+			case <-mechCtx.Done():
+			case <-time.After(2 * time.Second):
+				return errors.New("mechCtx did not observe parent cancellation")
+			}
+			return next(mechCtx)
+		},
+	}
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1234-dl-cancel"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history interrupted while deadline active")
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(callerCtx)
+
+	if b := latestBoundaryEvent(t, a); b != nil {
+		t.Fatalf("canceled deadline fallback wrote boundary: %v", b)
+	}
+	a.mu.Lock()
+	pending, failures, cooldown := a.compactionPending, a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if !pending || failures != 0 || cooldown != 0 {
+		t.Errorf("after canceled fallback: pending=%v failures=%d cooldown=%d, want true/0/0", pending, failures, cooldown)
+	}
+}
+
+// If a non-cancellation storage error coincides with caller cancellation,
+// fallBackToMechanicalCompaction must NOT discard the storage failure.
+func TestStorageErrorCoincidingWithCancel_ReportsFailureNotSwallowed(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-cancel-storage-err")
+
+	callerCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc := &hookAppendService{
+		Service: h.Service,
+		onMech: func(_ context.Context, _ func(context.Context) error) error {
+			cancel()
+			return errors.New("simulated disk full")
+		},
+	}
+	llm := &emptySummaryLLM{scripted: []*adkmodel.LLMResponse{textlessStop()}}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1234-cancel-storage-err"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history hitting disk error at cancel")
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(callerCtx)
+
+	a.mu.Lock()
+	failures, cooldown := a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if failures != 1 || cooldown != 2 {
+		t.Errorf("after storage error at cancel: failures=%d cooldown=%d, want 1/2", failures, cooldown)
+	}
+	var sawStorageRow bool
+	for _, ev := range allEventLogEvents(t, a) {
+		if op, reason, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction && strings.Contains(reason, "simulated disk full") {
+			sawStorageRow = true
+		}
+	}
+	if !sawStorageRow {
+		t.Errorf("expected fallback storage error row to be recorded, not swallowed by concurrent cancel")
+	}
+}
+
+// Contrast guard: when the caller's context is still LIVE (ctx.Err() == nil)
+// and the provider/transport returns a wrapped context.Canceled (e.g.
+// cancelling an internal derived context), runPendingCompaction must
+// treat it as a normal transient failure with backoff and escalation —
+// NOT re-arm pending without backoff on every turn.
+func TestProviderCanceledError_WithLiveCallerContextStillBacksOffAndEscalates(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1234-provider-cancel")
+
+	llm := &captureLLM{err: fmt.Errorf("transport aborted internal stream: %w", context.Canceled)}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSession("u", "s-1234-provider-cancel"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history over threshold")
+
+	// Turn 1: live caller ctx + provider-internal context.Canceled ->
+	// normal transient failure (failures=1, cooldown=2, pending cleared,
+	// failure row written, no mechanical boundary yet).
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	if b := latestBoundaryEvent(t, a); b != nil {
+		t.Fatalf("turn 1 truncated mechanically on provider-internal cancel; want backoff first")
+	}
+	a.mu.Lock()
+	pending, failures, cooldown := a.compactionPending, a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if pending {
+		t.Errorf("compactionPending = true, want false (must not hot-loop without backoff)")
+	}
+	if failures != 1 || cooldown != 2 {
+		t.Errorf("after 1st provider cancel: failures=%d cooldown=%d, want 1/2", failures, cooldown)
+	}
+	if n := countContextReductionRows(t, a); n != 1 {
+		t.Errorf("failure rows = %d, want 1", n)
+	}
+
+	// Turns 2 and 3: skipped by cooldown (still 1 LLM call).
+	for range 2 {
+		a.mu.Lock()
+		a.compactionPending = true
+		a.mu.Unlock()
+		a.runPendingCompaction(context.Background())
+	}
+	llm.mu.Lock()
+	callsDuringCooldown := len(llm.reqs)
+	llm.mu.Unlock()
+	if callsDuringCooldown != 1 {
+		t.Errorf("LLM calls during 2-turn cooldown = %d, want 1", callsDuringCooldown)
+	}
+
+	// Turn 4: 2nd consecutive failure escalates to mechanical truncation.
+	a.mu.Lock()
+	a.compactionPending = true
+	a.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+
+	if b := latestBoundaryEvent(t, a); b == nil || b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Fatalf("after %d consecutive provider cancels, boundary = %v, want mechanical boundary", MechanicalCompactionAfterFailures, b)
 	}
 }
 

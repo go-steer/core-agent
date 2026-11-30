@@ -390,3 +390,21 @@ func TestRunAutonomous_CacheOnlyPricingTrackerLessMatchesTracked(t *testing.T) {
 		t.Errorf("omitted WithPricing CostUSD = %.6f, want 0", omitted.CostUSD)
 	}
 }
+
+func TestMergeFallbackPricing_SameBackendInheritsRatesCrossBackendIsolates(t *testing.T) {
+	t.Parallel()
+	same := mergeFallbackPricing(
+		usage.Pricing{Backend: "house-a"},
+		usage.Pricing{Backend: "house-a", InputPerMTok: 2.5},
+	)
+	if same.InputPerMTok != 2.5 || same.Backend != "house-a" {
+		t.Errorf("same-backend fallback = %+v, want InputPerMTok=2.5 Backend=house-a", same)
+	}
+	cross := mergeFallbackPricing(
+		usage.Pricing{Backend: "house-b"},
+		usage.Pricing{Backend: "house-a", InputPerMTok: 2.5},
+	)
+	if cross.InputPerMTok != 0 || cross.Backend != "house-b" {
+		t.Errorf("cross-backend fallback = %+v, want InputPerMTok=0 Backend=house-b", cross)
+	}
+}

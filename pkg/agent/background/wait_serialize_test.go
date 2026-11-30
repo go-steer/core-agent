@@ -1689,3 +1689,31 @@ func TestSpawnAgentWait_SingleTurnTemplateReleasesLockUnderRefuse(t *testing.T) 
 			barrier.maxInFlight.Load(), barrier.timedOut.Load())
 	}
 }
+
+func TestPushAlert_NonPositiveAlertBufferDoesNotDeadlock(t *testing.T) {
+	t.Parallel()
+	mgr, _ := newFakeManager(t, WithAlertBuffer(0))
+	if cap(mgr.Alerts()) <= 0 {
+		t.Fatalf("cap(mgr.Alerts()) = %d, want > 0 default buffer", cap(mgr.Alerts()))
+	}
+	mgr.pushAlert(Alert{From: "w1", Kind: "alert", Text: "hello"})
+	select {
+	case got := <-mgr.Alerts():
+		if got.Text != "hello" {
+			t.Fatalf("alert text = %q, want hello", got.Text)
+		}
+	default:
+		t.Fatal("expected buffered alert after pushAlert")
+	}
+
+	// Defensive guard: even a hand-constructed unbuffered alert channel must
+	// drop instead of spinning forever while holding m.mu.
+	unbuf := &Manager{alerts: make(chan Alert)}
+	unbuf.mu.Lock()
+	dropped := unbuf.enqueueAlertLocked(nil, Alert{From: "w2", Kind: "alert", Text: "dropped"})
+	gotDropped := unbuf.droppedAlerts
+	unbuf.mu.Unlock()
+	if len(dropped) != 1 || gotDropped != 1 {
+		t.Fatalf("unbuffered enqueue: dropped=%d droppedAlerts=%d, want 1/1", len(dropped), gotDropped)
+	}
+}

@@ -764,7 +764,8 @@ func WithDefaultScheduler(s coretools.Scheduler) ManagerOption {
 
 // WithAlertBuffer sets the alert channel buffer. When full,
 // the oldest pending alert is dropped to make room (with a warning
-// logged). Default 256.
+// logged). Default 256; non-positive values fall back to the default
+// so the drop-oldest queue is always buffered.
 func WithAlertBuffer(n int) ManagerOption {
 	return func(c *bgMgrConfig) { c.alertBuffer = n }
 }
@@ -884,6 +885,9 @@ func NewManager(opts ...ManagerOption) (*Manager, error) {
 			return nil, fmt.Errorf("background: duplicate predefined subagent name %q", s.Name)
 		}
 		predefined[s.Name] = s
+	}
+	if cfg.alertBuffer <= 0 {
+		cfg.alertBuffer = 256
 	}
 	m := &Manager{
 		provider:         cfg.provider,
@@ -1076,6 +1080,17 @@ func (m *Manager) pushAlertForHandle(h *Handle, a Alert) {
 func (m *Manager) enqueueAlertLocked(h *Handle, a Alert) []Alert {
 	m.nextAlertSeq++
 	seq := m.nextAlertSeq
+	if cap(m.alerts) == 0 {
+		// Defensive guard against an unbuffered channel: never busy-spin
+		// while holding m.mu.
+		select {
+		case m.alerts <- a:
+		default:
+			m.droppedAlerts++
+			return []Alert{a}
+		}
+		return nil
+	}
 	var dropped []Alert
 	for {
 		select {

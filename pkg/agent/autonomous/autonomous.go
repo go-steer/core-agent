@@ -577,17 +577,6 @@ func resolveAutonomousPricing(a *agent.Agent, fallback usage.Pricing, served, re
 	return usage.ResolvePricingRefreshed(served, requested, fallback)
 }
 
-// recordTurnUsage commits one model turn's usage to the configured
-// tracker(s) and returns its billed CostUSD.
-//
-// WithTracker appends a normal conversation turn (AppendUsage) for the
-// autonomous agent's own fill/compaction; WithSideTracker appends a
-// side turn (AppendSideUsage) for a parent/host tracker so totals and
-// cost ceilings see every turn without overwriting the parent's Last()
-// or pending #975 estimate (#1203). When both are wired to distinct
-// trackers, each receives its respective append and CostUSD is returned
-// once so RunResult.CostUSD and WithMaxCost never double-count. Both
-// arms resolve served-first pricing on the configured backend (#1548).
 func hasAnyPricingRate(p usage.Pricing) bool {
 	if p.InputPerMTok != 0 ||
 		p.CachedInputPerMTok != 0 ||
@@ -607,12 +596,23 @@ func hasAnyPricingRate(p usage.Pricing) bool {
 }
 
 func mergeFallbackPricing(primary, fallback usage.Pricing) usage.Pricing {
-	if !hasAnyPricingRate(primary) && !primary.Unpriced && primary.Backend == "" {
+	if !hasAnyPricingRate(primary) && !primary.Unpriced && (primary.Backend == "" || primary.Backend == fallback.Backend) {
 		return fallback
 	}
 	return primary
 }
 
+// recordTurnUsage commits one model turn's usage to the configured
+// tracker(s) and returns its billed CostUSD.
+//
+// WithTracker appends a normal conversation turn (AppendUsage) for the
+// autonomous agent's own fill/compaction; WithSideTracker appends a
+// side turn (AppendSideUsage) for a parent/host tracker so totals and
+// cost ceilings see every turn without overwriting the parent's Last()
+// or pending #975 estimate (#1203). When both are wired to distinct
+// trackers, each receives its respective append and CostUSD is returned
+// once so RunResult.CostUSD and WithMaxCost never double-count. Both
+// arms resolve served-first pricing on the configured backend (#1548).
 func recordTurnUsage(a *agent.Agent, cfg *autoConfig, sideSettler *agent.SideUsageSettler, modelName string, turnUsage usage.TurnUsage) float64 {
 	turnUsage.RequestedModel = modelName
 	var (

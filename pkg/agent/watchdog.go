@@ -882,28 +882,38 @@ func (a *Agent) drainWatchdogAlerts(haltedTurn bool) bool {
 }
 
 // redactWatchdogReasonForSSE strips embedded raw tool argument payloads
-// ("Args: ...") from a watchdog Reason before broadcasting it on the attach
-// SSE watchdog-alert stream (#713). Pre-existing exact-match loop detectors
-// embed up to 200 bytes of raw args for local operator logs; stripping them
-// here keeps credentials or tokens out of broadcast frames while preserving
-// the diagnostic prefix and operator-guidance suffix.
+// ("Args: ...") and raw tool error text ("Last error: ...") from a watchdog
+// Reason before broadcasting it on the attach SSE watchdog-alert stream (#713).
+// Pre-existing detectors embed up to 200 bytes of raw args or error text for
+// local operator logs; stripping them here keeps credentials, URLs with
+// embedded tokens, or secrets out of broadcast frames while preserving the
+// diagnostic prefix and operator-guidance suffix.
 func redactWatchdogReasonForSSE(reason string) string {
-	const marker = " Args: "
-	idx := strings.Index(reason, marker)
+	reason = redactWatchdogMarker(reason, "Args: ", ". If the agent is stuck")
+	reason = redactWatchdogMarker(reason, "Last error: ", "")
+	return reason
+}
+
+func redactWatchdogMarker(reason, label, trailingAnchor string) string {
+	idx := -1
+	if strings.HasPrefix(reason, label) {
+		idx = 0
+	} else if i := strings.Index(reason, " "+label); i >= 0 {
+		idx = i + 1
+	}
 	if idx < 0 {
-		if strings.HasPrefix(reason, "Args: ") {
-			return "Args: [redacted]"
-		}
 		return reason
 	}
-	prefix := reason[:idx]
-	rest := reason[idx+len(marker):]
-	// Use LastIndex so even if an argument payload contained the guidance
-	// phrase, only the real trailing operator guidance sentence survives.
-	if tailIdx := strings.LastIndex(rest, ". If the agent is stuck"); tailIdx >= 0 {
-		return prefix + " Args: [redacted]" + rest[tailIdx:]
+	prefix := reason[:idx] + label + "[redacted]"
+	rest := reason[idx+len(label):]
+	if trailingAnchor != "" {
+		// Use LastIndex so even if a raw payload contained the guidance
+		// phrase, only the real trailing operator guidance sentence survives.
+		if tailIdx := strings.LastIndex(rest, trailingAnchor); tailIdx >= 0 {
+			return prefix + rest[tailIdx:]
+		}
 	}
-	return prefix + " Args: [redacted]"
+	return prefix
 }
 
 // enforceWatchdogInTurn is the in-turn watchdog drain arm (#705, #713). It

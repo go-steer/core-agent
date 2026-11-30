@@ -873,7 +873,42 @@ func TestWatchdogAlertSSE_RedactsRawArgsFromExactLoopSignals(t *testing.T) {
 		}
 	}
 
-	// Verify helper handles dominant-tool-call, leading Args:, custom suffixes, and plain reasons.
+	// ToolFailureStreakSignal embeds "Last error: %s" which may carry URL
+	// credentials or tokens; verify SSE watchdog-alert redacts it too.
+	w2 := watchdog.NewDefaultWatchdog()
+	a2, err := New(&spendSpinLLM{answerNext: true}, WithWatchdog(w2, nil))
+	if err != nil {
+		t.Fatalf("New(a2): %v", err)
+	}
+	var failEvents []wire.WatchdogAlert
+	a2.SetOperatorEventEmitter(func(eventType string, payload any) {
+		if eventType == wire.EventWatchdogAlert {
+			if p, ok := payload.(wire.WatchdogAlert); ok {
+				failEvents = append(failEvents, p)
+			}
+		}
+	})
+	for i := 0; i < watchdog.DefaultFailureStreak; i++ {
+		w2.ObserveToolResult(watchdog.ToolResult{
+			Name:  "fetch_url",
+			Error: "401 for https://user:secret-tok@host/api",
+		})
+	}
+	a2.drainWatchdogAlerts(false)
+	if len(failEvents) != 1 || failEvents[0].Signal != "tool-failure-streak" {
+		t.Fatalf("failure-streak SSE frames = %+v, want 1 tool-failure-streak", failEvents)
+	}
+	gotFail := failEvents[0].Reason
+	if !strings.Contains(gotFail, "fetch_url") || !strings.Contains(gotFail, "Last error: [redacted]") {
+		t.Errorf("redacted failure-streak Reason missing expected framing: %q", gotFail)
+	}
+	for _, secret := range []string{"user:secret-tok", "secret-tok", "https://user"} {
+		if strings.Contains(gotFail, secret) {
+			t.Errorf("SSE watchdog-alert leaked raw tool error secret %q: %q", secret, gotFail)
+		}
+	}
+
+	// Verify helper handles dominant-tool-call, Last error:, leading prefixes, and plain reasons.
 	for _, tc := range []struct {
 		name string
 		in   string
@@ -883,6 +918,16 @@ func TestWatchdogAlertSSE_RedactsRawArgsFromExactLoopSignals(t *testing.T) {
 			name: "dominant-tool-call preserves trailing guidance",
 			in:   `agent has called bash with equivalent args 8 of the last 12 tool calls. Args: {"token":"abc.def"}. If the agent is stuck, consider /interrupt.`,
 			want: `agent has called bash with equivalent args 8 of the last 12 tool calls. Args: [redacted]. If the agent is stuck, consider /interrupt.`,
+		},
+		{
+			name: "tool-failure-streak redacts Last error payload",
+			in:   `3 tool calls in a row failed (fetch_url). Last error: 401 for https://user:secret-tok@host/api`,
+			want: `3 tool calls in a row failed (fetch_url). Last error: [redacted]`,
+		},
+		{
+			name: "leading Last error prefix",
+			in:   `Last error: Bearer secret`,
+			want: `Last error: [redacted]`,
 		},
 		{
 			name: "custom dash-args suffix redacts remainder",

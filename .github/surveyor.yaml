@@ -38,6 +38,14 @@ routing:
     # The tool-call gate, its durable variant and the recorded-effect
     # outbox with its decision store.
     - pkg/tools/gate*
+    # Built-in tools at the trust boundary: shell execution and fetch
+    # (SSRF guards, header scoping).
+    - pkg/tools/bash*
+    - pkg/tools/fetch*
+    # MCP tool exposure, read-only hints and subprocess environments.
+    - pkg/mcp/allowlist*
+    - pkg/mcp/readonlyhint*
+    - pkg/mcp/env*
     - "*durable_gate*"
     - internal/effects/**
     - pkg/eventlog/decisions*
@@ -45,6 +53,7 @@ routing:
     # enable; attach CSRF and session ACLs guard the daemon's API.
     - "*trust*"
     - pkg/attach/csrf*
+    - pkg/attach/caller_middleware*
     - "*_acl*"
     # Permission modes and the credential files the gate protects, under
     # names the built-in *permission* and *credential* rules miss.
@@ -94,6 +103,9 @@ routing:
     - .goreleaser*
     - dev/ci/**
     - dev/release/**
+    - dev/tools/verify-ci-routing*
+    - dev/tools/verify-no-agent-attribution*
+    - dev/tools/.golangci*
     - examples/**/cluster/**
     - examples/**/users/**
   light_paths:

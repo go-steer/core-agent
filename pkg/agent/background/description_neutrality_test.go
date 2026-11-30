@@ -115,16 +115,23 @@ func TestAsyncStopGuidance_RespectsModelFacingBans(t *testing.T) {
 		StopReturnedThenFailed,
 	}
 	for _, c := range classes {
-		g := asyncStopGuidance(c)
-		if g == "" {
-			continue
-		}
-		for _, bad := range testutil.ModelFacingBanViolations(g) {
-			t.Errorf("asyncStopGuidance(%q): %s\n  %s", c, bad, g)
-		}
-		for _, toolName := range []string{"list_agents", "check_agent"} {
-			if strings.Contains(g, toolName) {
-				t.Errorf("asyncStopGuidance(%q) references unregistered tool %q:\n  %s", c, toolName, g)
+		for _, tc := range []struct {
+			label string
+			text  string
+		}{
+			{"asyncStopGuidance", asyncStopGuidance(c)},
+			{"stopGuidance", stopGuidance(c)},
+		} {
+			if tc.text == "" {
+				continue
+			}
+			for _, bad := range testutil.ModelFacingBanViolations(tc.text) {
+				t.Errorf("%s(%q): %s\n  %s", tc.label, c, bad, tc.text)
+			}
+			for _, toolName := range []string{"list_agents", "check_agent"} {
+				if strings.Contains(tc.text, toolName) {
+					t.Errorf("%s(%q) references unregistered tool %q:\n  %s", tc.label, c, toolName, tc.text)
+				}
 			}
 		}
 	}

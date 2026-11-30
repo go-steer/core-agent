@@ -546,6 +546,11 @@ type Alert struct {
 	Text      string
 	Timestamp time.Time
 	Kind      string // "alert" (default) | "completed" | "failed" | "stopped"
+
+	// stopClass is runtime-stamped by terminal alert emitters so
+	// compactAlertGuidance never mistakes model-authored payload text for
+	// framework outcome metadata (#1053). Empty on mid-run/synthetic alerts.
+	stopClass StopClass
 }
 
 // Spec is the request shape a single Spawn call expects.

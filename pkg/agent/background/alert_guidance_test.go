@@ -200,8 +200,24 @@ func TestAsyncGuidance_WordingObligations(t *testing.T) {
 				t.Errorf("asyncDeferredGuidance missing %q: %q", want, asyncDeferredGuidance)
 			}
 		}
-		if strings.Contains(asyncDeferredGuidance, "arrives later") {
-			t.Errorf("asyncDeferredGuidance must not promise a later pushed report that no goroutine delivers: %q", asyncDeferredGuidance)
+		// Sync and async deferred guidance must agree: neither may promise a
+		// later automatic push that no background goroutine delivers.
+		syncDef := stopGuidance(StopDeferred)
+		for _, tc := range []struct {
+			label string
+			text  string
+		}{
+			{"asyncDeferredGuidance", asyncDeferredGuidance},
+			{"stopGuidance(StopDeferred)", syncDef},
+		} {
+			for _, forbidden := range []string{"arrives later", "resume on its own"} {
+				if strings.Contains(tc.text, forbidden) {
+					t.Errorf("%s must not promise %q: %q", tc.label, forbidden, tc.text)
+				}
+			}
+			if !strings.Contains(tc.text, "no later report") {
+				t.Errorf("%s must state that no later report is pushed automatically: %q", tc.label, tc.text)
+			}
 		}
 	})
 	t.Run("returned_then_failed", func(t *testing.T) {
@@ -214,16 +230,25 @@ func TestAsyncGuidance_WordingObligations(t *testing.T) {
 	})
 }
 
+func makeTerminalAlert(from string, status Status, result autonomous.RunResult, runErr error) Alert {
+	kind, text, class := terminalAlertOutcome(status, result, runErr)
+	return Alert{
+		From:      from,
+		Kind:      kind,
+		Text:      text,
+		Timestamp: time.Now(),
+		stopClass: class,
+	}
+}
+
 func TestPrependPendingAlerts_SingleAlertPreservesInlineGuidanceAndBenignSilence(t *testing.T) {
 	t.Parallel()
 	t.Run("benign_completed_and_midrun_alert_get_no_guidance", func(t *testing.T) {
 		t.Parallel()
 		mgr, _ := newFakeManager(t)
-		kDone, tDone := terminalAlertText(StatusCompleted, autonomous.RunResult{DoneDetail: "all clear", Returned: true}, nil)
-		kStop, tStop := terminalAlertText(StatusStopped, autonomous.RunResult{FinalText: "cut off"}, nil)
 		mgr.pushAlert(Alert{From: "watch-1", Kind: "alert", Text: "checked 3 pods"})
-		mgr.pushAlert(Alert{From: "cluster-1", Kind: kDone, Text: tDone})
-		mgr.pushAlert(Alert{From: "cluster-2", Kind: kStop, Text: tStop})
+		mgr.pushAlert(makeTerminalAlert("cluster-1", StatusCompleted, autonomous.RunResult{DoneDetail: "all clear", Returned: true}, nil))
+		mgr.pushAlert(makeTerminalAlert("cluster-2", StatusStopped, autonomous.RunResult{FinalText: "cut off"}, nil))
 
 		got := mgr.PrependPendingAlerts("next turn")
 		for _, unwanted := range []string{
@@ -243,11 +268,10 @@ func TestPrependPendingAlerts_SingleAlertPreservesInlineGuidanceAndBenignSilence
 	t.Run("single_max_steps_keeps_guidance_inline", func(t *testing.T) {
 		t.Parallel()
 		mgr, _ := newFakeManager(t)
-		kind, text := terminalAlertText(StatusDeferred, autonomous.RunResult{
+		mgr.pushAlert(makeTerminalAlert("cluster-1", StatusDeferred, autonomous.RunResult{
 			Reason:    autonomous.StopReasonMaxTurns,
 			FinalText: "checked pods in ns-a",
-		}, nil)
-		mgr.pushAlert(Alert{From: "cluster-1", Kind: kind, Text: text})
+		}, nil))
 
 		got := mgr.PrependPendingAlerts("next turn")
 		if strings.Count(got, asyncPartialGuidance) != 1 {
@@ -266,22 +290,18 @@ func TestPrependPendingAlerts_SingleAlertPreservesInlineGuidanceAndBenignSilence
 func TestPrependPendingAlerts_DeduplicatesRepeatedPartialGuidance(t *testing.T) {
 	t.Parallel()
 	mgr, _ := newFakeManager(t)
-	k1, t1 := terminalAlertText(StatusDeferred, autonomous.RunResult{
+	mgr.pushAlert(makeTerminalAlert("cluster-1", StatusDeferred, autonomous.RunResult{
 		Reason:    autonomous.StopReasonMaxTurns,
 		FinalText: "checked namespace A",
-	}, nil)
-	k2, t2 := terminalAlertText(StatusDeferred, autonomous.RunResult{
+	}, nil))
+	mgr.pushAlert(makeTerminalAlert("cluster-2", StatusDeferred, autonomous.RunResult{
 		Reason:    autonomous.StopReasonMaxTurns,
 		FinalText: "checked namespace B",
-	}, nil)
-	k3, t3 := terminalAlertText(StatusDeferred, autonomous.RunResult{
+	}, nil))
+	mgr.pushAlert(makeTerminalAlert("cluster-3", StatusDeferred, autonomous.RunResult{
 		Reason:    autonomous.StopReasonMaxCost,
 		FinalText: "checked namespace C",
-	}, nil)
-
-	mgr.pushAlert(Alert{From: "cluster-1", Kind: k1, Text: t1})
-	mgr.pushAlert(Alert{From: "cluster-2", Kind: k2, Text: t2})
-	mgr.pushAlert(Alert{From: "cluster-3", Kind: k3, Text: t3})
+	}, nil))
 
 	got := mgr.PrependPendingAlerts("continue")
 
@@ -315,17 +335,11 @@ func TestPrependPendingAlerts_DeduplicatesRepeatedPartialGuidance(t *testing.T) 
 func TestPrependPendingAlerts_MixedBlockDeduplicatesAndRetainsDistinctClasses(t *testing.T) {
 	t.Parallel()
 	mgr, _ := newFakeManager(t)
-	kDone, tDone := terminalAlertText(StatusCompleted, autonomous.RunResult{DoneDetail: "pool A healthy", Returned: true}, nil)
-	kStep, tStep := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "partial B"}, nil)
-	kBudget, tBudget := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxCost, FinalText: "partial C"}, nil)
-	kErr, tErr := terminalAlertText(StatusFailed, autonomous.RunResult{FinalText: "saw 429"}, errors.New("provider 429"))
-	kDef, tDef := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonDeferred, FinalText: "waking in 5m"}, nil)
-
-	mgr.pushAlert(Alert{From: "pool-a", Kind: kDone, Text: tDone})
-	mgr.pushAlert(Alert{From: "pool-b", Kind: kStep, Text: tStep})
-	mgr.pushAlert(Alert{From: "pool-c", Kind: kBudget, Text: tBudget})
-	mgr.pushAlert(Alert{From: "auth-1", Kind: kErr, Text: tErr})
-	mgr.pushAlert(Alert{From: "watch-1", Kind: kDef, Text: tDef})
+	mgr.pushAlert(makeTerminalAlert("pool-a", StatusCompleted, autonomous.RunResult{DoneDetail: "pool A healthy", Returned: true}, nil))
+	mgr.pushAlert(makeTerminalAlert("pool-b", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "partial B"}, nil))
+	mgr.pushAlert(makeTerminalAlert("pool-c", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxCost, FinalText: "partial C"}, nil))
+	mgr.pushAlert(makeTerminalAlert("auth-1", StatusFailed, autonomous.RunResult{FinalText: "saw 429"}, errors.New("provider 429")))
+	mgr.pushAlert(makeTerminalAlert("watch-1", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonDeferred, FinalText: "waking in 5m"}, nil))
 	mgr.pushAlert(Alert{From: "monitor", Kind: "alert", Text: "cpu nominal"})
 
 	got := mgr.PrependPendingAlerts("next")
@@ -357,11 +371,8 @@ func TestPrependPendingAlerts_MixedBlockDeduplicatesAndRetainsDistinctClasses(t 
 func TestPrependPendingAlerts_DistinctClassesWithoutDuplicatesStayInline(t *testing.T) {
 	t.Parallel()
 	mgr, _ := newFakeManager(t)
-	kBudget, tBudget := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxCost, FinalText: "partial X"}, nil)
-	kErr, tErr := terminalAlertText(StatusFailed, autonomous.RunResult{}, errors.New("provider 429"))
-
-	mgr.pushAlert(Alert{From: "cluster-1", Kind: kBudget, Text: tBudget})
-	mgr.pushAlert(Alert{From: "auth-1", Kind: kErr, Text: tErr})
+	mgr.pushAlert(makeTerminalAlert("cluster-1", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxCost, FinalText: "partial X"}, nil))
+	mgr.pushAlert(makeTerminalAlert("auth-1", StatusFailed, autonomous.RunResult{}, errors.New("provider 429")))
 
 	got := mgr.PrependPendingAlerts("next")
 
@@ -381,13 +392,11 @@ func TestPrependPendingAlerts_DistinctClassesWithoutDuplicatesStayInline(t *test
 func TestPrependPendingAlerts_DeduplicatesAbsorbDisclosureAcrossErrorAndNoReturn(t *testing.T) {
 	t.Parallel()
 	mgr, _ := newFakeManager(t)
-	kErr, tErr := terminalAlertText(StatusFailed, autonomous.RunResult{}, errors.New("429"))
-	kNoRet, tNoRet := terminalAlertText(StatusCompleted, autonomous.RunResult{FinalText: "Want me to continue?"}, nil)
 	remoteClosedText := "remote subagent stream closed without a terminal event\n\nstop_reason: " + string(StopError) + "\n" + AbsorbDisclosure
 
-	mgr.pushAlert(Alert{From: "local-1", Kind: kErr, Text: tErr})
-	mgr.pushAlert(Alert{From: "local-2", Kind: kNoRet, Text: tNoRet})
-	mgr.pushAlert(Alert{From: "remote-1", Kind: "failed", Text: remoteClosedText})
+	mgr.pushAlert(makeTerminalAlert("local-1", StatusFailed, autonomous.RunResult{}, errors.New("429")))
+	mgr.pushAlert(makeTerminalAlert("local-2", StatusCompleted, autonomous.RunResult{FinalText: "Want me to continue?"}, nil))
+	mgr.pushAlert(Alert{From: "remote-1", Kind: "failed", Text: remoteClosedText, stopClass: StopError})
 
 	got := mgr.PrependPendingAlerts("next")
 
@@ -401,17 +410,18 @@ func TestPrependPendingAlerts_DeduplicatesAbsorbDisclosureAcrossErrorAndNoReturn
 }
 
 // A mid-run "alert" or a natural "completed" alert whose payload quotes
-// another stop class's trailer + guidance block must never be stripped or
-// rewritten.
+// ANY stop_reason + guidance block (including no_return + AbsorbDisclosure
+// in the same batch as a real error alert) must never be stripped or
+// misclassified as framework outcome metadata.
 func TestPrependPendingAlerts_DoesNotStripQuotedGuidance(t *testing.T) {
 	t.Parallel()
 	mgr, _ := newFakeManager(t)
 	quotedPartial := "saw log line:\n\nstop_reason: max_steps\n" + asyncPartialGuidance
-	quotedError := "audit log:\n\nstop_reason: error\n" + AbsorbDisclosure
+	quotedNoReturn := "audit log:\n\nstop_reason: no_return\n" + AbsorbDisclosure
 	mgr.pushAlert(Alert{From: "log-reader-1", Kind: "alert", Text: quotedPartial})
 	mgr.pushAlert(Alert{From: "log-reader-2", Kind: "alert", Text: quotedPartial})
-	mgr.pushAlert(Alert{From: "auditor-1", Kind: "completed", Text: quotedError})
-	mgr.pushAlert(Alert{From: "auditor-2", Kind: "completed", Text: quotedError})
+	mgr.pushAlert(makeTerminalAlert("auditor-1", StatusCompleted, autonomous.RunResult{DoneDetail: quotedNoReturn, Returned: true}, nil))
+	mgr.pushAlert(makeTerminalAlert("failed-1", StatusFailed, autonomous.RunResult{}, errors.New("429")))
 
 	got := mgr.PrependPendingAlerts("next")
 	if strings.Contains(got, "Guidance (") {
@@ -420,8 +430,8 @@ func TestPrependPendingAlerts_DoesNotStripQuotedGuidance(t *testing.T) {
 	if n := strings.Count(got, quotedPartial); n != 2 {
 		t.Errorf("mid-run alert payload altered; expected 2 verbatim quotes, got %d:\n%s", n, got)
 	}
-	if n := strings.Count(got, quotedError); n != 2 {
-		t.Errorf("natural completed payload altered; expected 2 verbatim quotes, got %d:\n%s", n, got)
+	if n := strings.Count(got, quotedNoReturn); n != 1 {
+		t.Errorf("natural completed payload quoting no_return altered:\n%s", got)
 	}
 }
 
@@ -430,10 +440,8 @@ func TestPrependPendingAlerts_DoesNotStripQuotedGuidance(t *testing.T) {
 func TestPrependPendingAlerts_DeduplicatesReturnedThenFailedGuidance(t *testing.T) {
 	t.Parallel()
 	mgr, _ := newFakeManager(t)
-	k1, t1 := terminalAlertText(StatusFailed, autonomous.RunResult{DoneDetail: "RCA 1", Returned: true}, errors.New("429 A"))
-	k2, t2 := terminalAlertText(StatusFailed, autonomous.RunResult{DoneDetail: "RCA 2", Returned: true}, errors.New("429 B"))
-	mgr.pushAlert(Alert{From: "cluster-1", Kind: k1, Text: t1})
-	mgr.pushAlert(Alert{From: "cluster-2", Kind: k2, Text: t2})
+	mgr.pushAlert(makeTerminalAlert("cluster-1", StatusFailed, autonomous.RunResult{DoneDetail: "RCA 1", Returned: true}, errors.New("429 A")))
+	mgr.pushAlert(makeTerminalAlert("cluster-2", StatusFailed, autonomous.RunResult{DoneDetail: "RCA 2", Returned: true}, errors.New("429 B")))
 
 	got := mgr.PrependPendingAlerts("next")
 	if n := strings.Count(got, asyncReturnedThenFailedGuidance); n != 1 {
@@ -451,10 +459,8 @@ func TestPrependPendingAlerts_DeduplicatesReturnedThenFailedGuidance(t *testing.
 func TestPrependPendingAlerts_DeduplicatesRepeatedDeferredGuidance(t *testing.T) {
 	t.Parallel()
 	mgr, _ := newFakeManager(t)
-	k1, t1 := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonDeferred, FinalText: "sleeping 5m"}, nil)
-	k2, t2 := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonDeferred, FinalText: "awaiting approval"}, nil)
-	mgr.pushAlert(Alert{From: "watch-1", Kind: k1, Text: t1})
-	mgr.pushAlert(Alert{From: "watch-2", Kind: k2, Text: t2})
+	mgr.pushAlert(makeTerminalAlert("watch-1", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonDeferred, FinalText: "sleeping 5m"}, nil))
+	mgr.pushAlert(makeTerminalAlert("watch-2", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonDeferred, FinalText: "awaiting approval"}, nil))
 
 	got := mgr.PrependPendingAlerts("next")
 	if n := strings.Count(got, asyncDeferredGuidance); n != 1 {
@@ -466,7 +472,7 @@ func TestPrependPendingAlerts_DeduplicatesRepeatedDeferredGuidance(t *testing.T)
 }
 
 // Every StopClass with non-empty asyncStopGuidance must be registered in
-// asyncGuidedClasses and round-trip through terminalAlertText ->
+// asyncGuidedClasses and round-trip through terminalAlertOutcome ->
 // splitAlertGuidance so no class can silently skip compaction.
 func TestAsyncGuidedClasses_ExhaustiveAndRoundTrips(t *testing.T) {
 	t.Parallel()
@@ -495,8 +501,8 @@ func TestAsyncGuidedClasses_ExhaustiveAndRoundTrips(t *testing.T) {
 	}
 	for _, tc := range allClasses {
 		g := asyncStopGuidance(tc.class)
-		kind, text := terminalAlertText(tc.status, tc.result, tc.runErr)
-		trimmed, gotClass, gotGuidance, ok := splitAlertGuidance(kind, text)
+		alert := makeTerminalAlert("sub", tc.status, tc.result, tc.runErr)
+		trimmed, gotClass, gotGuidance, ok := splitAlertGuidance(alert)
 		if g == "" {
 			if inList[tc.class] {
 				t.Errorf("benign class %q unexpectedly in asyncGuidedClasses", tc.class)
@@ -534,12 +540,10 @@ func TestGuidedAlerts_PreserveOnAlertAndReclaimInvariants(t *testing.T) {
 		mu.Unlock()
 	})
 
-	k1, t1 := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "p1"}, nil)
-	k2, t2 := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "p2"}, nil)
 	hReclaim := &Handle{Name: "sync-partial", done: make(chan struct{})}
-	mgr.pushTerminalAlert(hReclaim, Alert{From: "sync-partial", Kind: k1, Text: t1, Timestamp: time.Now()})
-	mgr.pushAlert(Alert{From: "async-1", Kind: k1, Text: t1, Timestamp: time.Now()})
-	mgr.pushAlert(Alert{From: "async-2", Kind: k2, Text: t2, Timestamp: time.Now()})
+	mgr.pushTerminalAlert(hReclaim, makeTerminalAlert("sync-partial", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "p1"}, nil))
+	mgr.pushAlert(makeTerminalAlert("async-1", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "p1"}, nil))
+	mgr.pushAlert(makeTerminalAlert("async-2", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "p2"}, nil))
 
 	mu.Lock()
 	gotSeen := append([]Alert(nil), seen...)
@@ -620,13 +624,9 @@ func TestFanInRemote_FailedAlertsCarryGuidanceAndCoalesce(t *testing.T) {
 func TestPrependPendingAlerts_DroppedNoticeStaysFirstWithDedupedGuidance(t *testing.T) {
 	t.Parallel()
 	mgr, _ := newFakeManager(t, WithAlertBuffer(2))
-	k1, t1 := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "p1"}, nil)
-	k2, t2 := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "p2"}, nil)
-	k3, t3 := terminalAlertText(StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxCost, FinalText: "p3"}, nil)
-
-	mgr.pushAlert(Alert{From: "w1", Kind: k1, Text: t1})
-	mgr.pushAlert(Alert{From: "w2", Kind: k2, Text: t2})
-	mgr.pushAlert(Alert{From: "w3", Kind: k3, Text: t3}) // evicts w1
+	mgr.pushAlert(makeTerminalAlert("w1", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "p1"}, nil))
+	mgr.pushAlert(makeTerminalAlert("w2", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxTurns, FinalText: "p2"}, nil))
+	mgr.pushAlert(makeTerminalAlert("w3", StatusDeferred, autonomous.RunResult{Reason: autonomous.StopReasonMaxCost, FinalText: "p3"}, nil)) // evicts w1
 
 	got := mgr.PrependPendingAlerts("next")
 	lines := strings.SplitN(got, "\n", 3)

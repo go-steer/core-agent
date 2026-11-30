@@ -60,8 +60,7 @@ func asyncStopGuidance(class StopClass) string {
 }
 
 // asyncGuidedClasses lists every StopClass that asyncStopGuidance annotates,
-// in canonical order. Used by splitAlertGuidance to recognize trailing
-// guidance attached by terminalAlertText (or remote stream-close failure).
+// in canonical order.
 var asyncGuidedClasses = []StopClass{
 	StopMaxSteps,
 	StopBudget,
@@ -71,46 +70,26 @@ var asyncGuidedClasses = []StopClass{
 	StopNoReturn,
 }
 
-// classMatchesAlertKind guards against false matches on non-terminal alerts
-// (mid-run "alert", "dropped", "stopped") and on natural "completed"
-// payloads quoting other stop classes. Because StopNatural and StopNoReturn
-// share Kind=="completed" (and Alert's exported struct stays unchanged for
-// API compatibility), Kind=="completed" accepts only StopNoReturn; a natural
-// completion whose text ends verbatim with a stop_reason: no_return +
-// AbsorbDisclosure suffix is the narrow remaining boundary and is harmless
-// (the disclosure still appears once in the block footer).
-func classMatchesAlertKind(kind string, class StopClass) bool {
-	switch kind {
-	case "completed":
-		return class == StopNoReturn
-	case "deferred":
-		return class == StopMaxSteps || class == StopBudget || class == StopDeferred || class == StopError
-	case "failed":
-		return class == StopError || class == StopReturnedThenFailed
-	default:
-		return false
-	}
-}
-
-// splitAlertGuidance checks whether a terminal alert's text ends with a
-// stop_reason trailer followed by its matching asyncStopGuidance line.
-// When it matches, trimmed is text with only the trailing "\n" + guidance
+// splitAlertGuidance checks whether a carries runtime-stamped stopClass
+// metadata whose matching asyncStopGuidance line sits at the end of a.Text.
+// Only terminal alerts produced by the runtime stamp stopClass; mid-run
+// alerts, natural completions (StopNatural), and un-stamped alerts are
+// never reclassified from payload prose (#1053).
+// When it matches, trimmed is a.Text with only the trailing "\n" + guidance
 // removed (keeping "\n\nstop_reason: <class>" intact on the bullet).
-func splitAlertGuidance(kind, text string) (trimmed string, class StopClass, guidance string, ok bool) {
-	for _, c := range asyncGuidedClasses {
-		if !classMatchesAlertKind(kind, c) {
-			continue
-		}
-		g := asyncStopGuidance(c)
-		if g == "" {
-			continue
-		}
-		suffix := "\n\nstop_reason: " + string(c) + "\n" + g
-		if strings.HasSuffix(text, suffix) {
-			return text[:len(text)-len("\n"+g)], c, g, true
-		}
+func splitAlertGuidance(a Alert) (trimmed string, class StopClass, guidance string, ok bool) {
+	if a.stopClass == "" {
+		return a.Text, "", "", false
 	}
-	return text, "", "", false
+	g := asyncStopGuidance(a.stopClass)
+	if g == "" {
+		return a.Text, "", "", false
+	}
+	suffix := "\n\nstop_reason: " + string(a.stopClass) + "\n" + g
+	if !strings.HasSuffix(a.Text, suffix) {
+		return a.Text, "", "", false
+	}
+	return a.Text[:len(a.Text)-len("\n"+g)], a.stopClass, g, true
 }
 
 // blockGuidanceNote is one deduplicated block-level guidance line emitted
@@ -154,7 +133,7 @@ func compactAlertGuidance(alerts []Alert) (texts []string, notes []blockGuidance
 	hasDup := false
 	for i, a := range alerts {
 		texts[i] = a.Text
-		trimmed, class, g, ok := splitAlertGuidance(a.Kind, a.Text)
+		trimmed, class, g, ok := splitAlertGuidance(a)
 		if !ok {
 			continue
 		}

@@ -552,7 +552,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		finalStatus := handle.status
 		handle.mu.Unlock()
 
-		kind, text := terminalAlertText(finalStatus, result, runErr)
+		kind, text, class := terminalAlertOutcome(finalStatus, result, runErr)
 		if !m.shouldAlert(name, handle) {
 			return
 		}
@@ -570,6 +570,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 			Text:      text,
 			Kind:      kind,
 			Timestamp: time.Now(),
+			stopClass: class,
 		})
 	}()
 
@@ -594,13 +595,18 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 // supplementary text is appended under the sync path's field name
 // rather than beside it.
 func terminalAlertText(status Status, result autonomous.RunResult, runErr error) (kind, text string) {
+	kind, text, _ = terminalAlertOutcome(status, result, runErr)
+	return kind, text
+}
+
+func terminalAlertOutcome(status Status, result autonomous.RunResult, runErr error) (kind, text string, class StopClass) {
 	kind, text = "completed", result.DoneDetail
 	banked := bankedResult(&result)
 	switch status {
 	case StatusStopped:
 		// An explicit parent Stop: the parent asked for this and the
 		// run was cancelled mid-thought, so partial text is noise.
-		return "stopped", "stopped by parent"
+		return "stopped", "stopped by parent", StopStopped
 	case StatusDeferred:
 		kind = "deferred"
 		text = "stopped: " + string(result.Reason)
@@ -665,7 +671,8 @@ func terminalAlertText(status Status, result autonomous.RunResult, runErr error)
 	//
 	// The sync path (spawnAgentResult.StopReason) always populates it:
 	// a JSON field costs nothing and machine readers shouldn't infer.
-	if class := stopClass(status, result.Reason, runErr, result.Returned, banked); class != StopNatural {
+	class = stopClass(status, result.Reason, runErr, result.Returned, banked)
+	if class != StopNatural {
 		text += "\n\nstop_reason: " + string(class)
 		// Pair non-benign stop reasons with concise parent-facing guidance
 		// (#1036, #1053). An alert carries no separate `guidance` field, so
@@ -680,7 +687,7 @@ func terminalAlertText(status Status, result autonomous.RunResult, runErr error)
 			text += "\n" + g
 		}
 	}
-	return kind, text
+	return kind, text, class
 }
 
 // StopClass is the machine-readable answer to the one question a
@@ -722,8 +729,9 @@ const (
 	StopMaxSteps StopClass = "max_steps"
 	// StopBudget: a cost, token, or wall-clock bound fired. A partial.
 	StopBudget StopClass = "budget"
-	// StopDeferred: the subagent scheduled its own next turn and will
-	// resume. Not a partial to re-ask — it isn't done with the loop.
+	// StopDeferred: the subagent paused (scheduled a later turn via
+	// exit_on_defer or parked awaiting approval) and exited before finishing.
+	// Not a final answer; no later report is pushed automatically for this run.
 	StopDeferred StopClass = "deferred"
 	// StopStopped: the parent (or operator) stopped it. Whatever text
 	// exists was cut mid-thought.

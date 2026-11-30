@@ -135,6 +135,7 @@ type nearDupEntry struct {
 	parsed         parsedNearDupArgs
 	oversized      bool
 	runBreakBefore bool // an exempt tool call occurred immediately before this entry
+	alerted        bool // already accounted for by an alerted or absorbed cluster
 }
 
 // parsedNearDupArgs holds the one-time pre-parsed representation of a tool
@@ -250,6 +251,7 @@ func (s *NearDuplicateToolCallSignal) ObserveToolCall(tc ToolCall) *Alert {
 	}
 	seqs := make(map[uint64]struct{}, len(indices))
 	for _, idx := range indices {
+		s.history[idx].alerted = true
 		seqs[s.history[idx].seq] = struct{}{}
 	}
 	s.trippedClusters = append(s.trippedClusters, trippedNearDupCluster{
@@ -431,19 +433,19 @@ func entriesTargetCompatible(a, b nearDupEntry) bool {
 	return !differsOnTargetIdentity(a.parsed.targetIDs, b.parsed.targetIDs)
 }
 
-// nextUnalertedCluster evaluates all target-consistent clusters in s.history
-// meeting Threshold that are NOT owned by an exact-match detector, matches
-// growing bursts by member-sequence overlap so adding an optional target key
-// on a later call never re-alerts the same burst, prunes tripped clusters
-// that dropped below Threshold, and returns the largest disjoint unalerted
-// eligible cluster (if any).
+// nextUnalertedCluster first refreshes active tripped-cluster latches and
+// absorbs matching calls (marking their entries alerted so bare-path or
+// target-omitting continuations cannot later be recycled into spurious
+// singleton alerts for distinct targets), prunes tripped clusters that
+// dropped below Threshold, and then searches only unalerted entries for the
+// largest eligible new cluster.
 func (s *NearDuplicateToolCallSignal) nextUnalertedCluster() (bestIndices []int, bestDistinct int) {
 	active := make([]bool, len(s.trippedClusters))
 	for start := range s.history {
 		if s.history[start].oversized {
 			continue
 		}
-		indices := s.growCluster(start)
+		indices := s.growCluster(start, false)
 		if len(indices) < s.Threshold {
 			continue
 		}
@@ -451,7 +453,19 @@ func (s *NearDuplicateToolCallSignal) nextUnalertedCluster() (bestIndices []int,
 		// alerted burst that temporarily transitions into an exact-repeat run
 		// stays latched instead of being pruned and re-alerting when one copy
 		// ages out of the sliding window.
-		if s.absorbIntoTripped(indices, active) {
+		s.absorbIntoTripped(indices, active)
+	}
+	s.pruneInactiveTripped(active)
+	return s.findUnalertedCluster()
+}
+
+func (s *NearDuplicateToolCallSignal) findUnalertedCluster() (bestIndices []int, bestDistinct int) {
+	for start := range s.history {
+		if s.history[start].oversized || s.history[start].alerted {
+			continue
+		}
+		indices := s.growCluster(start, true)
+		if len(indices) < s.Threshold {
 			continue
 		}
 		distinct := s.countDistinctIndices(indices)
@@ -463,7 +477,6 @@ func (s *NearDuplicateToolCallSignal) nextUnalertedCluster() (bestIndices []int,
 			bestDistinct = distinct
 		}
 	}
-	s.pruneInactiveTripped(active)
 	return bestIndices, bestDistinct
 }
 
@@ -484,6 +497,7 @@ func (s *NearDuplicateToolCallSignal) absorbIntoTripped(indices []int, active []
 		active[i] = true
 		matched = true
 		for _, idx := range indices {
+			s.history[idx].alerted = true
 			s.trippedClusters[i].seqs[s.history[idx].seq] = struct{}{}
 		}
 		mergeClusterTargetsIntoLatch(&s.trippedClusters[i], s.history, indices, candTargets)
@@ -581,7 +595,7 @@ func (s *NearDuplicateToolCallSignal) pruneInactiveTripped(active []bool) {
 	s.trippedClusters = kept
 }
 
-func (s *NearDuplicateToolCallSignal) growCluster(start int) []int {
+func (s *NearDuplicateToolCallSignal) growCluster(start int, skipAlerted bool) []int {
 	n := len(s.history)
 	inCluster := make([]bool, n)
 	inCluster[start] = true
@@ -591,6 +605,9 @@ func (s *NearDuplicateToolCallSignal) growCluster(start int) []int {
 		cur := members[head]
 		for next := 0; next < n; next++ {
 			if inCluster[next] || !s.simAdj[cur][next] {
+				continue
+			}
+			if skipAlerted && s.history[next].alerted {
 				continue
 			}
 			if !s.compatibleWithMembers(members, next) {

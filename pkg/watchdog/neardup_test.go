@@ -1080,3 +1080,71 @@ func TestNearDuplicateToolCallSignal_AlertRedactsRawArgumentValues(t *testing.T)
 		}
 	})
 }
+
+func TestNearDuplicateToolCallSignal_AbsorbedBarePathAndUnscopedCallsNeverRecycleIntoSingletonAlerts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("bare filename continuations after foo/main.go never trigger singleton alerts on distinct files", func(t *testing.T) {
+		t.Parallel()
+		s := defaultNearDup() // Window=12, Threshold=7, Similarity=0.75
+		// Calls 1..7: foo/main.go alerts once.
+		var initAlerts []Alert
+		for i := 1; i <= 7; i++ {
+			if a := s.ObserveToolCall(call("read_file", fmt.Sprintf(`{"path":"foo/main.go","limit":%d}`, i*10))); a != nil {
+				initAlerts = append(initAlerts, *a)
+			}
+		}
+		if len(initAlerts) != 1 {
+			t.Fatalf("foo/main.go burst alerts = %d, want 1", len(initAlerts))
+		}
+		// Calls 8..13: 6 bare main.go calls absorbed into foo/main.go's tripped cluster.
+		for i := 8; i <= 13; i++ {
+			if a := s.ObserveToolCall(call("read_file", fmt.Sprintf(`{"path":"main.go","limit":%d}`, i*10))); a != nil {
+				t.Fatalf("bare main.go continuation call %d unexpectedly alerted: %+v", i, a)
+			}
+		}
+		// Calls 14..19: 1 call each to distinct files must NOT recycle calls 8..13.
+		for i, dir := range []string{"bar", "baz", "qux", "quux", "corge", "grault"} {
+			if a := s.ObserveToolCall(call("read_file", fmt.Sprintf(`{"path":"%s/main.go","limit":10}`, dir))); a != nil {
+				t.Fatalf("single call %d to %s/main.go recycled absorbed calls into spurious alert: %+v", 14+i, dir, a)
+			}
+		}
+		// A genuine 7-call burst on a new target must still alert once.
+		var realBurstAlerts []Alert
+		for i := 1; i <= 7; i++ {
+			if a := s.ObserveToolCall(call("read_file", fmt.Sprintf(`{"path":"newdir/main.go","limit":%d}`, i*10))); a != nil {
+				realBurstAlerts = append(realBurstAlerts, *a)
+			}
+		}
+		if len(realBurstAlerts) != 1 {
+			t.Fatalf("genuine newdir/main.go burst alerts = %d, want 1", len(realBurstAlerts))
+		}
+	})
+
+	t.Run("target-omitting continuations after namespace=alpha never trigger singleton alerts on distinct namespaces", func(t *testing.T) {
+		t.Parallel()
+		s := defaultNearDup()
+		for i := 1; i <= 7; i++ {
+			a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(
+				`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","namespace":"alpha","limit":%d}`, i*10,
+			)))
+			if i == 7 && a == nil {
+				t.Fatal("expected alert on call 7 for namespace=alpha")
+			}
+		}
+		for i := 8; i <= 13; i++ {
+			if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(
+				`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","limit":%d}`, i*10,
+			))); a != nil {
+				t.Fatalf("unscoped continuation call %d unexpectedly alerted: %+v", i, a)
+			}
+		}
+		for i, ns := range []string{"beta", "gamma", "delta", "epsilon", "zeta", "eta"} {
+			if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(
+				`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","namespace":%q,"limit":10}`, ns,
+			))); a != nil {
+				t.Fatalf("single call %d to namespace=%s recycled absorbed unscoped calls: %+v", 14+i, ns, a)
+			}
+		}
+	})
+}

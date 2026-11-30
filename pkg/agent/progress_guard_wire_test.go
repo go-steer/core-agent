@@ -1651,3 +1651,74 @@ func TestSpendWithoutProgress_LiveMidTurnAlertInWarnAndFeedbackModes(t *testing.
 		})
 	}
 }
+
+// TestSpendWithoutProgress_ParallelBatchPreservesProgressRegardlessOfPartOrder
+// pins that a parallel tool-response batch containing both a progress tool
+// (write_file) and a non-progress sibling (read_file) in the same
+// FunctionResponse event leaves watchdogTurnMadeProgress true regardless of
+// part order, so settle-time late harness spend is absorbed rather than
+// falsely tripping spend-without-progress (#713).
+func TestSpendWithoutProgress_ParallelBatchPreservesProgressRegardlessOfPartOrder(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		parts []*genai.Part
+	}{
+		{
+			name: "progress_then_non_progress",
+			parts: []*genai.Part{
+				{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "write_file", Response: map[string]any{"status": "wrote"}}},
+				{FunctionResponse: &genai.FunctionResponse{ID: "c2", Name: "read_file", Response: map[string]any{"content": "ok"}}},
+			},
+		},
+		{
+			name: "non_progress_then_progress",
+			parts: []*genai.Part{
+				{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "read_file", Response: map[string]any{"content": "ok"}}},
+				{FunctionResponse: &genai.FunctionResponse{ID: "c2", Name: "write_file", Response: map[string]any{"status": "wrote"}}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tracker := usage.NewTracker()
+			w := watchdog.NewDefaultWatchdog()
+			w.ConfigureSpendWithoutProgress(0.40, 0.50, 4)
+			var alerts []watchdog.Alert
+			a, err := New(&captureLLM{response: "ok"},
+				WithUsageTracker(tracker),
+				WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+				WithWatchdogEnforce(),
+			)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			a.watchdogSpendMu.Lock()
+			a.anchorWatchdogSpendLocked(w)
+			a.watchdogSpendMu.Unlock()
+			ev := &session.Event{}
+			ev.Content = &genai.Content{
+				Role:  genai.RoleUser,
+				Parts: tc.parts,
+			}
+			if !a.observeToolResultsForWatchdog(ev, map[string]struct{}{}) {
+				t.Fatal("observeToolResultsForWatchdog = false, want true")
+			}
+			a.watchdogSpendMu.Lock()
+			madeProgress := a.watchdogTurnMadeProgress
+			a.watchdogSpendMu.Unlock()
+			if !madeProgress {
+				t.Fatalf("%s: watchdogTurnMadeProgress = false, want true", tc.name)
+			}
+			// Late harness spend arriving after Run exits must be absorbed cleanly
+			// at next-turn settle instead of falsely alerting.
+			for i := 0; i < 10; i++ {
+				tracker.AppendUsage("main-model", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 60.0})
+			}
+			a.settleWatchdogSpend()
+			if len(alerts) != 0 {
+				t.Fatalf("%s: settleWatchdogSpend emitted false alerts after progress batch: %+v", tc.name, alerts)
+			}
+		})
+	}
+}

@@ -638,6 +638,7 @@ func (a *Agent) observeToolResultsForWatchdog(ev *session.Event, seen map[string
 		return false
 	}
 	observed := false
+	batchProgress := false
 	for _, p := range ev.Content.Parts {
 		if p == nil || p.FunctionResponse == nil {
 			continue
@@ -661,6 +662,15 @@ func (a *Agent) observeToolResultsForWatchdog(ev *session.Event, seen map[string
 		}
 		obs.ObserveToolResult(tr)
 		if watchdog.IsProgressResult(tr) {
+			batchProgress = true
+		}
+	}
+	// Evaluate turn progress at the batch (event) boundary rather than
+	// per-part so a parallel [write_file, read_file] tool-response batch
+	// does not clear watchdogTurnMadeProgress set by an earlier sibling
+	// in the same concurrent batch (#713).
+	if observed {
+		if batchProgress {
 			a.rebaselineWatchdogSpendMarked(true)
 		} else {
 			a.clearWatchdogTurnProgress()

@@ -259,6 +259,19 @@ func (a *Agent) observeTurnStartForWatchdog() {
 	a.watchdogSpendMu.Unlock()
 }
 
+func (a *Agent) nonSideTurnCount() int {
+	if a == nil || a.tracker == nil {
+		return 0
+	}
+	n := 0
+	for _, t := range a.tracker.All() {
+		if !t.Side {
+			n++
+		}
+	}
+	return n
+}
+
 // anchorWatchdogSpendLocked atomically snapshots tracker totals and delivers a
 // Baseline SpendObservation before marking watchdogSpendSeeded=true. Caller
 // MUST hold a.watchdogSpendMu.
@@ -278,6 +291,7 @@ func (a *Agent) anchorWatchdogSpendLocked(w watchdog.Watchdog) {
 	})
 	a.watchdogLastCostUSD = totals.CostUSD
 	a.watchdogLastTurns = totals.Turns
+	a.watchdogLastNonSideTurns = a.nonSideTurnCount()
 	a.watchdogSpendSeeded = true
 }
 
@@ -312,6 +326,7 @@ func (a *Agent) observeSpendForWatchdog() bool {
 	}
 	a.watchdogLastCostUSD = totals.CostUSD
 	a.watchdogLastTurns = totals.Turns
+	a.watchdogLastNonSideTurns = a.nonSideTurnCount()
 	so.ObserveSpend(watchdog.SpendObservation{
 		SessionCostUSD: totals.CostUSD,
 		Turns:          totals.Turns,
@@ -321,13 +336,15 @@ func (a *Agent) observeSpendForWatchdog() bool {
 
 // rebaselineWatchdogSpend anchors the spend observer's progress baseline to
 // the usage tracker's current totals without evaluating thresholds (#713).
-// Called immediately after a substantive progress ToolResult is observed so
-// that model/side spend committed while invoking that progress tool (for
-// example harness usage appended during yield of the preceding FunctionCall,
-// side turns inside a progress:true tool, or delegated subagent work that
-// wrote artifacts/state) is absorbed into the completed milestone rather
-// than charged to the next no-progress window.
+// Used for delegated subagent progress (synchronous and background), which
+// absorbs the completed milestone without setting watchdogTurnMadeProgress
+// so an idle background subagent cannot suppress settle-time checks for the
+// parent's finished turn.
 func (a *Agent) rebaselineWatchdogSpend() {
+	a.rebaselineWatchdogSpendMarked(false)
+}
+
+func (a *Agent) rebaselineWatchdogSpendMarked(markTurnProgress bool) {
 	if a == nil || a.tracker == nil {
 		return
 	}
@@ -336,11 +353,26 @@ func (a *Agent) rebaselineWatchdogSpend() {
 	if !a.watchdogSpendSeeded {
 		return
 	}
-	a.watchdogTurnMadeProgress = true
+	if markTurnProgress {
+		a.watchdogTurnMadeProgress = true
+	}
 	a.mu.Lock()
 	w := a.watchdog
 	a.mu.Unlock()
 	a.anchorWatchdogSpendLocked(w)
+}
+
+// clearWatchdogTurnProgress clears the per-turn progress marker whenever a
+// non-progress tool result lands after an earlier progress call (#713), so a
+// harness-billed turn that writes early and then spins read-only is still
+// evaluated at settle time.
+func (a *Agent) clearWatchdogTurnProgress() {
+	if a == nil {
+		return
+	}
+	a.watchdogSpendMu.Lock()
+	a.watchdogTurnMadeProgress = false
+	a.watchdogSpendMu.Unlock()
 }
 
 type parentProgressHookKey struct{}
@@ -452,13 +484,22 @@ func (a *Agent) settleWatchdogSpend() {
 		return
 	}
 	a.watchdogSpendMu.Lock()
+	seeded := a.watchdogSpendSeeded
 	madeProgress := a.watchdogTurnMadeProgress
+	lastNonSide := a.watchdogLastNonSideTurns
 	a.watchdogSpendMu.Unlock()
-	if madeProgress {
-		// The prior turn completed a substantive progress tool call; any
-		// main-model spend the harness appended after Run returned belongs
-		// to that productive turn and will be absorbed cleanly when
-		// turn-boundary re-anchors the next turn (#713).
+	if !seeded || madeProgress {
+		// Either no turn has seeded a baseline yet, or the prior turn ended
+		// on a substantive progress tool call without subsequent non-progress
+		// tool work; late harness spend from that turn is absorbed cleanly
+		// when turn-boundary re-anchors the next turn (#713).
+		return
+	}
+	// Only settle when the harness appended new main-model (non-side) spend
+	// after Run exited. Side-only spend billed by idle background subagents
+	// between turns is bounded by per-subagent budgets and must not cause a
+	// phantom turn cut for a turn that never ran (#713).
+	if a.nonSideTurnCount() <= lastNonSide {
 		return
 	}
 	if a.observeSpendForWatchdog() {
@@ -620,7 +661,9 @@ func (a *Agent) observeToolResultsForWatchdog(ev *session.Event, seen map[string
 		}
 		obs.ObserveToolResult(tr)
 		if watchdog.IsProgressResult(tr) {
-			a.rebaselineWatchdogSpend()
+			a.rebaselineWatchdogSpendMarked(true)
+		} else {
+			a.clearWatchdogTurnProgress()
 		}
 	}
 	return observed
@@ -810,7 +853,7 @@ func (a *Agent) drainWatchdogAlerts(haltedTurn bool) bool {
 			Signal:   alert.Signal,
 			Severity: string(alert.Severity),
 			Scope:    scope,
-			Reason:   alert.Reason,
+			Reason:   redactWatchdogReasonForSSE(alert.Reason),
 			Cleared:  alert.Cleared,
 		})
 	}
@@ -836,6 +879,31 @@ func (a *Agent) drainWatchdogAlerts(haltedTurn bool) bool {
 		return a.maybeTripWatchdog(alerts, haltedTurn)
 	}
 	return false
+}
+
+// redactWatchdogReasonForSSE strips embedded raw tool argument payloads
+// ("Args: ...") from a watchdog Reason before broadcasting it on the attach
+// SSE watchdog-alert stream (#713). Pre-existing exact-match loop detectors
+// embed up to 200 bytes of raw args for local operator logs; stripping them
+// here keeps credentials or tokens out of broadcast frames while preserving
+// the diagnostic prefix and operator-guidance suffix.
+func redactWatchdogReasonForSSE(reason string) string {
+	const marker = " Args: "
+	idx := strings.Index(reason, marker)
+	if idx < 0 {
+		if strings.HasPrefix(reason, "Args: ") {
+			return "Args: [redacted]"
+		}
+		return reason
+	}
+	prefix := reason[:idx]
+	rest := reason[idx+len(marker):]
+	// Use LastIndex so even if an argument payload contained the guidance
+	// phrase, only the real trailing operator guidance sentence survives.
+	if tailIdx := strings.LastIndex(rest, ". If the agent is stuck"); tailIdx >= 0 {
+		return prefix + " Args: [redacted]" + rest[tailIdx:]
+	}
+	return prefix + " Args: [redacted]"
 }
 
 // enforceWatchdogInTurn is the in-turn watchdog drain arm (#705, #713). It
@@ -1073,6 +1141,7 @@ func (a *Agent) ResetWatchdog() {
 	a.watchdogTurnMadeProgress = false
 	a.watchdogLastCostUSD = 0
 	a.watchdogLastTurns = 0
+	a.watchdogLastNonSideTurns = 0
 	if w != nil {
 		w.Reset()
 	}
@@ -1114,6 +1183,7 @@ func (a *Agent) resetWatchdogSignals() {
 	a.watchdogTurnMadeProgress = false
 	a.watchdogLastCostUSD = 0
 	a.watchdogLastTurns = 0
+	a.watchdogLastNonSideTurns = 0
 	if w != nil {
 		w.Reset()
 	}

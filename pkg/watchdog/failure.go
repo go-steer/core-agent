@@ -113,6 +113,10 @@ func (r ToolResult) Failed() bool { return r.Error != "" }
 //     "no-op (not found)" success without setting no_op (so cleanup
 //     sweeps do not trip NoOpStreakSignal); delete_file therefore sets
 //     "progress": true explicitly ONLY when a file was actually removed.
+//   - report_alert: the subagent-to-parent free-form narration tool has no
+//     external side effect, so classifying it as progress would let a
+//     wandering read-only subagent reset both its own and its parent's
+//     spend-without-progress window (#713).
 //   - bash (arbitrary shell commands, commonly used for read-only
 //     kubectl/grep loops), spawn_agent (may return deferred non-answers,
 //     #710), and all read-only / MCP query tools.
@@ -124,7 +128,6 @@ var defaultProgressTools = map[string]bool{
 	"vcs_propose":          true,
 	"vcs_proposal_comment": true,
 	"alert":                true,
-	"report_alert":         true,
 	"mark_task_done":       true,
 	"record_plan":          true,
 	"finish_task":          true,

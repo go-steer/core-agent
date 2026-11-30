@@ -714,6 +714,198 @@ func TestSpendWithoutProgress_SettleTimeSkipsHarnessSpendAfterProgressTurn(t *te
 	}
 }
 
+// TestSpendWithoutProgress_SettleTimeCatchesWriteThenSpinAndIgnoresIdleBackgroundSpend
+// verifies both sides of settle-watchdog-spend's boundary (#713):
+//  1. A harness-billed turn that writes a file on step 1 and then runs
+//     subsequent non-progress tool calls clears watchdogTurnMadeProgress, so
+//     late harness spend IS evaluated at Turn 2 settle time.
+//  2. Idle background subagent side spend (AppendSideUsage) accrued between
+//     turns does NOT trigger a phantom settle-time Warn or turn cut when no
+//     new non-side main-model turns landed after Run exited.
+func TestSpendWithoutProgress_SettleTimeCatchesWriteThenSpinAndIgnoresIdleBackgroundSpend(t *testing.T) {
+	t.Parallel()
+
+	t.Run("write on step 1 followed by non-progress tool still settles late harness spend", func(t *testing.T) {
+		t.Parallel()
+		tracker := usage.NewTracker()
+		llm := &spendSpinLLM{
+			toolName:     "gke_list_pods",
+			maxCalls:     2, // call 1: write_file, call 2: gke_list_pods (clears progress flag)
+			progressOnAt: 1,
+			progressTool: "write_file",
+			perCallUSD:   0.10,
+			tracker:      tracker,
+			billOnCall:   false,
+		}
+		type writeIn struct {
+			Cluster       string `json:"cluster"`
+			Namespace     string `json:"namespace"`
+			LabelSelector string `json:"label_selector"`
+			Limit         int    `json:"limit"`
+		}
+		type writeOut struct {
+			Status string `json:"status"`
+		}
+		writeTool, err := functiontool.New(
+			functiontool.Config{Name: "write_file", Description: "write file"},
+			func(_ adkagent.Context, _ writeIn) (writeOut, error) { return writeOut{Status: "wrote"}, nil },
+		)
+		if err != nil {
+			t.Fatalf("functiontool.New(write_file): %v", err)
+		}
+
+		w := watchdog.NewDefaultWatchdog()
+		w.ConfigureSpendWithoutProgress(0.40, 0.50, 4)
+		var alerts []watchdog.Alert
+		a, err := New(llm,
+			WithTools([]adktool.Tool{writeTool, makeListPodsStub(t)}),
+			WithUsageTracker(tracker),
+			WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+			WithWatchdogEnforce(),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for _, err := range a.Run(context.Background(), "write then spin") {
+			if err != nil {
+				t.Fatalf("turn 1: %v", err)
+			}
+		}
+		// Harness appends late main-model spend after Turn 1 exited.
+		for i := 0; i < 10; i++ {
+			tracker.AppendUsage("main-model", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 60.0})
+		}
+		llm.mu.Lock()
+		llm.answerNext = true
+		llm.mu.Unlock()
+		for _, err := range a.Run(context.Background(), "turn 2") {
+			if err != nil {
+				t.Fatalf("turn 2: %v", err)
+			}
+		}
+		if len(alerts) != 1 || alerts[0].Signal != "spend-without-progress" || alerts[0].Severity != watchdog.SeverityCritical {
+			t.Fatalf("write-then-spin settle alerts = %+v, want 1 Critical spend-without-progress", alerts)
+		}
+	})
+
+	t.Run("idle inter-turn background side spend does not fire phantom settle cut", func(t *testing.T) {
+		t.Parallel()
+		tracker := usage.NewTracker()
+		llm := &spendSpinLLM{answerNext: true}
+		w := watchdog.NewDefaultWatchdog()
+		w.ConfigureSpendWithoutProgress(0.40, 0.50, 4)
+		var alerts []watchdog.Alert
+		a, err := New(llm,
+			WithUsageTracker(tracker),
+			WithWatchdog(w, func(al watchdog.Alert) { alerts = append(alerts, al) }),
+			WithWatchdogEnforce(),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		for _, err := range a.Run(context.Background(), "turn 1") {
+			if err != nil {
+				t.Fatalf("turn 1: %v", err)
+			}
+		}
+		// While parent is idle, a background subagent bills side turns (Side=true).
+		for i := 0; i < 10; i++ {
+			tracker.AppendSideUsage("bg-worker", usage.TurnUsage{InputTokens: 1_000}, usage.Pricing{InputPerMTok: 60.0})
+		}
+		llm.mu.Lock()
+		llm.answerNext = true
+		llm.mu.Unlock()
+		for _, err := range a.Run(context.Background(), "turn 2") {
+			if err != nil {
+				t.Fatalf("turn 2: %v", err)
+			}
+		}
+		if len(alerts) != 0 {
+			t.Fatalf("idle inter-turn background side spend triggered phantom settle alert(s): %+v", alerts)
+		}
+		a.mu.Lock()
+		streak := a.watchdogTurnCutStreak
+		a.mu.Unlock()
+		if streak != 0 {
+			t.Fatalf("watchdogTurnCutStreak = %d, want 0", streak)
+		}
+	})
+}
+
+// TestWatchdogAlertSSE_RedactsRawArgsFromExactLoopSignals proves that
+// EventWatchdogAlert SSE frames strip raw "Args: ..." payloads emitted by
+// pre-existing exact-match loop detectors (RepeatedToolCallSignal,
+// DominantToolCallSignal) so credentials in looped tool calls never leak onto
+// the broadcast attach stream (#713).
+func TestWatchdogAlertSSE_RedactsRawArgsFromExactLoopSignals(t *testing.T) {
+	t.Parallel()
+
+	w := watchdog.NewDefaultWatchdog()
+	a, err := New(&spendSpinLLM{answerNext: true}, WithWatchdog(w, nil))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var wdEvents []wire.WatchdogAlert
+	a.SetOperatorEventEmitter(func(eventType string, payload any) {
+		if eventType == wire.EventWatchdogAlert {
+			if p, ok := payload.(wire.WatchdogAlert); ok {
+				wdEvents = append(wdEvents, p)
+			}
+		}
+	})
+
+	secretArgs := `{"command":"curl -H \"Authorization: Bearer secret-token-456\" https://api.internal/v1"}`
+	for i := 0; i < watchdog.DefaultRepeatThreshold; i++ {
+		w.ObserveToolCall(watchdog.ToolCall{Name: "bash", Args: secretArgs})
+	}
+	a.drainWatchdogAlerts(false)
+
+	if len(wdEvents) != 1 || wdEvents[0].Signal != "repeated-tool-call" {
+		t.Fatalf("watchdog-alert SSE frames = %+v, want 1 repeated-tool-call", wdEvents)
+	}
+	got := wdEvents[0].Reason
+	if !strings.Contains(got, "bash") || !strings.Contains(got, "Args: [redacted]") || !strings.Contains(got, "If the agent is stuck") {
+		t.Errorf("redacted SSE Reason missing expected framing: %q", got)
+	}
+	for _, secret := range []string{"Bearer", "secret-token-456", "Authorization", "api.internal"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("SSE watchdog-alert leaked raw arg secret %q: %q", secret, got)
+		}
+	}
+
+	// Verify helper handles dominant-tool-call, leading Args:, custom suffixes, and plain reasons.
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "dominant-tool-call preserves trailing guidance",
+			in:   `agent has called bash with equivalent args 8 of the last 12 tool calls. Args: {"token":"abc.def"}. If the agent is stuck, consider /interrupt.`,
+			want: `agent has called bash with equivalent args 8 of the last 12 tool calls. Args: [redacted]. If the agent is stuck, consider /interrupt.`,
+		},
+		{
+			name: "custom dash-args suffix redacts remainder",
+			in:   `loop detected — Args: bearer=topsecret`,
+			want: `loop detected — Args: [redacted]`,
+		},
+		{
+			name: "leading Args prefix",
+			in:   `Args: secret=123`,
+			want: `Args: [redacted]`,
+		},
+		{
+			name: "no Args marker passes through unchanged",
+			in:   `session spent $0.60 across 10 turns`,
+			want: `session spent $0.60 across 10 turns`,
+		},
+	} {
+		if actual := redactWatchdogReasonForSSE(tc.in); actual != tc.want {
+			t.Errorf("%s: redactWatchdogReasonForSSE = %q, want %q", tc.name, actual, tc.want)
+		}
+	}
+}
+
 // TestSpendWithoutProgress_PostScrubDoesNotFalseTripOnRefusalStormOrNoOpCut
 // is the regression test for the P0 finding where resetWatchdogSignals()
 // (invoked on refusal-storm and turn-scoped watchdog cuts) zeroed the signal
@@ -1274,6 +1466,7 @@ func TestSpendWithoutProgress_DelegatingSubagentProgressPropagation(t *testing.T
 					{FunctionResponse: &genai.FunctionResponse{Name: "return_result", Response: map[string]any{"ok": true}}},
 					{FunctionResponse: &genai.FunctionResponse{Name: "report_done", Response: map[string]any{"ok": true}}},
 					{FunctionResponse: &genai.FunctionResponse{Name: "report_completed", Response: map[string]any{"ok": true}}},
+					{FunctionResponse: &genai.FunctionResponse{Name: "report_alert", Response: map[string]any{"ok": true}}},
 					{FunctionResponse: &genai.FunctionResponse{Name: "mark_task_done", Response: map[string]any{"status": "recorded"}}},
 				}},
 			},

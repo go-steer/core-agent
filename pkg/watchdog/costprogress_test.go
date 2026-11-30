@@ -313,18 +313,21 @@ func TestDefaultWatchdog_ConfigureSpendWithoutProgress_PreservesBaseline(t *test
 	}
 }
 
-func TestIsProgressResult_VCSProposalCommentAndReportAlert(t *testing.T) {
+func TestIsProgressResult_VCSProposalCommentAndReportAlertExclusion(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{"vcs_proposal_comment", "report_alert"} {
-		if !watchdog.IsProgressResult(watchdog.ToolResult{Name: name}) {
-			t.Errorf("IsProgressResult(%q) = false, want true", name)
-		}
-		if watchdog.IsProgressResult(watchdog.ToolResult{Name: name, Error: "failed"}) {
-			t.Errorf("failed %q must not count as progress", name)
-		}
-		if watchdog.IsProgressResult(watchdog.ToolResult{Name: name, NoOp: true}) {
-			t.Errorf("no_op %q must not count as progress", name)
-		}
+	if !watchdog.IsProgressResult(watchdog.ToolResult{Name: "vcs_proposal_comment"}) {
+		t.Errorf("IsProgressResult(vcs_proposal_comment) = false, want true")
+	}
+	if watchdog.IsProgressResult(watchdog.ToolResult{Name: "vcs_proposal_comment", Error: "failed"}) {
+		t.Errorf("failed vcs_proposal_comment must not count as progress")
+	}
+	if watchdog.IsProgressResult(watchdog.ToolResult{Name: "vcs_proposal_comment", NoOp: true}) {
+		t.Errorf("no_op vcs_proposal_comment must not count as progress")
+	}
+	// report_alert is a subagent-to-parent free-form narration tool with no
+	// external side effect, so it must NOT reset spend-without-progress.
+	if watchdog.IsProgressResult(watchdog.ToolResult{Name: "report_alert"}) {
+		t.Errorf("IsProgressResult(report_alert) = true, want false")
 	}
 }

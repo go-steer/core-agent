@@ -113,6 +113,7 @@ type guardrailState struct {
 	watchdogTurnMadeProgress bool
 	watchdogLastCostUSD      float64
 	watchdogLastTurns        int
+	watchdogLastNonSideTurns int
 }
 
 // turnAction is the decision the turn-outcome reducer reaches for a guardrail

@@ -18,7 +18,8 @@
 #
 # Built in, before these: deep for any path element matching *auth*,
 # *permission*, *sandbox*, *secret*, *credential*, *token*, *rbac* and the
-# like, and for .github/workflows/** and .github/actions/**; deep for over
+# like, for .github/workflows/**, .github/actions/**, this file and
+# CODEOWNERS; deep for over
 # 1000 changed lines or 8 directories, or the review:deep label; light when
 # every file is docs (*.md, docs/), tests (*_test.go, testdata/) or
 # generated. Deep wins over light. Patterns with a slash below count even
@@ -27,14 +28,19 @@
 # built-ins.
 routing:
   deep_paths:
-    # Approval decides which tool calls run without a person.
-    - pkg/approval/**
-    - pkg/approver/**
-    - internal/approvereval/**
-    - "*approver_context*"
-    # The tool-call gate itself and its durable variant.
+    # Approval decides which tool calls run without a person: the
+    # approvers, their wiring, notifications and the attach prompt and
+    # park handlers.
+    - "*approv*"
+    - pkg/attach/handlers_prompts*
+    - pkg/attach/prompter*
+    - pkg/attach/parks*
+    # The tool-call gate, its durable variant and the recorded-effect
+    # outbox with its decision store.
     - pkg/tools/gate*
     - "*durable_gate*"
+    - internal/effects/**
+    - pkg/eventlog/decisions*
     # Workspace trust clamps what an untrusted repository's .agents/ may
     # enable; attach CSRF and session ACLs guard the daemon's API.
     - "*trust*"
@@ -52,7 +58,8 @@ routing:
     # History replay, thinking blocks and tool-call pairing (#1624):
     # a defect here breaks every session on a model.
     - pkg/agent/history_pairing*
-    - pkg/agent/compact*
+    - "*compact*"
+    - "*summarizer*"
     - pkg/agent/btw*
     - pkg/agent/tail_repair*
     - pkg/agent/rolesanitize*
@@ -61,6 +68,8 @@ routing:
     - "*watchdog*"
     - "*cost_ceiling*"
     - "*cost_preflight*"
+    - "*refusal_storm*"
+    - "*context_budget*"
     - "spend*"
     - "*spend_ledger*"
     # Provider resolution, retries and prompt caching (the wire formats
@@ -80,6 +89,11 @@ routing:
     - examples/**/terraform/**
     - examples/**/scripts/**
     - examples/**/Dockerfile
+    # The release path and CI gates.
+    - Dockerfile
+    - .goreleaser*
+    - dev/ci/**
+    - dev/release/**
     - examples/**/cluster/**
     - examples/**/users/**
   light_paths:

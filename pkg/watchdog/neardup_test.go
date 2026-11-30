@@ -92,6 +92,8 @@ func TestNearDuplicateToolCallSignal_CatchesGrepAndBashTweaks(t *testing.T) {
 			call("grep", `{"path":"pkg/agent","pattern":"cost_ceiling"}`),
 			call("grep", `{"path":"pkg/agent","pattern":"CostCeiling"}`),
 			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","glob":"*.go"}`),
+			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","file_type":"go"}`),
+			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","file_type":"md"}`),
 			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","include":"*_test.go"}`),
 			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","context_lines":5,"limit":50}`),
 			call("grep", `{"path":"pkg/agent","pattern":"costCeiling","offset":20,"context":3}`),
@@ -213,6 +215,51 @@ func TestNearDuplicateToolCallSignal_DoesNotTripOnLegitimateWork(t *testing.T) {
 		distinctZones = append(distinctZones, call("gce_list_disks", fmt.Sprintf(`{"project":"prod","zone":%q,"limit":50}`, z)))
 	}
 
+	var distinctDirs []ToolCall
+	for _, d := range []string{"/srv/a", "/srv/b", "/srv/c", "/srv/d", "/srv/e", "/srv/f", "/srv/g", "/srv/h"} {
+		distinctDirs = append(distinctDirs, call("mcp_search", fmt.Sprintf(`{"pattern":"TODO","dir":%q}`, d)))
+	}
+
+	var distinctDirectories []ToolCall
+	for _, d := range []string{"/srv/a", "/srv/b", "/srv/c", "/srv/d", "/srv/e", "/srv/f", "/srv/g"} {
+		distinctDirectories = append(distinctDirectories, call("mcp_search", fmt.Sprintf(`{"pattern":"TODO","directory":%q}`, d)))
+	}
+
+	var distinctRoots []ToolCall
+	for _, r := range []string{"/srv/a", "/srv/b", "/srv/c", "/srv/d", "/srv/e", "/srv/f", "/srv/g"} {
+		distinctRoots = append(distinctRoots, call("mcp_search", fmt.Sprintf(`{"pattern":"TODO","root":%q}`, r)))
+	}
+
+	var distinctRepos []ToolCall
+	for i := 1; i <= 8; i++ {
+		distinctRepos = append(distinctRepos, call("vcs_status", fmt.Sprintf(`{"repository":"go-steer/repo-%d","against_base":true}`, i)))
+	}
+
+	var distinctBranches []ToolCall
+	for i := 1; i <= 8; i++ {
+		distinctBranches = append(distinctBranches, call("vcs_clone", fmt.Sprintf(`{"repository":"go-steer/core-agent","branch":"release-v%d"}`, i)))
+	}
+
+	var distinctBuckets []ToolCall
+	for i := 1; i <= 8; i++ {
+		distinctBuckets = append(distinctBuckets, call("gcs_list_objects", fmt.Sprintf(`{"project":"prod","bucket":"logs-shard-%d","limit":50}`, i)))
+	}
+
+	var distinctTables []ToolCall
+	for i := 1; i <= 8; i++ {
+		distinctTables = append(distinctTables, call("bq_query", fmt.Sprintf(`{"project":"prod","table":"events_%d","query":"SELECT count(*)"}`, i)))
+	}
+
+	var distinctHosts []ToolCall
+	for i := 1; i <= 8; i++ {
+		distinctHosts = append(distinctHosts, call("ssh_check", fmt.Sprintf(`{"host":"node-%d.internal","command":"uptime"}`, i)))
+	}
+
+	var distinctPeers []ToolCall
+	for i := 1; i <= 8; i++ {
+		distinctPeers = append(distinctPeers, call("call_peer", fmt.Sprintf(`{"peer":"cluster-peer-%d","prompt":"Check pod readiness and restart counts"}`, i)))
+	}
+
 	var distinctEdits []ToolCall
 	for i := 0; i < 10; i++ {
 		distinctEdits = append(distinctEdits, call("edit_file", fmt.Sprintf(`{"path":"pkg/agent/agent.go","old_str":"func oldFunc%d() { return %d }","new_str":"func newHandler%d() { return %d }"}`, i, i*10, i, i*10+1)))
@@ -247,6 +294,15 @@ func TestNearDuplicateToolCallSignal_DoesNotTripOnLegitimateWork(t *testing.T) {
 		{"multi-location sweep in same project", distinctLocations},
 		{"multi-region sweep in same project", distinctRegions},
 		{"multi-zone sweep in same project", distinctZones},
+		{"directory sweep with same pattern via dir key", distinctDirs},
+		{"directory sweep with same pattern via directory key", distinctDirectories},
+		{"directory sweep with same pattern via root key", distinctRoots},
+		{"vcs sweep over distinct repositories", distinctRepos},
+		{"vcs sweep over distinct branches", distinctBranches},
+		{"storage sweep over distinct buckets", distinctBuckets},
+		{"sql sweep over distinct tables with same query", distinctTables},
+		{"host sweep with same command", distinctHosts},
+		{"call_peer fan-out over distinct peers", distinctPeers},
 		{"distinct edits to the same file", distinctEdits},
 		{"distinct URLs with same query param", distinctURLs},
 		{"wait_and_verify is exempt", waitAndVerifyCalls},
@@ -868,6 +924,69 @@ func TestNearDuplicateToolCallSignal_LatchedBurstSurvivesExactRepeatTransition(t
 	alerts := feed(s, calls...)
 	if len(alerts) != 1 {
 		t.Fatalf("latched burst re-alerted after transitioning through exact-repeat run: got %d alerts: %+v", len(alerts), alerts)
+	}
+}
+
+func TestNearDuplicateToolCallSignal_UnscopedLatchAcquiresFirstTargetAndSeparatesSecond(t *testing.T) {
+	t.Parallel()
+
+	// Window=20, Threshold=7: 7 unscoped calls alert (no namespace constraint),
+	// 7 calls on namespace="alpha" absorb and lock the latch to namespace="alpha"
+	// (no re-alert), then 7 calls on namespace="beta" MUST emit their own alert
+	// instead of being absorbed through the unscoped members.
+	s := NewNearDuplicateToolCallSignal(20, 7, DefaultNearDuplicateSimilarity)
+	var unscopedAlerts, alphaAlerts, betaAlerts []Alert
+	for i := 1; i <= 7; i++ {
+		if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(
+			`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","limit":%d}`, i*10,
+		))); a != nil {
+			unscopedAlerts = append(unscopedAlerts, *a)
+		}
+	}
+	for i := 8; i <= 14; i++ {
+		if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(
+			`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","namespace":"alpha","limit":%d}`, i*10,
+		))); a != nil {
+			alphaAlerts = append(alphaAlerts, *a)
+		}
+	}
+	for i := 15; i <= 21; i++ {
+		if a := s.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(
+			`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","namespace":"beta","limit":%d}`, i*10,
+		))); a != nil {
+			betaAlerts = append(betaAlerts, *a)
+		}
+	}
+	if len(unscopedAlerts) != 1 {
+		t.Fatalf("unscoped alerts = %+v, want 1", unscopedAlerts)
+	}
+	if len(alphaAlerts) != 0 {
+		t.Fatalf("alpha continuation alerts = %+v, want 0 (absorbed into unscoped latch)", alphaAlerts)
+	}
+	if len(betaAlerts) != 1 {
+		t.Fatalf("beta burst alerts = %+v, want 1 (distinct target must not be swallowed)", betaAlerts)
+	}
+
+	// Single one-off calls on distinct namespaces after an unscoped burst must
+	// not prematurely lock the latch and spam alerts on singletons.
+	s2 := NewNearDuplicateToolCallSignal(20, 7, DefaultNearDuplicateSimilarity)
+	var oneOffAlerts []Alert
+	for i := 1; i <= 7; i++ {
+		if a := s2.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(
+			`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","limit":%d}`, i*10,
+		))); a != nil {
+			oneOffAlerts = append(oneOffAlerts, *a)
+		}
+	}
+	for i, ns := range []string{"alpha", "beta", "gamma"} {
+		if a := s2.ObserveToolCall(call("gke_list_pods", fmt.Sprintf(
+			`{"project":"p","location":"us-central1","cluster":"prod","kind":"Pod","label_selector":"app=api","output":"json","namespace":%q,"limit":%d}`, ns, (i+8)*10,
+		))); a != nil {
+			oneOffAlerts = append(oneOffAlerts, *a)
+		}
+	}
+	if len(oneOffAlerts) != 1 {
+		t.Fatalf("one-off namespace checks after unscoped burst emitted %d alerts, want 1: %+v", len(oneOffAlerts), oneOffAlerts)
 	}
 }
 

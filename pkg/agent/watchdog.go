@@ -280,23 +280,6 @@ func (a *Agent) anchorWatchdogSpendLocked(w watchdog.Watchdog) {
 	a.watchdogSpendSeeded = true
 }
 
-// seedWatchdogSpendBaseline initializes SpendObserver's cost/turn anchor
-// from the current usage tracker totals if not yet seeded (#713).
-func (a *Agent) seedWatchdogSpendBaseline() {
-	if a == nil || a.tracker == nil {
-		return
-	}
-	a.watchdogSpendMu.Lock()
-	defer a.watchdogSpendMu.Unlock()
-	if a.watchdogSpendSeeded {
-		return
-	}
-	a.mu.Lock()
-	w := a.watchdog
-	a.mu.Unlock()
-	a.anchorWatchdogSpendLocked(w)
-}
-
 // observeSpendForWatchdog feeds updated cumulative spend and billed model
 // turn totals to the wired watchdog when it implements watchdog.SpendObserver
 // (#713). Returns true when totals changed since the last observation so
@@ -451,8 +434,17 @@ func (a *Agent) ObserveDelegatedEvent(ev *session.Event) {
 // harness commits the just-finished turn's main-model spend after Run's
 // post-turn cleanup; observing and draining here (before turn-boundary
 // re-anchors the next turn, and only when a prior turn already seeded a
-// baseline) ensures both early warnings and opt-in no-progress cuts fire
-// before the next turn starts.
+// baseline) ensures both early warnings and opt-in no-progress breaches
+// surface before the next turn starts.
+//
+// Passing haltedTurn=false matches settle-cost-ceiling: no turn is in
+// flight so Interrupt() is not called and guardrail-trip reports
+// halted_turn=false, while a turn-scoped Critical breach still counts
+// once toward maxConsecutiveWatchdogTurnCuts so a re-driven harness loop
+// that keeps crossing max_cost_usd escalates to a session halt on turn 3.
+// A turn already cut in-turn or post-turn cannot double-count here
+// because reduceWatchdogTurn both sets watchdogTurnCut=true and scrubs
+// watchdogSpendSeeded=false.
 func (a *Agent) settleWatchdogSpend() {
 	if a == nil || a.tracker == nil {
 		return

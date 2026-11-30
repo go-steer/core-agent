@@ -882,9 +882,10 @@ func TestPreTurn_713_SettleWatchdogSpendMustRunBeforePreflightWatchdog(t *testin
 			WithWatchdog(w, nil),
 			WithWatchdogEnforce(),
 		)
-		// Seed baseline at ($0, 0) as if Turn 2 started, then simulate two
-		// prior consecutive turn cuts and late harness spend crossing MaxCostUSD.
-		a.seedWatchdogSpendBaseline()
+		// Anchor baseline at ($0, 0) via the production turn-start boundary as if
+		// Turn 2 started, then simulate two prior consecutive turn cuts and late
+		// harness spend crossing MaxCostUSD.
+		a.observeTurnStartForWatchdog()
 		a.mu.Lock()
 		a.watchdogTurnCutStreak = maxConsecutiveWatchdogTurnCuts - 1
 		a.mu.Unlock()

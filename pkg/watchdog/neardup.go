@@ -30,12 +30,15 @@
 // Three deliberate false-positive guards keep legitimate work quiet:
 //
 //   - Target-identity guard: two calls that specify different values for
-//     an identifying target key (path, file_path, name, pod, namespace,
-//     cluster, project, kind, id, agent, location, region, zone, or base
-//     URL) are never near-duplicates, even when shared options (limit,
-//     offset) are identical. Sweeping 12 distinct files, pods, namespaces,
-//     clusters, agents, or regions scores 0.0, and cluster growth enforces
-//     pairwise target compatibility across all members.
+//     an identifying target key (any path-shaped key from pathishKey such as
+//     path, file_path, dir, directory, folder, cwd; plus root, repo,
+//     repository, branch, host, bucket, table, name, pod, namespace,
+//     cluster, project, kind, id, agent, peer, location, region, zone, or
+//     base URL) are never near-duplicates, even when shared options (limit,
+//     offset) or query patterns are identical. Sweeping distinct files,
+//     directories, repositories, branches, pods, namespaces, clusters,
+//     agents, or regions scores 0.0, and cluster growth enforces pairwise
+//     target compatibility across all members.
 //   - Primary query-key guard: two calls that specify different values for
 //     a primary search/query key (pattern, query, regex, search, q) must
 //     share high token similarity (>= 0.85, catching casing/separator
@@ -115,7 +118,7 @@ type NearDuplicateToolCallSignal struct {
 type trippedNearDupCluster struct {
 	tool      string
 	seqs      map[uint64]struct{}
-	targetIDs map[string]string // alert-time target-identity constraints (immutable)
+	targetIDs map[string]string // target-identity constraints (existing keys immutable; missing keys adopted once >= 2 absorbed members share them)
 }
 
 // nearDupMaxArgBytes bounds per-call argument parsing and retention in
@@ -427,8 +430,43 @@ func (s *NearDuplicateToolCallSignal) absorbIntoTripped(indices []int, active []
 		for _, idx := range indices {
 			s.trippedClusters[i].seqs[s.history[idx].seq] = struct{}{}
 		}
+		mergeClusterTargetsIntoLatch(&s.trippedClusters[i], s.history, indices, candTargets)
 	}
 	return matched
+}
+
+// mergeClusterTargetsIntoLatch adopts explicit target-identity keys that were
+// absent when tc first alerted once at least two members of the absorbed
+// cluster share that key, without overwriting any existing constraint.
+func mergeClusterTargetsIntoLatch(tc *trippedNearDupCluster, history []nearDupEntry, indices []int, candTargets map[string]string) {
+	if len(candTargets) == 0 {
+		return
+	}
+	for k, v := range candTargets {
+		if _, exists := tc.targetIDs[k]; exists {
+			continue
+		}
+		if countKeyInCluster(history, indices, k) < 2 {
+			continue
+		}
+		if tc.targetIDs == nil {
+			tc.targetIDs = make(map[string]string, len(candTargets))
+		}
+		tc.targetIDs[k] = v
+	}
+}
+
+func countKeyInCluster(history []nearDupEntry, indices []int, key string) int {
+	n := 0
+	for _, idx := range indices {
+		e := history[idx]
+		if !e.oversized && e.parsed.isObj {
+			if _, ok := e.parsed.targetIDs[key]; ok {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 // clusterTargetIDs collects the explicit target-identity values carried by any
@@ -920,10 +958,24 @@ func differsOnPrimaryQuery(a, b parsedNearDupArgs) bool {
 	return false
 }
 
-func isTargetIdentityKey(leaf string) bool {
+func isNonTargetModifierKey(leaf string) bool {
 	switch leaf {
-	case "path", "file_path", "filepath", "file", "filename",
-		"target", "source", "src", "destination", "dst",
+	case "file_type", "filetype", "direction", "sort_direction", "order_direction", "profile":
+		return true
+	}
+	return false
+}
+
+func isTargetIdentityKey(leaf string) bool {
+	if isNonTargetModifierKey(leaf) {
+		return false
+	}
+	if pathishKey(leaf) {
+		return true
+	}
+	switch leaf {
+	case "root", "repo", "repository", "branch", "source_branch", "target_branch",
+		"host", "bucket", "table", "peer",
 		"name", "resource_name", "pod", "pod_name", "container",
 		"deployment", "service", "node", "id", "resource_id",
 		"session_id", "kind", "resource_type", "namespace",

@@ -315,6 +315,21 @@ type SandboxConfig struct {
 	// used when Driver resolves to "container". Empty auto-detects
 	// docker then podman on PATH.
 	ContainerRuntime string `json:"container_runtime,omitempty"`
+
+	// ScopeChildren starts each bash command in a Landlock domain of its
+	// own (childenv.StartScoped), so the command and everything it starts
+	// can't ptrace-attach to the agent, read its /proc/<pid> mem or
+	// environ, follow its fd links, or (Landlock ABI 6+) signal it,
+	// whatever the agent's dumpable flag. It doesn't restrict sockets or
+	// other processes, so the agent's attach socket and listeners, other
+	// processes that run code for the command (a per-user service manager,
+	// git hooks and config, binaries on a writable PATH) and privileged
+	// daemons are outside it. On Landlock ABI 2 to 5 the
+	// command can't mount, so it doesn't combine with driver "bwrap" there.
+	// Off by default. On a system without Landlock ABI 2 (non-Linux,
+	// or a kernel before 5.19 or without Landlock enabled) commands run
+	// unscoped and the agent warns once.
+	ScopeChildren bool `json:"scope_children,omitempty"`
 }
 
 // SessionConfig carries per-session presets — currently just the

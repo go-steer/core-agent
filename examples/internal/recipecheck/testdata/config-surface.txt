@@ -238,6 +238,7 @@ safety.sandbox.container_runtime
 safety.sandbox.driver
 safety.sandbox.mode
 safety.sandbox.network
+safety.sandbox.scope_children
 safety.sandbox.writable_paths
 safety.small_tier_parent
 safety.watchdog

@@ -1,0 +1,50 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package tools
+
+import (
+	"errors"
+	"log/slog"
+	"os/exec"
+	"sync"
+
+	"github.com/go-steer/core-agent/v3/pkg/childenv"
+)
+
+// scopeUnsupportedOnce limits the "can't scope" warning to one per process.
+var scopeUnsupportedOnce sync.Once
+
+// runToolChild runs cmd, in a process scope of its own when scope is set
+// (safety.sandbox.scope_children, childenv.StartScoped). Where the system
+// can't scope a child, it warns once and runs cmd unscoped: the setting
+// adds a lock where it can, as Protect does. Any other failure to scope
+// fails the command rather than running it unscoped (StartScoped's error,
+// or the helper exiting 126).
+func runToolChild(cmd *exec.Cmd, scope bool) error {
+	if !scope {
+		return cmd.Run()
+	}
+	err := childenv.StartScoped(cmd)
+	if errors.Is(err, childenv.ErrScopeUnsupported) {
+		scopeUnsupportedOnce.Do(func() {
+			slog.Warn("core-agent: safety.sandbox.scope_children is set, but this system has no Landlock; bash commands run unscoped")
+		})
+		return cmd.Run()
+	}
+	if err != nil {
+		return err
+	}
+	return cmd.Wait()
+}

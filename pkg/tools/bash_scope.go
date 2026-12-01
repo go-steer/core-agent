@@ -16,6 +16,7 @@ package tools
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"os/exec"
 	"sync"
@@ -32,7 +33,19 @@ var scopeUnsupportedOnce sync.Once
 // adds a lock where it can, as Protect does. Any other failure to scope
 // fails the command rather than running it unscoped (StartScoped's error,
 // or the helper exiting 126).
+//
+// When cmd never starts, the reason is written to cmd.Stderr, so the tool's
+// result says why the command failed rather than only exiting -1.
 func runToolChild(cmd *exec.Cmd, scope bool) error {
+	err := startAndWait(cmd, scope)
+	if err != nil && cmd.Process == nil && cmd.Stderr != nil {
+		_, _ = fmt.Fprintf(cmd.Stderr, "core-agent: the command did not start: %v\n", err)
+	}
+	return err
+}
+
+// startAndWait is runToolChild without the reporting.
+func startAndWait(cmd *exec.Cmd, scope bool) error {
 	if !scope {
 		return cmd.Run()
 	}

@@ -368,6 +368,13 @@ var GatedFeatures = []GatedFeature{
 			"turned off, which at least fails in the safe direction",
 	},
 	{
+		Path: "safety.sandbox.scope_children",
+		Min:  "3.3.0-dev.2",
+		Why: "each bash command in a Landlock domain of its own (#651). An older daemon drops the " +
+			"field and runs bash commands unscoped, so the second lock the recipe asked for, beside " +
+			"the dumpable flag, isn't there",
+	},
+	{
 		Path: "safety.sandbox",
 		Min:  "3.2.0-dev",
 		Why: "built-in execution sandboxing for bash and mutating file tools (#651). " +

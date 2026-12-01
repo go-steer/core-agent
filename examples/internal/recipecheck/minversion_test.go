@@ -128,6 +128,18 @@ func TestRequiredVersion(t *testing.T) {
 			want: "2.8.0",
 		},
 		{
+			// The sandbox block alone keeps its older floor; asking for
+			// scoped children needs the release that implements them.
+			name: "scope_children needs the release that scopes bash children",
+			cfg:  config.Config{Safety: config.SafetyConfig{Sandbox: &config.SandboxConfig{ScopeChildren: true}}},
+			want: "3.3.0-dev.2",
+		},
+		{
+			name: "a sandbox block without scope_children keeps its floor",
+			cfg:  config.Config{Safety: config.SafetyConfig{Sandbox: &config.SandboxConfig{Mode: "auto"}}},
+			want: "3.2.0-dev",
+		},
+		{
 			name: "the highest requirement wins",
 			cfg: config.Config{
 				Agent:  config.AgentConfig{AutoContinue: &config.AutoContinueConfig{MaxPerBoot: 3}},

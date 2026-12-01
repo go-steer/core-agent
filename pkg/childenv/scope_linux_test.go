@@ -176,6 +176,7 @@ func TestAScopedChildCannotSignalItsParent(t *testing.T) {
 func TestTheAgentNeverEntersTheChildsDomain(t *testing.T) {
 	skipWithoutLandlock(t, landlockReferABI)
 	before := restrictCalls.Load()
+	nnpBefore := mainThreadNoNewPrivs(t)
 	cmd := exec.Command("/bin/grep", "NoNewPrivs", "/proc/self/status")
 	var out strings.Builder
 	cmd.Stdout = &out
@@ -191,13 +192,27 @@ func TestTheAgentNeverEntersTheChildsDomain(t *testing.T) {
 	if n := restrictCalls.Load() - before; n != 0 {
 		t.Errorf("this process restricted itself %d time(s) to start a scoped child; only the helper may", n)
 	}
+	// The flag may be inherited (a container runtime sets it), so the
+	// test is that starting a scoped child didn't change it.
+	if after := mainThreadNoNewPrivs(t); after != nnpBefore {
+		t.Errorf("this process's NoNewPrivs went from %q to %q", nnpBefore, after)
+	}
+}
+
+// mainThreadNoNewPrivs is this process's NoNewPrivs value as /proc reports it.
+func mainThreadNoNewPrivs(t *testing.T) string {
+	t.Helper()
 	status, err := os.ReadFile("/proc/self/status")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(status), "NoNewPrivs:\t1") {
-		t.Error("this process's main thread is restricted")
+	for _, l := range strings.Split(string(status), "\n") {
+		if v, ok := strings.CutPrefix(l, "NoNewPrivs:"); ok {
+			return strings.TrimSpace(v)
+		}
 	}
+	t.Fatal("no NoNewPrivs line in /proc/self/status")
+	return ""
 }
 
 // The helper hands the command its own argv and environment, without the
@@ -381,5 +396,31 @@ func TestOnlyANoLandlockErrorCountsAsUnsupported(t *testing.T) {
 		if got := landlockUnsupported(c.err); got != c.unsupported {
 			t.Errorf("%v: unsupported = %v, want %v", c.err, got, c.unsupported)
 		}
+	}
+}
+
+// With no Env and a Dir, the command sees PWD as that directory, as an
+// exec.Cmd would give it; with no Path, StartScoped returns exec.Cmd's
+// error rather than starting the helper.
+func TestScopedCommandsGetExecCmdsDefaults(t *testing.T) {
+	skipWithoutLandlock(t, landlockReferABI)
+	dir := t.TempDir()
+	// env reports PWD as inherited; a shell would recompute it.
+	cmd := exec.Command("/usr/bin/env")
+	cmd.Dir = dir
+	var out strings.Builder
+	cmd.Stdout = &out
+	if err := StartScoped(cmd); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains("\n"+out.String(), "\nPWD="+dir+"\n") {
+		t.Errorf("the command's environment has no PWD=%s", dir)
+	}
+	empty := &exec.Cmd{}
+	if err := StartScoped(empty); err == nil || empty.Process != nil {
+		t.Errorf("StartScoped with no Path: err %v, started %v; want an error and nothing started", err, empty.Process != nil)
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -102,6 +103,10 @@ func startScoped(cmd *exec.Cmd) error {
 	if cmd.Err != nil {
 		return cmd.Err
 	}
+	if cmd.Path == "" {
+		// As exec.Cmd.Start does, rather than starting the helper with nothing to run.
+		return errors.New("exec: no command")
+	}
 	args := cmd.Args
 	if len(args) == 0 {
 		// As exec.Cmd does: no Args means Path alone.
@@ -109,7 +114,16 @@ func startScoped(cmd *exec.Cmd) error {
 	}
 	env := cmd.Env
 	if env == nil {
+		// What exec.Cmd would use, including the PWD it adds for a
+		// non-empty Dir: setting Env here turns that addition off.
 		env = os.Environ()
+		if cmd.Dir != "" {
+			pwd, err := filepath.Abs(cmd.Dir)
+			if err != nil {
+				return err // as exec.Cmd.Start would
+			}
+			env = append(withoutVar(env, "PWD"), "PWD="+pwd)
+		}
 	}
 	cmd.Args = append([]string{selfExe, cmd.Path}, args...)
 	cmd.Path = selfExe

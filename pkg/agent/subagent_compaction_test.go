@@ -880,8 +880,109 @@ func TestSyncSubagent_WithSubagentsPrefersParentEventLogOverChildEventLog(t *tes
 
 	// Direct NewSubagentTool with mismatched ParentService and nil ParentEventLog
 	// must NOT fall back to child.eventLog (whose service does not match).
-	if got := resolveSubagentEventLog(SubagentOptions{Inner: child, ParentService: parentEL.Service}, parentEL.Service); got != nil {
+	if got := resolveSubagentEventLog(SubagentOptions{Inner: child, ParentService: parentEL.Service}, parentEL.Service, nil); got != nil {
 		t.Errorf("resolveSubagentEventLog(mismatched child.eventLog) = %v, want nil", got)
+	}
+}
+
+type opaqueForwardingService struct {
+	session.Service
+	mu      sync.Mutex
+	appends int
+}
+
+func (f *opaqueForwardingService) AppendEvent(ctx context.Context, s session.Session, ev *session.Event) error {
+	f.mu.Lock()
+	f.appends++
+	f.mu.Unlock()
+	return f.Service.AppendEvent(ctx, s, ev)
+}
+
+type unwrappingForwardingService struct {
+	session.Service
+}
+
+func (u *unwrappingForwardingService) Unwrap() session.Service { return u.Service }
+
+// TestSyncSubagent_CustomForwardingSessionServicePreservesTurnCutRows
+// proves that combining WithEventLog(h) with a custom WithSessionService
+// forwarding wrapper still persists durable turn-cut rows with the
+// subagent's Branch label, and that Unwrap()-capable wrappers match
+// Inner.eventLog when ParentEventLog is omitted.
+func TestSyncSubagent_CustomForwardingSessionServicePreservesTurnCutRows(t *testing.T) {
+	t.Parallel()
+	parentEL, cleanupParent := openTestEventLog(t)
+	defer cleanupParent()
+	createTestSession(t, parentEL, DefaultAppName, "u", "parent-fwd-1298")
+
+	fwd := &opaqueForwardingService{Service: parentEL.Service}
+	bigPayload := strings.Repeat("W", bytesForTokens(40_000))
+	childLLM := &syncSubagentCompactionLLM{name: soakModel1M, toolName: "dump_pods"}
+	child, err := New(childLLM,
+		WithName("worker"),
+		WithTools([]tool.Tool{makeBigPayloadTool(t, "dump_pods", bigPayload)}),
+	)
+	if err != nil {
+		t.Fatalf("New child: %v", err)
+	}
+
+	parentLLM := &delegateOnceLLM{name: soakModel1M, subagentName: "worker", request: "inspect"}
+	parent, err := New(parentLLM,
+		WithName("coordinator"),
+		WithEventLog(parentEL),
+		WithSessionService(fwd),
+		WithSession("u", "parent-fwd-1298"),
+		WithCompactor(&DefaultCompactor{Threshold: 0.021}),
+		WithSubagents([]*Agent{child}),
+	)
+	if err != nil {
+		t.Fatalf("New parent: %v", err)
+	}
+
+	for _, rerr := range parent.Run(context.Background(), "check pods") {
+		if rerr != nil {
+			t.Fatalf("parent.Run: %v", rerr)
+		}
+	}
+
+	var turnCuts, boundaries int
+	for entry, serr := range parentEL.Stream.Since(context.Background(), 0, eventlog.WithSessionTree(DefaultAppName, "u", "parent-fwd-1298")) {
+		if serr != nil {
+			t.Fatalf("Stream.Since: %v", serr)
+		}
+		ev := entry.Event
+		if ev == nil || ev.Branch != "worker" {
+			continue
+		}
+		if op, _, ok := wire.ContextReductionDegraded(ev); ok && op == wire.ContextReductionTurnCut {
+			turnCuts++
+		}
+		if tag, _ := ev.CustomMetadata[CompactionMetadataKey].(string); tag == CompactionEventTag {
+			boundaries++
+		}
+	}
+	if turnCuts != 1 || boundaries != 1 {
+		t.Errorf("forwarded parentEL worker rows: turnCuts=%d boundaries=%d, want 1, 1", turnCuts, boundaries)
+	}
+	fwd.mu.Lock()
+	appends := fwd.appends
+	fwd.mu.Unlock()
+	if appends == 0 {
+		t.Errorf("custom forwarding wrapper received 0 AppendEvent calls, want > 0")
+	}
+
+	// Custom wrapper implementing Unwrap() session.Service matches
+	// sessionServiceWraps and Inner.eventLog when ParentEventLog is nil.
+	unwrappingSvc := &unwrappingForwardingService{Service: parentEL.Service}
+	if !sessionServiceWraps(unwrappingSvc, parentEL.Service) {
+		t.Errorf("sessionServiceWraps(unwrappingForwardingService, parentEL.Service) = false, want true")
+	}
+	childWithEL, err := New(childLLM, WithName("el_child"), WithEventLog(parentEL))
+	if err != nil {
+		t.Fatalf("New childWithEL: %v", err)
+	}
+	if got := resolveSubagentEventLog(SubagentOptions{Inner: childWithEL, ParentService: unwrappingSvc}, unwrappingSvc, unwrappingSvc); got == nil {
+		t.Errorf("resolveSubagentEventLog with Unwrap()-capable ParentService = nil, want non-nil")
 	}
 }
 

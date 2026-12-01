@@ -644,3 +644,127 @@ func TestAutonomous_TaskModeScheduledTurnPreservesTextInsteadOfStallText(t *test
 		t.Errorf("FinalText = %q, want monitoring rollout", res.FinalText)
 	}
 }
+
+type alwaysScheduleAndCutLLM struct {
+	name         string
+	toolName     string
+	mu           sync.Mutex
+	mainCalls    int
+	summaryCalls int
+}
+
+func (l *alwaysScheduleAndCutLLM) Name() string { return l.name }
+
+func (l *alwaysScheduleAndCutLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	isSummarizer := req != nil && (req.Config == nil || len(req.Config.Tools) == 0)
+	l.mu.Lock()
+	if isSummarizer {
+		l.summaryCalls++
+		l.mu.Unlock()
+		return func(yield func(*adkmodel.LLMResponse, error) bool) {
+			yield(&adkmodel.LLMResponse{
+				Content: genai.NewContentFromText("# Current state\nCompacted scheduled oversized turn.", genai.RoleModel),
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount:     50_000,
+					CandidatesTokenCount: 100,
+				},
+				FinishReason: genai.FinishReasonStop,
+				TurnComplete: true,
+			}, nil)
+		}
+	}
+	l.mainCalls++
+	callNo := l.mainCalls
+	l.mu.Unlock()
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		yield(&adkmodel.LLMResponse{
+			Content: &genai.Content{
+				Role: genai.RoleModel,
+				Parts: []*genai.Part{
+					{
+						FunctionCall: &genai.FunctionCall{
+							ID:   "sched-cut-" + string(rune('a'+callNo)),
+							Name: coretools.ScheduleToolName(""),
+							Args: map[string]any{"wake_in_sec": 1, "detail": "retry shortly"},
+						},
+					},
+					{
+						FunctionCall: &genai.FunctionCall{
+							ID:   "big-cut-" + string(rune('a'+callNo)),
+							Name: l.toolName,
+							Args: map[string]any{},
+						},
+					},
+				},
+			},
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount:     10_000,
+				CandidatesTokenCount: 40,
+			},
+			FinishReason: genai.FinishReasonStop,
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+// TestAutonomous_ConsecutiveScheduledContextCutsStopBeforeMaxTurns proves
+// that when every turn both calls schedule_next_turn and hits the in-turn
+// context budget cut under a waking scheduler (BeforeNextTurn returns nil),
+// consecutiveContextCuts still counts those cuts and stops cleanly at
+// maxConsecutiveContextCuts instead of waking all the way to MaxTurns.
+func TestAutonomous_ConsecutiveScheduledContextCutsStopBeforeMaxTurns(t *testing.T) {
+	t.Parallel()
+	const modelID = "gemini-2.5-pro"
+	type emptyArgs struct{}
+	bigPayload := strings.Repeat("W", 40_000*usage.BytesPerTokenEstimate)
+	bigTool, err := functiontool.New(
+		functiontool.Config{Name: "big_read", Description: "Returns oversized output."},
+		func(_ adkagent.Context, _ emptyArgs) (map[string]any, error) {
+			return map[string]any{"output": bigPayload}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	llm := &alwaysScheduleAndCutLLM{name: modelID, toolName: "big_read"}
+	ownTr := usage.NewTracker()
+	build := func(extras []tool.Tool) (*agent.Agent, error) {
+		all := append([]tool.Tool{bigTool}, extras...)
+		return agent.New(llm,
+			agent.WithMode(agent.ModeAutonomous),
+			agent.WithUsageTracker(ownTr),
+			agent.WithCompactor(&agent.DefaultCompactor{Threshold: 0.021}),
+			agent.WithTools(all),
+		)
+	}
+
+	wakes := 0
+	wakingSched := coretools.SchedulerFunc(func(_ context.Context, _ coretools.ScheduleEvent) error {
+		wakes++
+		return nil
+	})
+	res, err := Run(context.Background(), build, "monitor oversized stream",
+		WithMaxTurns(20),
+		WithScheduler(wakingSched),
+		WithTracker(ownTr, usage.Pricing{}),
+	)
+	if err == nil || res.Reason != StopReasonRetryAborted {
+		t.Fatalf("Run = (%+v, %v), want StopReasonRetryAborted with error", res, err)
+	}
+	if !strings.Contains(err.Error(), "consecutive turns cut by in-turn context budget") {
+		t.Errorf("err = %q, want consecutive turns cut message", err.Error())
+	}
+	if res.Turns != maxConsecutiveContextCuts {
+		t.Errorf("Turns = %d, want %d (must stop before MaxTurns=20)", res.Turns, maxConsecutiveContextCuts)
+	}
+	llm.mu.Lock()
+	summaryCalls := llm.summaryCalls
+	llm.mu.Unlock()
+	if summaryCalls != maxConsecutiveContextCuts-1 {
+		t.Errorf("summaryCalls = %d, want %d", summaryCalls, maxConsecutiveContextCuts-1)
+	}
+	if wakes != maxConsecutiveContextCuts {
+		t.Errorf("scheduler wakes = %d, want %d", wakes, maxConsecutiveContextCuts)
+	}
+}

@@ -130,6 +130,14 @@ func (l *turnLoop) run() (RunResult, error) {
 				if turnErr != nil && l.ctx.Err() == nil && errors.Is(turnErr, context.Canceled) {
 					turnErr = nil
 				}
+				// Count cut turns that also scheduled a wake so repeated
+				// cut+schedule turns cannot wake indefinitely past
+				// maxConsecutiveContextCuts; terminal signals (done,
+				// awaitingApproval, costCapped) exit in checkStopAfterTurn
+				// below, and ExitOnDefer exits with StopReasonDeferred.
+				if turnRes.scheduleSignaled && l.cfg.scheduler != nil && turnErr == nil {
+					l.consecutiveContextCuts++
+				}
 			} else if l.shouldContinueAfterContextCut(turnRes, turnErr) {
 				l.emitTurn(perTurnCheckpoint(l.result, l.goal, l.cfg.continuationPrompt, l.haveSubstantive))
 				prompt = l.cfg.continuationPrompt
@@ -160,6 +168,13 @@ func (l *turnLoop) run() (RunResult, error) {
 			}
 			if !cont {
 				break
+			}
+			// Enforce the consecutive context-cut limit (and compactor
+			// presence) before starting another turn after a scheduled
+			// wake, while keeping StopReasonDeferred above intact when the
+			// scheduler defers.
+			if turnRes.contextBudgetCut && (!l.a.HasCompactor() || l.consecutiveContextCuts >= maxConsecutiveContextCuts) {
+				return l.finishWithError(StopReasonRetryAborted, l.contextCutStopError())
 			}
 			continue
 		}

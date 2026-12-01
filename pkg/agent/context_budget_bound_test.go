@@ -615,9 +615,18 @@ type nonComparableSessionService struct {
 	tags []string
 }
 
+// embeddedSessionService is a statically-comparable struct whose
+// reflect.Type.Comparable() is true even when its embedded session.Service
+// holds a non-comparable dynamic value; reflect.Value.Comparable() is
+// required to detect that before evaluating ==.
+type embeddedSessionService struct {
+	session.Service
+}
+
 // TestResolveServiceEventTarget_NonComparableServiceDoesNotPanic proves
 // that out-of-band event draining and service identity checks never panic
-// when a caller supplies a non-comparable session.Service implementation.
+// when a caller supplies a non-comparable session.Service implementation
+// (either directly or nested inside a statically-comparable wrapper struct).
 func TestResolveServiceEventTarget_NonComparableServiceDoesNotPanic(t *testing.T) {
 	t.Parallel()
 	base := session.InMemoryService()
@@ -631,6 +640,8 @@ func TestResolveServiceEventTarget_NonComparableServiceDoesNotPanic(t *testing.T
 	}
 
 	ncSvc := nonComparableSessionService{Service: base, tags: []string{"custom"}}
+	nestedNC := embeddedSessionService{Service: ncSvc}
+	nestedComparable := embeddedSessionService{Service: base}
 	handle := &eventlog.Handle{Service: ncSvc}
 	wrapped := &subsession.BranchInjectingService{Inner: ncSvc, Branch: "sub"}
 
@@ -641,7 +652,8 @@ func TestResolveServiceEventTarget_NonComparableServiceDoesNotPanic(t *testing.T
 		userID:         "u-nc",
 		sessionID:      "s-nc",
 	}
-	// Direct match and BranchInjectingService wrapper checks must not panic.
+	// Direct match, nested interface-field struct, and BranchInjectingService
+	// wrapper checks must not panic.
 	if got := a.resolveServiceEventTarget(ncSvc); got == nil {
 		t.Fatal("resolveServiceEventTarget(ncSvc) returned nil")
 	}
@@ -658,8 +670,27 @@ func TestResolveServiceEventTarget_NonComparableServiceDoesNotPanic(t *testing.T
 	if sameSessionService(ncSvc, ncSvc) {
 		t.Errorf("sameSessionService(non-comparable, non-comparable) = true, want false")
 	}
+	if sameSessionService(nestedNC, nestedNC) {
+		t.Errorf("sameSessionService(nested non-comparable, nested non-comparable) = true, want false")
+	}
+	if sameSessionService(nestedNC, nestedComparable) {
+		t.Errorf("sameSessionService(nested non-comparable, nested comparable) = true, want false")
+	}
+	if !sameSessionService(nestedComparable, nestedComparable) {
+		t.Errorf("sameSessionService(nested comparable, nested comparable) = false, want true")
+	}
 	if sessionServiceWraps(wrapped, ncSvc) {
 		t.Errorf("sessionServiceWraps(wrapped, non-comparable) = true, want false")
+	}
+	aNested := &Agent{
+		sessionService: nestedNC,
+		eventLog:       &eventlog.Handle{Service: nestedNC},
+		appName:        DefaultAppName,
+		userID:         "u-nc",
+		sessionID:      "s-nc",
+	}
+	if got := aNested.resolveServiceEventTarget(nestedNC); got == nil {
+		t.Fatal("resolveServiceEventTarget(nestedNC) returned nil")
 	}
 
 	// End-to-end out-of-band drain + EnqueueOrAppendSessionEvent must not panic.

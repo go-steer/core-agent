@@ -57,13 +57,33 @@ func resolveSubagentCompactor(ctx context.Context, opts SubagentOptions) Compact
 	return delegatedCompactorFrom(ctx)
 }
 
-func resolveSubagentEventLog(opts SubagentOptions, parentService session.Service) *eventlog.Handle {
-	if el := opts.ParentEventLog; el != nil && el.Service != nil && sessionServiceWraps(parentService, el.Service) {
-		return el
+func resolveSubagentEventLog(opts SubagentOptions, parentService, wrapped session.Service) *eventlog.Handle {
+	bind := func(el *eventlog.Handle) *eventlog.Handle {
+		if wrapped == nil {
+			return el
+		}
+		return &eventlog.Handle{
+			Stream:  el.Stream,
+			Service: wrapped,
+		}
+	}
+	if el := opts.ParentEventLog; el != nil && el.Service != nil {
+		// Explicit ParentEventLog (from WithSubagents or direct caller):
+		// route out-of-band writes through wrapped (BranchInjectingService
+		// over parentService) so custom forwarding wrappers around
+		// el.Service preserve both the wrapper and the subagent's Branch.
+		return bind(el)
 	}
 	if opts.ParentEventLog == nil && opts.Inner != nil {
-		if el := opts.Inner.eventLog; el != nil && el.Service != nil && sessionServiceWraps(parentService, el.Service) {
-			return el
+		if el := opts.Inner.eventLog; el != nil && el.Service != nil {
+			// When ParentService was omitted, parentService IS
+			// Inner.SessionService() (even if wrapped in a custom
+			// forwarding service). When ParentService was supplied,
+			// only reuse Inner.eventLog if parentService wraps el.Service
+			// so durable rows are never misrouted to a different store.
+			if opts.ParentService == nil || sessionServiceWraps(parentService, el.Service) {
+				return bind(el)
+			}
 		}
 	}
 	return nil
@@ -98,7 +118,7 @@ func newSubagentInvocationAgent(
 	}
 	return &Agent{
 		sessionService:    wrapped,
-		eventLog:          resolveSubagentEventLog(opts, parentService),
+		eventLog:          resolveSubagentEventLog(opts, parentService, wrapped),
 		appName:           appName,
 		agentName:         opts.Inner.agentName,
 		userID:            userID,

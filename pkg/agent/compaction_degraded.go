@@ -236,6 +236,7 @@ func (a *Agent) mechanicalCompact(ctx context.Context) (CompactionResult, error)
 	}
 	a.mu.Lock()
 	a.compactionPending = false
+	a.compactionAfterCut = false
 	a.mu.Unlock()
 	a.compactionsDone.Add(1)
 	return CompactionResult{SummaryEventID: id, SummaryText: summary}, nil

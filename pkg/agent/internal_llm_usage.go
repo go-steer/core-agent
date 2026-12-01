@@ -54,7 +54,7 @@ import (
 // Dropping it would price the identical Anthropic turn differently
 // depending on whether it arrived via Agent.Run or runSummarizer.
 func (a *Agent) recordInternalLLMUsage(requestedModel, servedModel string, promptTokens, completionTokens int, meta *genai.GenerateContentResponseUsageMetadata, custom map[string]any) {
-	if a == nil || a.tracker == nil {
+	if a == nil || (a.tracker == nil && len(a.sideUsageTrackers) == 0) {
 		return
 	}
 	if promptTokens <= 0 && completionTokens <= 0 {
@@ -81,5 +81,16 @@ func (a *Agent) recordInternalLLMUsage(requestedModel, servedModel string, promp
 	billedModel, rate := a.resolvePrice(servedModel, requestedModel)
 	turnUsage.ModelVersion = servedModel
 	turnUsage.RequestedModel = requestedModel
-	a.tracker.AppendUsage(billedModel, turnUsage, rate)
+	// Record internal calls (compaction summarizer, checkpoint, /btw,
+	// session title) via AppendSideUsage so totals, per-model breakdowns,
+	// cost ceilings, and the spend ledger capture them without clobbering
+	// the conversation's Last(), context gauge, or model tier (#1298).
+	if a.tracker != nil {
+		a.tracker.AppendSideUsage(billedModel, turnUsage, rate)
+	}
+	for _, st := range a.sideUsageTrackers {
+		if st != nil && st != a.tracker {
+			st.AppendSideUsage(billedModel, turnUsage, rate)
+		}
+	}
 }

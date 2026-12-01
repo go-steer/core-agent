@@ -1,0 +1,1 @@
+- **Subagent compaction & in-turn bound (`pkg/agent`, `pkg/agent/background`).** Wire compaction and per-subagent fill tracking onto sync and background subagents, and cap in-turn context at `min(2× trigger, 0.95× window)`. ([#1298](https://github.com/go-steer/core-agent/issues/1298))

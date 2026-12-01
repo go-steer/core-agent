@@ -283,6 +283,13 @@ type Tracker struct {
 	// ContextWindowUsed as an estimate and reset by AppendUsage, whose
 	// InputTokens counts it for real. See context_window.go.
 	pendingContextBytes int
+	// contextFillReset is set by ResetContextWindowFill when a compaction
+	// or checkpoint boundary slices off history before the next measured
+	// model turn lands (#1298). While true, ContextWindowUsedEstimated
+	// starts from 0 instead of the stale pre-boundary Last().InputTokens,
+	// while Last() and ContextWindowSize() remain intact. Cleared by the
+	// next AppendUsage (or non-side RestoreTurns).
+	contextFillReset bool
 }
 
 // DigestSavingsRecord is one per-call sample of the MCP digest wrap's
@@ -426,6 +433,7 @@ func (t *Tracker) RestoreTurns(turns ...Turn) {
 	for _, turn := range turns {
 		if !turn.Side {
 			t.pendingContextBytes = 0
+			t.contextFillReset = false
 			break
 		}
 	}
@@ -503,6 +511,7 @@ func (t *Tracker) AppendUsageDeferred(model string, u TurnUsage, p Pricing) (Tur
 	// as sent, so whatever was appended since the last one is now counted
 	// for real and the estimate standing in for it is spent (#975).
 	t.pendingContextBytes = 0
+	t.contextFillReset = false
 	cb, onTurn := t.onAppend, t.onTurn
 	t.mu.Unlock()
 	return turn, func() {

@@ -160,6 +160,8 @@ type turnSignal struct {
 	repeats        int
 	contextUsed    int
 	contextSize    int
+	contextLimit   int
+	contextTrigger int
 }
 
 // turnOutcome is the verdict produced by reduceTurnSignal and executed by
@@ -415,16 +417,36 @@ func (a *Agent) reduceContextBudget(sig turnSignal) turnOutcome {
 	}
 	a.contextBudgetCut = true
 	a.compactionPending = true
+	a.compactionAfterCut = true
+	// Clear any prior transient compaction cooldown so the next turn
+	// attempts compaction immediately (and escalates to mechanical
+	// compaction if the summarizer fails) rather than re-entering
+	// the model with the oversized history (#1298).
+	a.compactionCooldown = 0
 	var pending int
 	if a.tracker != nil {
 		pending = a.tracker.PendingContextBytes()
 	}
 	a.mu.Unlock()
-	reason := fmt.Sprintf(
-		"a tool result took the estimated context to %d of %d tokens (%.0f%%, including %d unmeasured bytes); "+
-			"cut the turn before building a request the provider would reject, and compaction runs first on any further turn.",
-		sig.contextUsed, sig.contextSize, 100*float64(sig.contextUsed)/float64(sig.contextSize), pending,
-	)
+	var pct float64
+	if sig.contextSize > 0 {
+		pct = 100 * float64(sig.contextUsed) / float64(sig.contextSize)
+	}
+	var reason string
+	if sig.contextTrigger > 0 && sig.contextLimit > 0 {
+		reason = fmt.Sprintf(
+			"a tool result took the estimated context to %d of %d tokens (%.0f%%, including %d unmeasured bytes), "+
+				"past the %d-token in-turn bound (trigger %d); "+
+				"cut the turn before context could grow further, and compaction runs first on any further turn.",
+			sig.contextUsed, sig.contextSize, pct, pending, sig.contextLimit, sig.contextTrigger,
+		)
+	} else {
+		reason = fmt.Sprintf(
+			"a tool result took the estimated context to %d of %d tokens (%.0f%%, including %d unmeasured bytes); "+
+				"cut the turn before building a request the provider would reject, and compaction runs first on any further turn.",
+			sig.contextUsed, sig.contextSize, pct, pending,
+		)
+	}
 	return turnOutcome{
 		action:       turnActionCut,
 		guardrail:    wire.ContextReductionTurnCut,

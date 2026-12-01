@@ -148,7 +148,8 @@ func (a *Agent) drainOutOfBandEvents() {
 		return
 	}
 	ctx := context.Background()
-	sess, err := a.fetchOutOfBandSession(ctx)
+	svc := a.resolveServiceEventTarget(a.eventLog.Service)
+	sess, err := a.fetchOutOfBandSession(ctx, svc)
 	if err != nil {
 		a.requeueOutOfBandEvents(pending)
 		a.logOutOfBandDrainError("get session", err)
@@ -156,7 +157,7 @@ func (a *Agent) drainOutOfBandEvents() {
 	}
 	for i := range pending {
 		advanceEventTimestampAfter(pending[i].ev, sess.LastUpdateTime())
-		err := a.eventLog.Service.AppendEvent(detachWriteContext(pending[i].ctx), sess, pending[i].ev)
+		err := svc.AppendEvent(detachWriteContext(pending[i].ctx), sess, pending[i].ev)
 		if err == nil || isDuplicateADKEventError(err) {
 			continue
 		}
@@ -168,7 +169,7 @@ func (a *Agent) drainOutOfBandEvents() {
 		}
 		a.logDroppedOutOfBandEvent(pending[i], err)
 		if i+1 < len(pending) {
-			sess, err = a.fetchOutOfBandSession(ctx)
+			sess, err = a.fetchOutOfBandSession(ctx, svc)
 			if err != nil {
 				a.requeueOutOfBandEvents(pending[i+1:])
 				a.logOutOfBandDrainError("get session", err)
@@ -178,8 +179,8 @@ func (a *Agent) drainOutOfBandEvents() {
 	}
 }
 
-func (a *Agent) fetchOutOfBandSession(ctx context.Context) (session.Session, error) {
-	getResp, err := a.eventLog.Service.Get(ctx, &session.GetRequest{
+func (a *Agent) fetchOutOfBandSession(ctx context.Context, svc session.Service) (session.Session, error) {
+	getResp, err := svc.Get(ctx, &session.GetRequest{
 		AppName:         a.appName,
 		UserID:          a.userID,
 		SessionID:       a.sessionID,

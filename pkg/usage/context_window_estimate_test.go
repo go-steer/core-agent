@@ -123,3 +123,43 @@ func TestAddPendingContextBytes_IgnoresNonPositive(t *testing.T) {
 		t.Errorf("PendingContextBytes = %d, want 0; a negative must not shrink the estimate", got)
 	}
 }
+
+func TestResetContextWindowFill_ClearsFillAndTailWithoutDroppingWindow(t *testing.T) {
+	t.Parallel()
+	var nilTracker *usage.Tracker
+	nilTracker.ResetContextWindowFill()
+
+	tr := usage.NewTracker()
+	tr.Append("gemini-2.5-pro", 50_000, 100, usage.Pricing{})
+	tr.AddPendingContextBytes(60_000)
+	if got := tr.PendingContextBytes(); got != 60_000 {
+		t.Fatalf("PendingContextBytes before reset = %d, want 60000", got)
+	}
+
+	tr.ResetContextWindowFill()
+
+	if got := tr.PendingContextBytes(); got != 0 {
+		t.Errorf("PendingContextBytes after reset = %d, want 0", got)
+	}
+	used, estimated := tr.ContextWindowUsedEstimated()
+	if used != 0 || estimated {
+		t.Errorf("ContextWindowUsedEstimated after reset = (%d, %v), want (0, false)", used, estimated)
+	}
+	// Last() and ContextWindowSize() must remain intact so model/window
+	// lookups still work before the next conversation turn lands.
+	if last, ok := tr.Last(); !ok || last.Model != "gemini-2.5-pro" {
+		t.Errorf("Last() after reset = (%+v, %v), want model gemini-2.5-pro", last, ok)
+	}
+	if size := tr.ContextWindowSize(); size <= 0 {
+		t.Errorf("ContextWindowSize() after reset = %d, want > 0", size)
+	}
+	if turns := tr.Totals().Turns; turns != 1 {
+		t.Errorf("Totals().Turns after reset = %d, want 1", turns)
+	}
+
+	// Next conversation AppendUsage restores measured fill tracking.
+	tr.Append("gemini-2.5-pro", 1_500, 40, usage.Pricing{})
+	if used, estimated := tr.ContextWindowUsedEstimated(); used != 1_500 || estimated {
+		t.Errorf("ContextWindowUsedEstimated after post-reset Append = (%d, %v), want (1500, false)", used, estimated)
+	}
+}

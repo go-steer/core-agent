@@ -59,23 +59,26 @@ func buildLifecycleTools(cfg *autoConfig, callerPrefix string, doneCh chan strin
 // (Resume), turnBaseCtx is the lease-bound context and checkpoint writes are
 // gated on the session lease.
 type turnLoop struct {
-	callerPrefix    string
-	ctx             context.Context
-	turnBaseCtx     context.Context
-	a               *agent.Agent
-	cfg             *autoConfig
-	goal            string
-	initialPrompt   string
-	doneCh          chan string
-	scheduleCh      <-chan coretools.ScheduleEvent
-	startedAt       time.Time
-	result          RunResult
-	deferredPrompt  string
-	haveSubstantive bool
-	lock            *eventlog.SessionLock
+	callerPrefix           string
+	ctx                    context.Context
+	turnBaseCtx            context.Context
+	a                      *agent.Agent
+	cfg                    *autoConfig
+	goal                   string
+	initialPrompt          string
+	doneCh                 chan string
+	scheduleCh             <-chan coretools.ScheduleEvent
+	startedAt              time.Time
+	result                 RunResult
+	deferredPrompt         string
+	haveSubstantive        bool
+	lock                   *eventlog.SessionLock
+	consecutiveContextCuts int
+	lastCompactionCount    int64
 }
 
 func (l *turnLoop) run() (RunResult, error) {
+	l.lastCompactionCount = l.a.CompactionsDone()
 	prompt := l.initialPrompt
 	for {
 		if leaseLost(l.lock) {
@@ -109,6 +112,29 @@ func (l *turnLoop) run() (RunResult, error) {
 		if leaseLost(l.lock) {
 			bankReturn(&l.result, turnRes)
 			return l.loseLease()
+		}
+		if c := l.a.CompactionsDone(); c > l.lastCompactionCount {
+			l.lastCompactionCount = c
+			l.consecutiveContextCuts = 0
+		}
+
+		// When the in-turn context budget (#975, #1298) cut this turn,
+		// either honor a terminal/defer signal that already landed on the
+		// same turn, advance to the next turn so pre-turn compaction
+		// reduces context, or stop cleanly if compaction cannot make
+		// progress (preventing an unbounded spin when turnErr == nil).
+		if turnRes.contextBudgetCut {
+			if l.hasTerminalOrDeferSignal(turnRes) {
+				if turnErr != nil && l.ctx.Err() == nil && errors.Is(turnErr, context.Canceled) {
+					turnErr = nil
+				}
+			} else if l.shouldContinueAfterContextCut(turnRes, turnErr) {
+				l.emitTurn(perTurnCheckpoint(l.result, l.goal, l.cfg.continuationPrompt, l.haveSubstantive))
+				prompt = l.cfg.continuationPrompt
+				continue
+			} else if turnErr == nil {
+				return l.finishWithError(StopReasonRetryAborted, errors.New("autonomous: turn cut by in-turn context budget without compaction progress"))
+			}
 		}
 
 		if turnErr != nil {
@@ -220,12 +246,30 @@ func (l *turnLoop) checkStopAfterTurn(turnRes turnResult) bool {
 		l.result.Reason = StopReasonMaxCost
 		return true
 	}
-	if l.cfg.stopOnNaturalEnd && !turnRes.requestedTools && !turnRes.scheduleSignaled {
+	if l.cfg.stopOnNaturalEnd && !turnRes.requestedTools && !turnRes.scheduleSignaled && !turnRes.contextBudgetCut {
 		l.result.Reason = StopReasonCompleted
 		bankNaturalEnd(&l.result, turnRes)
 		return true
 	}
 	return false
+}
+
+func (l *turnLoop) hasTerminalOrDeferSignal(turnRes turnResult) bool {
+	return turnRes.awaitingApproval || turnRes.doneSignaled || turnRes.costCapped || (turnRes.scheduleSignaled && l.cfg.scheduler != nil)
+}
+
+func (l *turnLoop) shouldContinueAfterContextCut(turnRes turnResult, turnErr error) bool {
+	if !turnRes.contextBudgetCut || !l.a.HasCompactor() || l.ctx.Err() != nil {
+		return false
+	}
+	if turnErr != nil && !errors.Is(turnErr, context.Canceled) {
+		return false
+	}
+	if l.hasTerminalOrDeferSignal(turnRes) {
+		return false
+	}
+	l.consecutiveContextCuts++
+	return l.consecutiveContextCuts <= agent.MechanicalCompactionAfterFailures
 }
 
 func (l *turnLoop) handleSchedule(ev coretools.ScheduleEvent, prompt *string) (bool, error) {

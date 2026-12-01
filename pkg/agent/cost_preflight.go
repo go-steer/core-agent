@@ -361,6 +361,15 @@ func (h *requestUsageHistory) addPendingContextBytes(n int) {
 	}
 }
 
+func (h *requestUsageHistory) reset() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.inputTokens = 0
+	h.cachedInputTokens = 0
+	h.pendingContextBytes = 0
+	h.measured = false
+}
+
 func (h *requestUsageHistory) estimate(model string) (tokens, cached int, ok bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

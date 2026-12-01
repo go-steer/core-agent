@@ -381,13 +381,14 @@ type Agent struct {
 	lastTriggerInput     string
 	// billingBackend is the backend that bills this agent's model
 	// (WithBillingBackend); "" means the process backend.
-	billingBackend string
-	pricingCatalog *pricing.Catalog
-	inbox          *inbox
-	wake           *wakeSignal
-	tracker        *usage.Tracker
-	compactor      Compactor
-	checkpointer   Checkpointer
+	billingBackend    string
+	pricingCatalog    *pricing.Catalog
+	inbox             *inbox
+	wake              *wakeSignal
+	tracker           *usage.Tracker
+	sideUsageTrackers []*usage.Tracker
+	compactor         Compactor
+	checkpointer      Checkpointer
 
 	// Session title (see session_title.go). titleModel is the cheap-tier
 	// model titling prefers, nil to use the parent's. titleAttempted is
@@ -432,8 +433,9 @@ type Agent struct {
 	pauseReason        string
 	pauseInterrupted   bool
 	compactionPending  bool
-	compactionFailures int // consecutive failed auto-compactions; drives backoff (#356)
-	compactionCooldown int // turns to skip before the next auto-compaction attempt (#356)
+	compactionAfterCut bool // true when compactionPending was armed by an in-turn context cut (#1298)
+	compactionFailures int  // consecutive failed auto-compactions; drives backoff (#356)
+	compactionCooldown int  // turns to skip before the next auto-compaction attempt (#356)
 	// Degraded-mode latches (#974). Each condition announces itself
 	// once per process: both describe a state rather than an attempt,
 	// and a state re-announced every turn is one operators filter out.
@@ -566,29 +568,30 @@ type options struct {
 	// (WithBillingBackend). "" falls back to the process backend
 	// usage.SetBackend installed, which is right whenever the agent
 	// runs on the daemon's provider.
-	billingBackend   string
-	pricingCatalog   *pricing.Catalog
-	bgMgr            SubagentManager
-	gate             *permissions.Gate
-	tracker          *usage.Tracker
-	compactor        Compactor
-	checkpointer     Checkpointer
-	noMarkTaskDone   bool
-	costCeiling      CostCeiling
-	maxWallclock     time.Duration
-	maxSteps         int
-	finalReport      bool
-	watchdog         watchdog.Watchdog
-	onWatchdogAlert  func(watchdog.Alert)
-	watchdogEnforce  bool
-	watchdogFeedback bool
-	onEvent          func(*session.Event)
-	onTurnEnd        func()
-	postConstruct    func(*Agent)
-	meterProvider    metric.MeterProvider
-	metricAgentName  string
-	titleModel       adkmodel.LLM
-	titleDisabled    bool
+	billingBackend    string
+	pricingCatalog    *pricing.Catalog
+	bgMgr             SubagentManager
+	gate              *permissions.Gate
+	tracker           *usage.Tracker
+	sideUsageTrackers []*usage.Tracker
+	compactor         Compactor
+	checkpointer      Checkpointer
+	noMarkTaskDone    bool
+	costCeiling       CostCeiling
+	maxWallclock      time.Duration
+	maxSteps          int
+	finalReport       bool
+	watchdog          watchdog.Watchdog
+	onWatchdogAlert   func(watchdog.Alert)
+	watchdogEnforce   bool
+	watchdogFeedback  bool
+	onEvent           func(*session.Event)
+	onTurnEnd         func()
+	postConstruct     func(*Agent)
+	meterProvider     metric.MeterProvider
+	metricAgentName   string
+	titleModel        adkmodel.LLM
+	titleDisabled     bool
 	// memoryRouter / memorySettings are WithMemory's values, resolved
 	// in New by wireMemory once the gate is known (#948).
 	memoryRouter   *memory.Router
@@ -993,6 +996,22 @@ func WithUsageTracker(t *usage.Tracker) Option {
 	return func(o *options) { o.tracker = t }
 }
 
+// WithSideUsageTracker wires an additional *usage.Tracker that receives
+// internal-LLM calls (such as compaction summarizer calls) via
+// AppendSideUsage (#1203, #1298). Delegated subagents use this alongside
+// their own WithUsageTracker so the subagent tracks its own context
+// window fill while its compaction spend still rolls into the parent's
+// totals and cost ceilings without overwriting the parent's Last() or
+// pending #975 estimate.
+func WithSideUsageTracker(t *usage.Tracker) Option {
+	return func(o *options) {
+		if t == nil || slices.Contains(o.sideUsageTrackers, t) {
+			return
+		}
+		o.sideUsageTrackers = append(o.sideUsageTrackers, t)
+	}
+}
+
 // WithCompactor wires a Compactor implementation that drives
 // context-window compaction (Mechanism A of
 // docs/context-management-design.md). When wired, the post-turn
@@ -1293,6 +1312,7 @@ func New(model adkmodel.LLM, opts ...Option) (*Agent, error) {
 		inbox:                newInbox(),
 		wake:                 newWakeSignal(),
 		tracker:              o.tracker,
+		sideUsageTrackers:    slices.Clone(o.sideUsageTrackers),
 		compactor:            o.compactor,
 		checkpointer:         o.checkpointer,
 		costCeiling:          o.costCeiling,
@@ -1340,6 +1360,14 @@ func wireSubagentTools(o *options, parentSvc session.Service) error {
 				SubRunWrapper: o.subRunWrapper,
 			}
 		}
+		subCompactor := sa.compactor
+		if subCompactor == nil {
+			subCompactor = o.compactor
+		}
+		subEventLog := sa.eventLog
+		if subEventLog == nil {
+			subEventLog = o.eventLog
+		}
 		st, err := NewSubagentTool(SubagentOptions{
 			Inner:           sa,
 			Description:     sa.subagentDescription,
@@ -1354,6 +1382,8 @@ func wireSubagentTools(o *options, parentSvc session.Service) error {
 			ParentUserID:    o.userID,
 			ParentSessionID: o.sessionID,
 			PluginConfig:    pluginCfg,
+			Compactor:       subCompactor,
+			ParentEventLog:  subEventLog,
 		})
 		if err != nil {
 			return fmt.Errorf("agent: WithSubagents: %w", err)
@@ -1792,6 +1822,28 @@ func (a *Agent) HasCompactor() bool {
 		return false
 	}
 	return a.compactor != nil
+}
+
+// Compactor returns the Compactor wired via WithCompactor, or nil when
+// none was configured. Part of the read-only accessor seam subagent
+// spawners (pkg/agent/background) use so spawned subagents inherit the
+// parent's compaction configuration (#1298).
+func (a *Agent) Compactor() Compactor {
+	if a == nil {
+		return nil
+	}
+	return a.compactor
+}
+
+// CompactionsDone reports how many compaction boundaries (summarized or
+// mechanical) this Agent has persisted in this process. Multi-turn
+// drivers such as pkg/agent/autonomous read it across turns to confirm
+// that a compaction landed after an in-turn context-budget cut (#1298).
+func (a *Agent) CompactionsDone() int64 {
+	if a == nil {
+		return 0
+	}
+	return a.compactionsDone.Load()
 }
 
 // HasCheckpointer reports whether a Checkpointer was wired via

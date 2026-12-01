@@ -53,6 +53,14 @@ func buildLifecycleTools(cfg *autoConfig, callerPrefix string, doneCh chan strin
 	return extras, scheduleCh, nil
 }
 
+// maxConsecutiveContextCuts caps how many turns in a row may be cut in
+// flight by the in-turn context budget (#1298) without a single turn
+// completing cleanly in between. Reset only on a clean non-cut turn so
+// an autonomous or background run whose tool repeatedly returns an
+// oversized payload stops cleanly instead of burning summarizer calls
+// all the way to MaxTurns.
+const maxConsecutiveContextCuts = 3
+
 // turnLoop holds the state and dependencies shared by Run and Resume while
 // driving the multi-turn autonomous loop (#1370). When lock is nil (Run),
 // lease checks are no-ops and turnBaseCtx is ctx; when lock is non-nil
@@ -74,11 +82,9 @@ type turnLoop struct {
 	haveSubstantive        bool
 	lock                   *eventlog.SessionLock
 	consecutiveContextCuts int
-	lastCompactionCount    int64
 }
 
 func (l *turnLoop) run() (RunResult, error) {
-	l.lastCompactionCount = l.a.CompactionsDone()
 	prompt := l.initialPrompt
 	for {
 		if leaseLost(l.lock) {
@@ -113,16 +119,12 @@ func (l *turnLoop) run() (RunResult, error) {
 			bankReturn(&l.result, turnRes)
 			return l.loseLease()
 		}
-		if c := l.a.CompactionsDone(); c > l.lastCompactionCount {
-			l.lastCompactionCount = c
-			l.consecutiveContextCuts = 0
-		}
 
 		// When the in-turn context budget (#975, #1298) cut this turn,
 		// either honor a terminal/defer signal that already landed on the
 		// same turn, advance to the next turn so pre-turn compaction
-		// reduces context, or stop cleanly if compaction cannot make
-		// progress (preventing an unbounded spin when turnErr == nil).
+		// reduces context, or stop cleanly if compaction is absent or
+		// consecutive turns keep cutting without completing a clean turn.
 		if turnRes.contextBudgetCut {
 			if l.hasTerminalOrDeferSignal(turnRes) {
 				if turnErr != nil && l.ctx.Err() == nil && errors.Is(turnErr, context.Canceled) {
@@ -132,9 +134,11 @@ func (l *turnLoop) run() (RunResult, error) {
 				l.emitTurn(perTurnCheckpoint(l.result, l.goal, l.cfg.continuationPrompt, l.haveSubstantive))
 				prompt = l.cfg.continuationPrompt
 				continue
-			} else if turnErr == nil {
-				return l.finishWithError(StopReasonRetryAborted, errors.New("autonomous: turn cut by in-turn context budget without compaction progress"))
+			} else if l.ctx.Err() == nil && (turnErr == nil || errors.Is(turnErr, context.Canceled)) {
+				return l.finishWithError(StopReasonRetryAborted, l.contextCutStopError())
 			}
+		} else if turnErr == nil {
+			l.consecutiveContextCuts = 0
 		}
 
 		if turnErr != nil {
@@ -269,7 +273,14 @@ func (l *turnLoop) shouldContinueAfterContextCut(turnRes turnResult, turnErr err
 		return false
 	}
 	l.consecutiveContextCuts++
-	return l.consecutiveContextCuts <= agent.MechanicalCompactionAfterFailures
+	return l.consecutiveContextCuts < maxConsecutiveContextCuts
+}
+
+func (l *turnLoop) contextCutStopError() error {
+	if !l.a.HasCompactor() {
+		return errors.New("autonomous: turn cut by in-turn context budget with no compactor configured")
+	}
+	return fmt.Errorf("autonomous: %d consecutive turns cut by in-turn context budget without completing a clean turn", l.consecutiveContextCuts)
 }
 
 func (l *turnLoop) handleSchedule(ev coretools.ScheduleEvent, prompt *string) (bool, error) {

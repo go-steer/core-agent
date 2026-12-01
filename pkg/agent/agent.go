@@ -454,6 +454,14 @@ type Agent struct {
 	subtaskInputTokens  int
 	subtaskOutputTokens int
 	subtaskCostUSD      float64
+	// Cumulative internal LLM usage (compaction summarizer, checkpoint,
+	// /btw, session title) recorded directly by this Agent via
+	// recordInternalLLMUsage (#1298). Exposed via InternalLLMUsage() so
+	// multi-turn drivers fold only this agent's own internal spend in O(1)
+	// without scanning shared usage.Tracker histories.
+	internalInputTokens  int
+	internalOutputTokens int
+	internalCostUSD      float64
 
 	// Guardrail configuration (WithCostCeiling, WithWatchdog,
 	// WithWatchdogEnforce, WithWatchdogFeedback). Runtime latches,
@@ -1364,10 +1372,6 @@ func wireSubagentTools(o *options, parentSvc session.Service) error {
 		if subCompactor == nil {
 			subCompactor = o.compactor
 		}
-		subEventLog := sa.eventLog
-		if subEventLog == nil {
-			subEventLog = o.eventLog
-		}
 		st, err := NewSubagentTool(SubagentOptions{
 			Inner:           sa,
 			Description:     sa.subagentDescription,
@@ -1383,7 +1387,7 @@ func wireSubagentTools(o *options, parentSvc session.Service) error {
 			ParentSessionID: o.sessionID,
 			PluginConfig:    pluginCfg,
 			Compactor:       subCompactor,
-			ParentEventLog:  subEventLog,
+			ParentEventLog:  o.eventLog,
 		})
 		if err != nil {
 			return fmt.Errorf("agent: WithSubagents: %w", err)

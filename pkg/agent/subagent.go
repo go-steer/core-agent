@@ -188,9 +188,12 @@ type SubagentOptions struct {
 	// Compactor, when non-nil, drives automatic context-window compaction
 	// and trigger-derived in-turn context bounding (#1298) during
 	// synchronous subagent delegations. When nil, falls back to
-	// Inner.Compactor(). agent.WithSubagents fills this in from the
-	// subagent's own Compactor, or inherits the parent's Compactor when
-	// the subagent has none.
+	// Inner.Compactor(), and then to any active ancestor delegation's
+	// compactor propagated through the tool context (so nested subagents
+	// inherit the root's compactor even when intermediate templates set
+	// none). agent.WithSubagents fills this in from the subagent's own
+	// Compactor, or inherits the parent's Compactor when the subagent has
+	// none.
 	Compactor Compactor
 
 	// ParentEventLog, when non-nil, records durable out-of-band rows
@@ -612,7 +615,7 @@ func runSubagentInvocation(
 	// compactingService when a compactor is wired so post-compaction
 	// passes slice at the latest summary boundary, #1298), which
 	// transparently writes to the parent's storage with our Branch tag.
-	compactor := resolveSubagentCompactor(opts)
+	compactor := resolveSubagentCompactor(toolCtx, opts)
 	runnerSvc := session.Service(wrapped)
 	if compactor != nil {
 		runnerSvc = &compactingService{inner: wrapped}
@@ -631,6 +634,7 @@ func runSubagentInvocation(
 	}
 
 	childCtx, served := buildSubagentChildContext(toolCtx, name, args.Request)
+	childCtx = withDelegatedCompactor(childCtx, compactor)
 	childCtx, reqText, finishTurn := opts.Inner.prepareSubagentTurn(childCtx, wrapped, fullBranch, innerAppName, innerUserID, subagentSessionID, args.Request, opts.Gate)
 
 	msg, staleRefusal, msgErr := buildSubagentTurnMessage(childCtx, toolCtx, parentService, innerAppName, innerUserID, parentSessionID, subagentSessionID, name, reqText)
@@ -708,7 +712,7 @@ func runSubagentInvocation(
 		runCtx, settlers = opts.Inner.AttachSideUsageSettler(runCtx, billTracker)
 		defer settlers.DiscardUnbilled()
 	}
-	invAgent := newSubagentInvocationAgent(opts, wrapped, compactor, ownTracker, innerAppName, innerUserID, subagentSessionID, innerModelName)
+	invAgent := newSubagentInvocationAgent(opts, parentService, wrapped, compactor, ownTracker, innerAppName, innerUserID, subagentSessionID, innerModelName)
 	state := &subagentInvocationState{
 		opts:           opts,
 		name:           name,
@@ -1406,4 +1410,10 @@ func (g *subagentFinalReportGate) inFinalReport() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.active
+}
+
+func (g *subagentFinalReportGate) pendingFinalReport() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.reason != "" && g.allowFinal && !g.granted && !g.forbidDone
 }

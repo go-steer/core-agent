@@ -165,6 +165,20 @@ func (t *Tracker) ResetContextWindowFill() {
 	t.mu.Unlock()
 }
 
+// ContextWindowFillReset reports whether ResetContextWindowFill has
+// cleared the measured context-fill baseline since the last
+// conversation AppendUsage (for example, right after compaction or a
+// checkpoint sliced history and invalidated the prior prompt-cache
+// prefix, #1298).
+func (t *Tracker) ContextWindowFillReset() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.contextFillReset
+}
+
 // BytesPerTokenEstimate converts appended bytes to tokens for the
 // unmeasured part of ContextWindowUsed. Three, not the usual four.
 //

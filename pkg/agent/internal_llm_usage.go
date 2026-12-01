@@ -54,7 +54,7 @@ import (
 // Dropping it would price the identical Anthropic turn differently
 // depending on whether it arrived via Agent.Run or runSummarizer.
 func (a *Agent) recordInternalLLMUsage(requestedModel, servedModel string, promptTokens, completionTokens int, meta *genai.GenerateContentResponseUsageMetadata, custom map[string]any) {
-	if a == nil || (a.tracker == nil && len(a.sideUsageTrackers) == 0) {
+	if a == nil {
 		return
 	}
 	if promptTokens <= 0 && completionTokens <= 0 {
@@ -81,6 +81,12 @@ func (a *Agent) recordInternalLLMUsage(requestedModel, servedModel string, promp
 	billedModel, rate := a.resolvePrice(servedModel, requestedModel)
 	turnUsage.ModelVersion = servedModel
 	turnUsage.RequestedModel = requestedModel
+	cost := rate.CostUSDForTurn(turnUsage)
+	a.mu.Lock()
+	a.internalInputTokens += turnUsage.InputTokens
+	a.internalOutputTokens += turnUsage.OutputTokens
+	a.internalCostUSD += cost
+	a.mu.Unlock()
 	// Record internal calls (compaction summarizer, checkpoint, /btw,
 	// session title) via AppendSideUsage so totals, per-model breakdowns,
 	// cost ceilings, and the spend ledger capture them without clobbering
@@ -93,4 +99,21 @@ func (a *Agent) recordInternalLLMUsage(requestedModel, servedModel string, promp
 			st.AppendSideUsage(billedModel, turnUsage, rate)
 		}
 	}
+}
+
+// InternalLLMUsage reports the cumulative input tokens, output tokens,
+// and billed USD cost of internal LLM calls made directly by this Agent
+// outside Agent.Run's event stream (compaction summarizer, checkpoint,
+// side-question, and session-title calls, #1298). Multi-turn drivers
+// such as pkg/agent/autonomous snapshot this O(1) counter across turns
+// so RunResult and WithMaxCost include the agent's own internal spend
+// without scanning shared usage.Tracker histories or counting sibling
+// sessions.
+func (a *Agent) InternalLLMUsage() (inputTokens, outputTokens int, costUSD float64) {
+	if a == nil {
+		return 0, 0, 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.internalInputTokens, a.internalOutputTokens, a.internalCostUSD
 }

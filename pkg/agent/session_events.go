@@ -17,6 +17,7 @@ package agent
 import (
 	"context"
 	"log/slog"
+	"reflect"
 	"sync"
 	"time"
 
@@ -116,7 +117,7 @@ func EnqueueOrAppendSessionEvent(
 	}
 	if a := currentTurnAgentFrom(ctx); a != nil && a.matchesSession(appName, userID, sessionID) {
 		target := a.resolveServiceEventTarget(svc)
-		if target == svc && a.eventLog != nil && a.eventLog.Service == svc {
+		if sameSessionService(target, svc) && a.eventLog != nil && sameSessionService(a.eventLog.Service, svc) {
 			a.queueOutOfBandEventWithContext(writeCtx, ev)
 			return nil
 		}
@@ -130,12 +131,54 @@ func (a *Agent) matchesSession(appName, userID, sessionID string) bool {
 	return a != nil && a.appName == appName && a.userID == userID && a.sessionID == sessionID
 }
 
+// sameSessionService compares two session.Service values safely without
+// panicking when a caller supplies a non-comparable dynamic type (such as
+// a struct value containing a slice or map field).
+func sameSessionService(a, b session.Service) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+// sessionServiceWraps reports whether outer is target or unwraps to target
+// through BranchInjectingService / compactingService wrappers.
+func sessionServiceWraps(outer, target session.Service) bool {
+	if outer == nil || target == nil {
+		return false
+	}
+	if sameSessionService(outer, target) {
+		return true
+	}
+	for cur := outer; cur != nil; {
+		switch w := cur.(type) {
+		case *subsession.BranchInjectingService:
+			if sameSessionService(w.Inner, target) {
+				return true
+			}
+			cur = w.Inner
+		case *compactingService:
+			if sameSessionService(w.inner, target) {
+				return true
+			}
+			cur = w.inner
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // resolveServiceEventTarget routes out-of-band events through a.sessionService
 // when it wraps svc via subsession.BranchInjectingService (as background
 // subagents do in pkg/agent/background), so deferred audit events pick up the
 // subagent's Branch label on flush.
 func (a *Agent) resolveServiceEventTarget(svc session.Service) session.Service {
-	if a == nil || svc == nil || a.sessionService == nil || a.sessionService == svc {
+	if a == nil || svc == nil || a.sessionService == nil || sameSessionService(a.sessionService, svc) {
 		return svc
 	}
 	for cur := a.sessionService; cur != nil; {
@@ -143,7 +186,7 @@ func (a *Agent) resolveServiceEventTarget(svc session.Service) session.Service {
 		if !ok {
 			return svc
 		}
-		if bis.Inner == svc {
+		if sameSessionService(bis.Inner, svc) {
 			return a.sessionService
 		}
 		cur = bis.Inner

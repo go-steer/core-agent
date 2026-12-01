@@ -699,7 +699,9 @@ func (a *Agent) runPendingCompaction(ctx context.Context) {
 	a.compactionAfterCut = false
 	// Backoff: skip this attempt while cooling down from a prior
 	// failure so we don't retry a doomed summarizer call every turn.
-	if a.compactionCooldown > 0 {
+	// An urgent post-cut attempt bypasses cooldown so the session does
+	// not re-enter the model uncompacted after an in-turn context cut.
+	if a.compactionCooldown > 0 && !urgent {
 		a.compactionCooldown--
 		a.mu.Unlock()
 		return
@@ -726,7 +728,9 @@ func (a *Agent) runPendingCompaction(ctx context.Context) {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			a.mu.Lock()
 			a.compactionPending = true
-			a.compactionAfterCut = urgent
+			if urgent {
+				a.compactionAfterCut = true
+			}
 			a.mu.Unlock()
 			return
 		}
@@ -770,7 +774,7 @@ func (a *Agent) runPendingCompaction(ctx context.Context) {
 		// summarizer that has failed MechanicalCompactionAfterFailures
 		// times in a row (#974).
 		if willFallback {
-			a.fallBackToMechanicalCompaction(ctx, err)
+			a.fallBackToMechanicalCompaction(ctx, err, urgent)
 		}
 		return
 	}

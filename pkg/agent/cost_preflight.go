@@ -399,23 +399,22 @@ func estimateRequestInput(req *adkmodel.LLMRequest, model string, tracker *usage
 	}
 	tokens = requestTokens
 
+	var measured bool
 	if history != nil {
-		historyTokens, historyCached, measured := history.estimate(model)
+		var historyTokens, historyCached int
+		historyTokens, historyCached, measured = history.estimate(model)
 		if measured {
 			if historyTokens > tokens {
 				tokens = historyTokens
 			}
 			cached = historyCached
-		} else if tracker != nil {
-			if last, hasLast := tracker.Last(); hasLast && (last.Model == model || last.RequestedModel == model) {
-				historyTokens, _ := tracker.ContextWindowUsedEstimated()
-				if historyTokens > tokens {
-					tokens = historyTokens
-				}
-				cached = last.CachedInputTokens
-			}
 		}
-	} else if tracker != nil {
+	}
+	// Skip tracker.Last() when ResetContextWindowFill is active (#1298):
+	// compaction or a checkpoint sliced history and invalidated the
+	// pre-boundary prompt-cache prefix, so reusing Last().CachedInputTokens
+	// would price an uncached post-compaction request at the cache-read rate.
+	if !measured && tracker != nil && !tracker.ContextWindowFillReset() {
 		if last, hasLast := tracker.Last(); hasLast && (last.Model == model || last.RequestedModel == model) {
 			historyTokens, _ := tracker.ContextWindowUsedEstimated()
 			if historyTokens > tokens {

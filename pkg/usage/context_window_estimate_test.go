@@ -129,14 +129,29 @@ func TestResetContextWindowFill_ClearsFillAndTailWithoutDroppingWindow(t *testin
 	var nilTracker *usage.Tracker
 	nilTracker.ResetContextWindowFill()
 
+	if nilTracker.ContextWindowFillReset() {
+		t.Errorf("nil Tracker.ContextWindowFillReset() = true, want false")
+	}
+
 	tr := usage.NewTracker()
 	tr.Append("gemini-2.5-pro", 50_000, 100, usage.Pricing{})
+	if tr.ContextWindowFillReset() {
+		t.Errorf("ContextWindowFillReset before reset = true, want false")
+	}
 	tr.AddPendingContextBytes(60_000)
 	if got := tr.PendingContextBytes(); got != 60_000 {
 		t.Fatalf("PendingContextBytes before reset = %d, want 60000", got)
 	}
 
 	tr.ResetContextWindowFill()
+	if !tr.ContextWindowFillReset() {
+		t.Errorf("ContextWindowFillReset after reset = false, want true")
+	}
+	// Side usage (e.g. compaction summarizer) must not clear the reset flag.
+	tr.AppendSideUsage("gemini-2.5-pro", usage.TurnUsage{InputTokens: 40_000, OutputTokens: 200}, usage.Pricing{})
+	if !tr.ContextWindowFillReset() {
+		t.Errorf("ContextWindowFillReset after AppendSideUsage = false, want true")
+	}
 
 	if got := tr.PendingContextBytes(); got != 0 {
 		t.Errorf("PendingContextBytes after reset = %d, want 0", got)
@@ -153,12 +168,16 @@ func TestResetContextWindowFill_ClearsFillAndTailWithoutDroppingWindow(t *testin
 	if size := tr.ContextWindowSize(); size <= 0 {
 		t.Errorf("ContextWindowSize() after reset = %d, want > 0", size)
 	}
-	if turns := tr.Totals().Turns; turns != 1 {
-		t.Errorf("Totals().Turns after reset = %d, want 1", turns)
+	if turns := tr.Totals().Turns; turns != 2 {
+		t.Errorf("Totals().Turns after reset + side append = %d, want 2", turns)
 	}
 
-	// Next conversation AppendUsage restores measured fill tracking.
+	// Next conversation AppendUsage restores measured fill tracking and
+	// clears the reset latch.
 	tr.Append("gemini-2.5-pro", 1_500, 40, usage.Pricing{})
+	if tr.ContextWindowFillReset() {
+		t.Errorf("ContextWindowFillReset after post-reset Append = true, want false")
+	}
 	if used, estimated := tr.ContextWindowUsedEstimated(); used != 1_500 || estimated {
 		t.Errorf("ContextWindowUsedEstimated after post-reset Append = (%d, %v), want (1500, false)", used, estimated)
 	}

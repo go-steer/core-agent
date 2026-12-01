@@ -294,8 +294,8 @@ func TestBackgroundSubagent_InheritsCompactionBoundsInTurnAndPreservesParentLast
 	}
 	if res := h.Result(); res == nil || !strings.Contains(res.DoneDetail, "cluster findings after compaction") {
 		t.Fatalf("Result = %+v, want cluster findings after compaction", res)
-	} else if res.InputTokens < 61_500 {
-		t.Errorf("Result.InputTokens = %d, want >= 61500 (including 50K compaction summarizer)", res.InputTokens)
+	} else if res.InputTokens != 63_100 {
+		t.Errorf("Result.InputTokens = %d, want 63100 (10K + 50K summarizer + 1.5K + 1.6K)", res.InputTokens)
 	}
 
 	childLLM.mu.Lock()
@@ -350,7 +350,7 @@ func TestBackgroundSubagent_InheritsCompactionBoundsInTurnAndPreservesParentLast
 
 	// #1203: parent Last(), ContextWindowSize(), and pending #975 estimate
 	// remain untouched, while parent Totals include child turns + summarizer
-	// spend (10K + 50K + 1.5K = 61.5K input tokens).
+	// spend (10K + 50K + 1.5K + 1.6K = 63.1K input tokens).
 	last, ok := parentTr.Last()
 	if !ok || last.Model != parentModel || last.InputTokens != parentFill {
 		t.Errorf("parent Last() = (%+v, %v), want {%s, %d in}", last, ok, parentModel, parentFill)
@@ -358,8 +358,8 @@ func TestBackgroundSubagent_InheritsCompactionBoundsInTurnAndPreservesParentLast
 	if used, est := parentTr.ContextWindowUsedEstimated(); !est || used != beforeUsed {
 		t.Errorf("parent ContextWindowUsedEstimated() = (%d, %v), want (%d, true)", used, est, beforeUsed)
 	}
-	if added := parentTr.Totals().InputTokens - beforeIn; added < 61_500 {
-		t.Errorf("parent Totals().InputTokens delta = %d, want >= 61500 (subagent turns + summarizer)", added)
+	if added := parentTr.Totals().InputTokens - beforeIn; added != 63_100 {
+		t.Errorf("parent Totals().InputTokens delta = %d, want 63100 (10K + 50K summarizer + 1.5K + 1.6K)", added)
 	}
 }
 

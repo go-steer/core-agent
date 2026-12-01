@@ -406,3 +406,241 @@ func TestAutonomous_ContextBudgetCutPreservesScheduleSignal(t *testing.T) {
 		t.Errorf("Turns = %d, want 1", res.Turns)
 	}
 }
+
+type alwaysOversizedAutoLLM struct {
+	name         string
+	toolName     string
+	mu           sync.Mutex
+	mainCalls    int
+	summaryCalls int
+}
+
+func (l *alwaysOversizedAutoLLM) Name() string { return l.name }
+
+func (l *alwaysOversizedAutoLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	isSummarizer := req != nil && (req.Config == nil || len(req.Config.Tools) == 0)
+	l.mu.Lock()
+	if isSummarizer {
+		l.summaryCalls++
+		l.mu.Unlock()
+		return func(yield func(*adkmodel.LLMResponse, error) bool) {
+			yield(&adkmodel.LLMResponse{
+				Content: genai.NewContentFromText("# Current state\nCompacted oversized read.", genai.RoleModel),
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount:     50_000,
+					CandidatesTokenCount: 100,
+				},
+				FinishReason: genai.FinishReasonStop,
+				TurnComplete: true,
+			}, nil)
+		}
+	}
+	l.mainCalls++
+	callNo := l.mainCalls
+	l.mu.Unlock()
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		yield(&adkmodel.LLMResponse{
+			Content: &genai.Content{
+				Role: genai.RoleModel,
+				Parts: []*genai.Part{{
+					FunctionCall: &genai.FunctionCall{
+						ID:   "oversized-" + string(rune('a'+callNo)),
+						Name: l.toolName,
+						Args: map[string]any{},
+					},
+				}},
+			},
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount:     10_000,
+				CandidatesTokenCount: 40,
+			},
+			FinishReason: genai.FinishReasonStop,
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+// TestAutonomous_ConsecutiveOversizedToolCutsStopBeforeMaxTurns proves
+// that when every turn's tool returns a payload exceeding the in-turn
+// bound and compaction succeeds on every turn, autonomous.Run stops after
+// maxConsecutiveContextCuts consecutive cut turns instead of looping to
+// MaxTurns (even when a permissive RetryPolicy is installed).
+func TestAutonomous_ConsecutiveOversizedToolCutsStopBeforeMaxTurns(t *testing.T) {
+	t.Parallel()
+	const modelID = "gemini-2.5-pro"
+	type emptyArgs struct{}
+	bigPayload := strings.Repeat("O", 40_000*usage.BytesPerTokenEstimate)
+	bigTool, err := functiontool.New(
+		functiontool.Config{Name: "big_read", Description: "Returns oversized output every time."},
+		func(_ adkagent.Context, _ emptyArgs) (map[string]any, error) {
+			return map[string]any{"output": bigPayload}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	llm := &alwaysOversizedAutoLLM{name: modelID, toolName: "big_read"}
+	ownTr := usage.NewTracker()
+	build := func(extras []tool.Tool) (*agent.Agent, error) {
+		all := append([]tool.Tool{bigTool}, extras...)
+		return agent.New(llm,
+			agent.WithMode(agent.ModeAutonomous),
+			agent.WithUsageTracker(ownTr),
+			agent.WithCompactor(&agent.DefaultCompactor{Threshold: 0.021}),
+			agent.WithTools(all),
+		)
+	}
+
+	res, err := Run(context.Background(), build, "inspect oversized stream",
+		WithMaxTurns(20),
+		WithRetryPolicy(func(error, int) RetryDecision { return RetryTurn }),
+		WithTracker(ownTr, usage.Pricing{}),
+	)
+	if err == nil || res.Reason != StopReasonRetryAborted {
+		t.Fatalf("Run = (%+v, %v), want StopReasonRetryAborted with error", res, err)
+	}
+	if !strings.Contains(err.Error(), "consecutive turns cut by in-turn context budget") {
+		t.Errorf("err = %q, want consecutive turns cut message", err.Error())
+	}
+	if res.Turns != maxConsecutiveContextCuts {
+		t.Errorf("Turns = %d, want %d (must stop before MaxTurns=20)", res.Turns, maxConsecutiveContextCuts)
+	}
+	llm.mu.Lock()
+	summaryCalls := llm.summaryCalls
+	llm.mu.Unlock()
+	if summaryCalls != maxConsecutiveContextCuts-1 {
+		t.Errorf("summaryCalls = %d, want %d", summaryCalls, maxConsecutiveContextCuts-1)
+	}
+}
+
+// TestAutonomous_InternalUsageIgnoresConcurrentSharedTrackerSpend proves
+// that autonomous.Run folds only the agent's own internal LLM usage
+// (compaction summarizer) via Agent.InternalLLMUsage() and does not
+// misattribute concurrent side-usage appends from sibling sessions on a
+// shared usage.Tracker into RunResult or WithMaxCost.
+func TestAutonomous_InternalUsageIgnoresConcurrentSharedTrackerSpend(t *testing.T) {
+	t.Parallel()
+	const modelID = "gemini-2.5-pro"
+	sharedTr := usage.NewTracker()
+	type emptyArgs struct{}
+	bigPayload := strings.Repeat("Q", 40_000*usage.BytesPerTokenEstimate)
+	bigTool, err := functiontool.New(
+		functiontool.Config{Name: "big_read", Description: "Returns large output and simulates sibling spend."},
+		func(_ adkagent.Context, _ emptyArgs) (map[string]any, error) {
+			// Simulate a concurrent sibling subagent billing $5.00 / 500K
+			// tokens as side usage onto the shared tracker mid-turn.
+			sharedTr.AppendSideUsage("claude-opus-4-1", usage.TurnUsage{
+				InputTokens:  500_000,
+				OutputTokens: 1_000,
+			}, usage.Pricing{InputPerMTok: 10, OutputPerMTok: 10})
+			return map[string]any{"output": bigPayload}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	llm := &autoCompactionLLM{name: modelID, toolName: "big_read"}
+	build := func(extras []tool.Tool) (*agent.Agent, error) {
+		all := append([]tool.Tool{bigTool}, extras...)
+		return agent.New(llm,
+			agent.WithMode(agent.ModeAutonomous),
+			agent.WithUsageTracker(sharedTr),
+			agent.WithCompactor(&agent.DefaultCompactor{Threshold: 0.021}),
+			agent.WithTools(all),
+		)
+	}
+
+	// MaxCost $1.00 is well below the sibling's $5.00 side spend, but well
+	// above this agent's own turns + compaction summarizer (~$0.08).
+	res, err := Run(context.Background(), build, "inspect and solve",
+		WithMaxTurns(5),
+		WithMaxCost(1.00),
+		WithStopOnNaturalEnd(),
+		WithTracker(sharedTr, usage.Pricing{InputPerMTok: 1, OutputPerMTok: 1}),
+	)
+	if err != nil {
+		t.Fatalf("Run err = %v (Reason=%s), want clean completion unaffected by sibling spend", err, res.Reason)
+	}
+	if res.Reason != StopReasonCompleted {
+		t.Fatalf("Reason = %s, want %s (sibling side spend must not trip WithMaxCost)", res.Reason, StopReasonCompleted)
+	}
+	// Exact own input tokens: 10K turn 1 + 50K summarizer + 1.2K turn 2 = 61,200
+	// (must NOT include the sibling's 500,000 tokens).
+	if res.InputTokens != 61_200 {
+		t.Errorf("RunResult.InputTokens = %d, want 61200 (excluding sibling's 500000)", res.InputTokens)
+	}
+	if res.CostUSD >= 1.00 {
+		t.Errorf("RunResult.CostUSD = $%.4f, want < $1.00 (excluding sibling's $5.00)", res.CostUSD)
+	}
+}
+
+type taskModeScheduleLLM struct {
+	name  string
+	calls int
+}
+
+func (l *taskModeScheduleLLM) Name() string { return l.name }
+
+func (l *taskModeScheduleLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	l.calls++
+	callNo := l.calls
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		if callNo == 1 {
+			yield(&adkmodel.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{
+							ID:   "sched-task-1",
+							Name: coretools.ScheduleToolName(""),
+							Args: map[string]any{"wake_in_sec": 300, "detail": "wait for deploy"},
+						},
+					}},
+				},
+				FinishReason: genai.FinishReasonStop,
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		yield(&adkmodel.LLMResponse{
+			Content:      genai.NewContentFromText("monitoring rollout; scheduled follow-up", genai.RoleModel),
+			FinishReason: genai.FinishReasonStop,
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+// TestAutonomous_TaskModeScheduledTurnPreservesTextInsteadOfStallText
+// proves that a task-mode agent calling schedule_next_turn has scheduleCh
+// harvested before task-mode stall detection so its final text is
+// preserved instead of overwritten by StallText.
+func TestAutonomous_TaskModeScheduledTurnPreservesTextInsteadOfStallText(t *testing.T) {
+	t.Parallel()
+	build := func(extras []tool.Tool) (*agent.Agent, error) {
+		return agent.New(&taskModeScheduleLLM{name: "gemini-2.5-pro"},
+			agent.WithName("deploy_watcher"),
+			agent.WithMode(agent.ModeAutonomous),
+			agent.WithSubagentMode(agent.SubagentModeTask),
+			agent.WithTools(extras),
+		)
+	}
+
+	res, err := Run(context.Background(), build, "watch rollout",
+		WithMaxTurns(3),
+		WithScheduler(coretools.ExitOnDeferScheduler()),
+	)
+	if err != nil {
+		t.Fatalf("Run err = %v, want nil with StopReasonDeferred", err)
+	}
+	if res.Reason != StopReasonDeferred {
+		t.Fatalf("Reason = %s, want %s", res.Reason, StopReasonDeferred)
+	}
+	if agent.Stalled(res.FinalText) {
+		t.Errorf("FinalText was overwritten with StallText: %q", res.FinalText)
+	}
+	if !strings.Contains(res.FinalText, "monitoring rollout") {
+		t.Errorf("FinalText = %q, want monitoring rollout", res.FinalText)
+	}
+}

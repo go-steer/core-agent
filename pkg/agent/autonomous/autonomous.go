@@ -317,33 +317,12 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 	// re-ran the whole delegation (#1002). Guarded on doneSignaled so
 	// the in-turn cost path, which consumes the signal itself, is not
 	// overwritten with an empty one.
-	defer func() {
-		if out.doneSignaled {
-			return
-		}
-		select {
-		case detail := <-doneCh:
-			out.doneSignaled = true
-			out.doneDetail = detail
-		default:
-		}
-	}()
-
+	defer harvestDoneSignal(doneCh, &out)
 	// Same deferred harvest for scheduleCh: if a turn both called
 	// schedule_next_turn and exited via a stream error (such as an in-turn
 	// context-budget cancellation, #1298), the schedule signal must not be
 	// discarded before loop.go sees it.
-	defer func() {
-		if out.scheduleSignaled || scheduleCh == nil {
-			return
-		}
-		select {
-		case ev := <-scheduleCh:
-			out.scheduleSignaled = true
-			out.scheduleEvent = ev
-		default:
-		}
-	}()
+	defer harvestScheduleSignal(scheduleCh, &out)
 
 	// Drain any stale done signal from a previous turn (defensive —
 	// only one turn is in flight at a time, but a previous turn
@@ -362,10 +341,12 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 	}
 
 	// Capture internal-LLM spend (such as pre-turn compaction summarizer
-	// calls) billed to a.Tracker() outside a.Run's event stream (#1298) so
-	// RunResult and WithMaxCost/WithMaxTokens reflect the true run cost.
-	internalUsage := newInternalUsageFolder(a, cfg)
+	// calls) recorded directly by this Agent outside a.Run's event stream
+	// (#1298) via an O(1) counter so RunResult and WithMaxCost/WithMaxTokens
+	// stay exact even when a tracker is shared across sessions.
+	internalUsage := newInternalUsageFolder(a)
 	defer internalUsage.fold(&out)
+	foldedPreTurn := false
 
 	// Per-model-turn usage bookkeeping via the shared TurnTap
 	// discipline: overwrite last-seen UsageMetadata per event, commit
@@ -396,6 +377,10 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 		}
 		if ev == nil {
 			continue
+		}
+		if !foldedPreTurn {
+			internalUsage.fold(&out)
+			foldedPreTurn = true
 		}
 		if cfg.progress != nil {
 			cfg.progress(turnNo, ev)
@@ -468,7 +453,7 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 			// (#1548).
 			turnCost := recordTurnUsage(a, cfg, sideSettler, modelName, turnUsage)
 			out.costUSD += turnCost
-			internalUsage.recordTapped(turnUsage.InputTokens, turnUsage.OutputTokens, turnCost)
+			internalUsage.fold(&out)
 		}
 		// Text collection follows the same discipline as
 		// agent.collectFinalText: prefer the consolidated non-partial
@@ -531,9 +516,6 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 		// cancels the per-turn context. Deliberately NOT Interrupt() —
 		// that records an operator-interrupt audit row, and this is a
 		// budget stop, not an operator one.
-		// Fold any pre-turn internal-LLM spend (e.g. compaction summarizer)
-		// before evaluating the mid-turn WithMaxCost bound (#1298).
-		internalUsage.fold(&out)
 		if cfg.maxCostUSD > 0 && priorCostUSD+out.costUSD >= cfg.maxCostUSD {
 			// One exception, taken at most once: if the call that
 			// crossed the bound is the model handing back its result,
@@ -554,14 +536,17 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 		}
 	}
 
-	// Done and schedule signals are both drained by the defers at the top
-	// of this function so every exit path harvests them (#1002, #1298).
 	out.contextBudgetCut = a.ContextBudgetCut()
 	out.text = collectedText(&buf, &partials, sawFinals)
 	if out.contextBudgetCut {
 		return out, nil
 	}
-	if out.stalledDetail != "" {
+	// Harvest done and schedule signals before task-mode stall detection so
+	// a scheduled or done turn never overwrites its text with StallText
+	// (the defers at the top of this function cover early exits idempotently).
+	harvestDoneSignal(doneCh, &out)
+	harvestScheduleSignal(scheduleCh, &out)
+	if out.stalledDetail != "" && !out.scheduleSignaled && !out.doneSignaled {
 		out.text = out.stalledDetail
 		out.requestedTools = false
 	} else if a.SubagentMode() == agent.SubagentModeTask && !out.doneSignaled && !out.requestedTools && !out.scheduleSignaled {
@@ -676,68 +661,75 @@ func recordTurnUsage(a *agent.Agent, cfg *autoConfig, sideSettler *agent.SideUsa
 	return cost
 }
 
-// internalUsageFolder tracks internal-LLM spend recorded on a.Tracker()
-// outside a.Run's event stream (such as pre-turn compaction summarizer
-// calls, #1298) and folds only the non-tapped delta into turnResult so
-// RunResult and WithMaxCost/WithMaxTokens stay accurate without double-
-// counting ordinary turns.
-type internalUsageFolder struct {
-	tr         *usage.Tracker
-	subtracted bool
-	before     usage.Totals
-	tappedIn   int
-	tappedOut  int
-	tappedCost float64
-	foldedIn   int
-	foldedOut  int
-	foldedCost float64
-}
-
-func newInternalUsageFolder(a *agent.Agent, cfg *autoConfig) *internalUsageFolder {
-	if a == nil || a.Tracker() == nil {
-		return nil
-	}
-	tr := a.Tracker()
-	return &internalUsageFolder{
-		tr:         tr,
-		subtracted: cfg.tracker == tr || cfg.sideTracker == tr,
-		before:     tr.Totals(),
-	}
-}
-
-func (f *internalUsageFolder) recordTapped(in, out int, cost float64) {
-	if f == nil {
+func harvestDoneSignal(doneCh <-chan string, out *turnResult) {
+	if out == nil || out.doneSignaled || doneCh == nil {
 		return
 	}
-	f.tappedIn += in
-	f.tappedOut += out
-	f.tappedCost += cost
+	select {
+	case detail := <-doneCh:
+		out.doneSignaled = true
+		out.doneDetail = detail
+	default:
+	}
+}
+
+func harvestScheduleSignal(scheduleCh <-chan coretools.ScheduleEvent, out *turnResult) {
+	if out == nil || out.scheduleSignaled || scheduleCh == nil {
+		return
+	}
+	select {
+	case ev := <-scheduleCh:
+		out.scheduleSignaled = true
+		out.scheduleEvent = ev
+	default:
+	}
+}
+
+// internalUsageFolder snapshots Agent.InternalLLMUsage() before a turn
+// and folds only the agent's own internal-LLM spend (such as pre-turn
+// compaction summarizer calls, #1298) into turnResult. Reading the
+// agent's O(1) counter avoids scanning shared usage.Tracker histories
+// and prevents cross-contamination from sibling sessions or background
+// subagents billing to the same tracker.
+type internalUsageFolder struct {
+	a         *agent.Agent
+	baseIn    int
+	baseOut   int
+	baseCost  float64
+	foldedIn  int
+	foldedOut int
+	foldedUSD float64
+}
+
+func newInternalUsageFolder(a *agent.Agent) *internalUsageFolder {
+	if a == nil {
+		return nil
+	}
+	in, out, cost := a.InternalLLMUsage()
+	return &internalUsageFolder{
+		a:        a,
+		baseIn:   in,
+		baseOut:  out,
+		baseCost: cost,
+	}
 }
 
 func (f *internalUsageFolder) fold(out *turnResult) {
-	if f == nil || f.tr == nil {
+	if f == nil || f.a == nil {
 		return
 	}
-	cur := f.tr.Totals()
-	dIn := cur.InputTokens - f.before.InputTokens
-	dOut := cur.OutputTokens - f.before.OutputTokens
-	dCost := cur.CostUSD - f.before.CostUSD
-	if f.subtracted {
-		dIn -= f.tappedIn
-		dOut -= f.tappedOut
-		dCost -= f.tappedCost
-	}
-	if addIn := dIn - f.foldedIn; addIn > 0 {
+	in, outTok, cost := f.a.InternalLLMUsage()
+	if addIn := (in - f.baseIn) - f.foldedIn; addIn > 0 {
 		out.inputTokens += addIn
 		f.foldedIn += addIn
 	}
-	if addOut := dOut - f.foldedOut; addOut > 0 {
+	if addOut := (outTok - f.baseOut) - f.foldedOut; addOut > 0 {
 		out.outputTokens += addOut
 		f.foldedOut += addOut
 	}
-	if addCost := dCost - f.foldedCost; addCost > 1e-12 {
+	if addCost := (cost - f.baseCost) - f.foldedUSD; addCost > 1e-12 {
 		out.costUSD += addCost
-		f.foldedCost += addCost
+		f.foldedUSD += addCost
 	}
 }
 

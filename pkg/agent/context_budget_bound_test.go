@@ -31,7 +31,10 @@ import (
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
 
+	"github.com/go-steer/core-agent/v3/pkg/agent/internal/subsession"
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
+	"github.com/go-steer/core-agent/v3/pkg/config"
+	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
 
@@ -582,7 +585,10 @@ func TestInTurnBound_EndToEndMultiToolTurnCutsBeforeBallooning(t *testing.T) {
 	}
 	llm.mu.Lock()
 	summaryCalls := llm.summaryCalls
-	var turn2Req *adkmodel.LLMRequest
+	var summaryReq, turn2Req *adkmodel.LLMRequest
+	if len(llm.summaryPrompt) >= 1 {
+		summaryReq = llm.summaryPrompt[0]
+	}
 	if len(llm.mainRequests) >= 2 {
 		turn2Req = llm.mainRequests[1]
 	}
@@ -590,10 +596,201 @@ func TestInTurnBound_EndToEndMultiToolTurnCutsBeforeBallooning(t *testing.T) {
 	if summaryCalls != 1 {
 		t.Fatalf("summaryCalls = %d, want 1", summaryCalls)
 	}
+	if !requestHasSubstring(summaryReq, bigPayload[:1024]) {
+		t.Errorf("summarizer request did not receive pre-compaction payload prefix")
+	}
 	if !requestHasSubstring(turn2Req, "[Conversation compacted.") {
 		t.Errorf("Turn 2 request did not carry compacted summary prefix")
 	}
 	if requestHasSubstring(turn2Req, bigPayload[:1024]) {
 		t.Errorf("Turn 2 request still carried raw pre-compaction payload")
+	}
+}
+
+// nonComparableSessionService is a value type carrying a slice field so
+// interface equality (`svcA == svcB`) would panic at runtime without a
+// comparability guard.
+type nonComparableSessionService struct {
+	session.Service
+	tags []string
+}
+
+// TestResolveServiceEventTarget_NonComparableServiceDoesNotPanic proves
+// that out-of-band event draining and service identity checks never panic
+// when a caller supplies a non-comparable session.Service implementation.
+func TestResolveServiceEventTarget_NonComparableServiceDoesNotPanic(t *testing.T) {
+	t.Parallel()
+	base := session.InMemoryService()
+	ctx := context.Background()
+	if _, err := base.Create(ctx, &session.CreateRequest{
+		AppName:   DefaultAppName,
+		UserID:    "u-nc",
+		SessionID: "s-nc",
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	ncSvc := nonComparableSessionService{Service: base, tags: []string{"custom"}}
+	handle := &eventlog.Handle{Service: ncSvc}
+	wrapped := &subsession.BranchInjectingService{Inner: ncSvc, Branch: "sub"}
+
+	a := &Agent{
+		sessionService: ncSvc,
+		eventLog:       handle,
+		appName:        DefaultAppName,
+		userID:         "u-nc",
+		sessionID:      "s-nc",
+	}
+	// Direct match and BranchInjectingService wrapper checks must not panic.
+	if got := a.resolveServiceEventTarget(ncSvc); got == nil {
+		t.Fatal("resolveServiceEventTarget(ncSvc) returned nil")
+	}
+	aWrapped := &Agent{
+		sessionService: wrapped,
+		eventLog:       handle,
+		appName:        DefaultAppName,
+		userID:         "u-nc",
+		sessionID:      "s-nc",
+	}
+	if got := aWrapped.resolveServiceEventTarget(ncSvc); got == nil {
+		t.Fatal("resolveServiceEventTarget(wrapped->ncSvc) returned nil")
+	}
+	if sameSessionService(ncSvc, ncSvc) {
+		t.Errorf("sameSessionService(non-comparable, non-comparable) = true, want false")
+	}
+	if sessionServiceWraps(wrapped, ncSvc) {
+		t.Errorf("sessionServiceWraps(wrapped, non-comparable) = true, want false")
+	}
+
+	// End-to-end out-of-band drain + EnqueueOrAppendSessionEvent must not panic.
+	a.cutTurnForContextBudgetAt(50_000, 1_000_000, 44_000, 22_000)
+	a.drainOutOfBandEvents()
+	turnCtx := withTurnAgent(ctx, a)
+	ev := session.NewEvent(ctx, "inv-nc")
+	ev.Author = "audit"
+	ev.Content = genai.NewContentFromText("non-comparable audit row", genai.RoleUser)
+	if err := EnqueueOrAppendSessionEvent(turnCtx, ncSvc, DefaultAppName, "u-nc", "s-nc", ev); err != nil {
+		t.Fatalf("EnqueueOrAppendSessionEvent: %v", err)
+	}
+	a.drainOutOfBandEvents()
+
+	resp, err := base.Get(ctx, &session.GetRequest{AppName: DefaultAppName, UserID: "u-nc", SessionID: "s-nc"})
+	if err != nil || resp == nil || resp.Session == nil {
+		t.Fatalf("Get: (%v, %v)", resp, err)
+	}
+	var sawCut, sawAudit bool
+	for e := range resp.Session.Events().All() {
+		if op, _, ok := wire.ContextReductionDegraded(e); ok && op == wire.ContextReductionTurnCut {
+			sawCut = true
+		}
+		if e != nil && e.Author == "audit" {
+			sawAudit = true
+		}
+	}
+	if !sawCut || !sawAudit {
+		t.Errorf("stored events: sawCut=%v sawAudit=%v, want both true", sawCut, sawAudit)
+	}
+}
+
+// TestCostPreflight_PostCompactionPricesUncachedAndRefusesOverMaxTurnUSD
+// pins #1298's post-compaction cost-preflight contract: after
+// ResetContextWindowFill (compaction sliced history while Last() still
+// points to pre-compaction Turn 1 with a large CachedInputTokens count),
+// estimateRequestInput must treat cached=0 so MaxTurnUSD prices the
+// post-compaction prompt at the uncached rate rather than the ~0.1x
+// cache-read rate.
+func TestCostPreflight_PostCompactionPricesUncachedAndRefusesOverMaxTurnUSD(t *testing.T) {
+	t.Parallel()
+	const modelID = "claude-opus-4-1"
+	price := usage.Pricing{
+		InputPerMTok:       15.0,
+		CachedInputPerMTok: 1.5,
+		OutputPerMTok:      75.0,
+	}
+
+	tr := usage.NewTracker()
+	// Pre-compaction turn with 90K cached input tokens.
+	tr.AppendUsage(modelID, usage.TurnUsage{
+		InputTokens:       100_000,
+		CachedInputTokens: 90_000,
+		OutputTokens:      200,
+	}, price)
+	// Compaction writes a boundary: summarizer bills via AppendSideUsage
+	// (leaving Last() on pre-compaction Turn 1) and calls ResetContextWindowFill.
+	tr.AppendSideUsage(modelID, usage.TurnUsage{InputTokens: 95_000, OutputTokens: 300}, price)
+	tr.ResetContextWindowFill()
+
+	// Post-compaction prompt of ~10K tokens:
+	//   uncached cost ~= 10_000 * $15/1M = $0.15 (> $0.05 MaxTurnUSD)
+	//   stale cached cost ~= 10_000 * $1.5/1M = $0.015 (< $0.05 MaxTurnUSD)
+	postCompactionReq := &adkmodel.LLMRequest{
+		Model: modelID,
+		Contents: []*genai.Content{
+			genai.NewContentFromText(strings.Repeat("X", bytesForTokens(10_000)), genai.RoleUser),
+		},
+	}
+
+	tokens, cached, ok := estimateRequestInput(postCompactionReq, modelID, tr, nil)
+	if !ok {
+		t.Fatal("estimateRequestInput = !ok, want ok")
+	}
+	if cached != 0 {
+		t.Fatalf("estimateRequestInput after ResetContextWindowFill: cached = %d, want 0 (pre-compaction cache prefix invalidated)", cached)
+	}
+	if tokens < 10_000 {
+		t.Fatalf("estimateRequestInput tokens = %d, want >= 10000", tokens)
+	}
+	cost, err := estimateInputCost(postCompactionReq, modelID, tr, nil, price)
+	if err != nil {
+		t.Fatalf("estimateInputCost: %v", err)
+	}
+	if cost < 0.14 {
+		t.Fatalf("post-compaction estimated input cost = $%.4f, want >= $0.14 (uncached rate)", cost)
+	}
+
+	// Verify end-to-end preflight refusal against MaxTurnUSD = $0.05 using
+	// a per-agent pricing catalog (parallel-safe, no global catalog state).
+	cat, err := usage.NewCatalogFromConfig(&config.Config{
+		Model: config.ModelConfig{
+			Name: modelID,
+			Pricing: config.PricingMap{
+				modelID: {
+					InputPerMTok:       15.0,
+					CachedInputPerMTok: 1.5,
+					OutputPerMTok:      75.0,
+				},
+			},
+		},
+	}, "", "")
+	if err != nil {
+		t.Fatalf("NewCatalogFromConfig: %v", err)
+	}
+	llm := &meteredLLM{
+		name:   modelID,
+		script: [][]*adkmodel.LLMResponse{{usedText("must not be sent", 10_000, 50)}},
+	}
+	a, err := New(llm,
+		WithUsageTracker(tr),
+		WithPricingCatalog(cat),
+		WithCostCeiling(CostCeiling{MaxTurnUSD: 0.05}),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	var runErr error
+	for _, rerr := range a.Run(context.Background(), strings.Repeat("P", bytesForTokens(10_000))) {
+		if rerr != nil {
+			runErr = rerr
+			break
+		}
+	}
+	if runErr == nil {
+		t.Fatalf("Run succeeded past MaxTurnUSD=$0.05 after compaction, want preflight refusal")
+	}
+	llm.mu.Lock()
+	calls := llm.calls
+	llm.mu.Unlock()
+	if calls != 0 {
+		t.Errorf("LLM calls = %d, want 0 (preflight must refuse before calling provider)", calls)
 	}
 }

@@ -677,6 +677,315 @@ func TestSyncSubagent_ParentCancelDuringCompactionPropagatesError(t *testing.T) 
 	}
 }
 
+type delegateOnceLLM struct {
+	name         string
+	subagentName string
+	request      string
+	mu           sync.Mutex
+	calls        int
+}
+
+func (l *delegateOnceLLM) Name() string { return l.name }
+
+func (l *delegateOnceLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	l.mu.Lock()
+	l.calls++
+	callNo := l.calls
+	l.mu.Unlock()
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		if callNo == 1 {
+			yield(&adkmodel.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{
+							ID:   "del-" + l.subagentName,
+							Name: l.subagentName,
+							Args: map[string]any{"request": l.request},
+						},
+					}},
+				},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount:     500,
+					CandidatesTokenCount: 20,
+				},
+				FinishReason: genai.FinishReasonStop,
+				TurnComplete: true,
+			}, nil)
+			return
+		}
+		reply := "delegation complete"
+		if req != nil {
+			for _, c := range req.Contents {
+				if c == nil {
+					continue
+				}
+				for _, p := range c.Parts {
+					if p != nil && p.FunctionResponse != nil && p.FunctionResponse.Name == l.subagentName {
+						if s, ok := p.FunctionResponse.Response["result"].(string); ok && s != "" {
+							reply = s
+						}
+					}
+				}
+			}
+		}
+		yield(&adkmodel.LLMResponse{
+			Content: genai.NewContentFromText(reply, genai.RoleModel),
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount:     600,
+				CandidatesTokenCount: 20,
+			},
+			FinishReason: genai.FinishReasonStop,
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+// TestSyncSubagent_NestedSubagentInheritsRootCompactor proves 3-level
+// nested delegation (root -> worker -> leaf) propagates the root's
+// compactor through the active delegation context even when the
+// intermediate worker template sets no compactor (#1298).
+func TestSyncSubagent_NestedSubagentInheritsRootCompactor(t *testing.T) {
+	t.Parallel()
+	bigPayload := strings.Repeat("N", bytesForTokens(40_000))
+	leafLLM := &syncSubagentCompactionLLM{name: soakModel1M, toolName: "dump_leaf"}
+	leaf, err := New(leafLLM,
+		WithName("leaf"),
+		WithTools([]tool.Tool{makeBigPayloadTool(t, "dump_leaf", bigPayload)}),
+	)
+	if err != nil {
+		t.Fatalf("New leaf: %v", err)
+	}
+
+	// worker sets NO compactor; its leaf subagent tool is built with
+	// SubagentOptions.Compactor == nil and must inherit root's compactor
+	// from the active delegation context at runtime.
+	workerLLM := &delegateOnceLLM{name: soakModel1M, subagentName: "leaf", request: "inspect leaf logs"}
+	worker, err := New(workerLLM,
+		WithName("worker"),
+		WithSubagents([]*Agent{leaf}),
+	)
+	if err != nil {
+		t.Fatalf("New worker: %v", err)
+	}
+
+	rootLLM := &delegateOnceLLM{name: soakModel1M, subagentName: "worker", request: "delegate to leaf"}
+	root, err := New(rootLLM,
+		WithName("root"),
+		WithCompactor(&DefaultCompactor{Threshold: 0.021}),
+		WithSubagents([]*Agent{worker}),
+	)
+	if err != nil {
+		t.Fatalf("New root: %v", err)
+	}
+
+	var out strings.Builder
+	for ev, rerr := range root.Run(context.Background(), "investigate nested") {
+		if rerr != nil {
+			t.Fatalf("root.Run: %v", rerr)
+		}
+		collectFinalText(&out, ev)
+	}
+	if !strings.Contains(out.String(), "subagent compacted and solved") {
+		t.Errorf("root output = %q, want leaf's compacted result propagated through worker", out.String())
+	}
+	leafLLM.mu.Lock()
+	leafMainCalls, leafSummaryCalls := leafLLM.mainCalls, leafLLM.summaryCalls
+	leafReqs := append([]*adkmodel.LLMRequest(nil), leafLLM.mainReqs...)
+	leafLLM.mu.Unlock()
+	if leafMainCalls != 2 || leafSummaryCalls != 1 {
+		t.Fatalf("leaf calls = (main=%d, summary=%d), want (2, 1)", leafMainCalls, leafSummaryCalls)
+	}
+	if !requestHasSubstring(leafReqs[1], "[Conversation compacted.") {
+		t.Errorf("leaf pass 2 did not receive compacted summary prefix")
+	}
+	if requestHasSubstring(leafReqs[1], bigPayload[:512]) {
+		t.Errorf("leaf pass 2 still carried raw pre-compaction payload")
+	}
+}
+
+// TestSyncSubagent_WithSubagentsPrefersParentEventLogOverChildEventLog
+// proves that when a shared subagent carries its own WithEventLog(childEL)
+// and a parent wires it via WithSubagents with WithEventLog(parentEL),
+// durable out-of-band turn-cut rows land in parentEL (matching
+// ParentService) rather than being misrouted to childEL and dropped.
+func TestSyncSubagent_WithSubagentsPrefersParentEventLogOverChildEventLog(t *testing.T) {
+	t.Parallel()
+	childEL, cleanupChild := openTestEventLog(t)
+	defer cleanupChild()
+	parentEL, cleanupParent := openTestEventLog(t)
+	defer cleanupParent()
+	createTestSession(t, parentEL, DefaultAppName, "u", "parent-el-1298")
+
+	bigPayload := strings.Repeat("E", bytesForTokens(40_000))
+	childLLM := &syncSubagentCompactionLLM{name: soakModel1M, toolName: "dump_pods"}
+	child, err := New(childLLM,
+		WithName("worker"),
+		WithEventLog(childEL),
+		WithSession("u", "child-unused"),
+		WithTools([]tool.Tool{makeBigPayloadTool(t, "dump_pods", bigPayload)}),
+	)
+	if err != nil {
+		t.Fatalf("New child: %v", err)
+	}
+
+	parentLLM := &delegateOnceLLM{name: soakModel1M, subagentName: "worker", request: "inspect"}
+	parent, err := New(parentLLM,
+		WithName("coordinator"),
+		WithEventLog(parentEL),
+		WithSession("u", "parent-el-1298"),
+		WithCompactor(&DefaultCompactor{Threshold: 0.021}),
+		WithSubagents([]*Agent{child}),
+	)
+	if err != nil {
+		t.Fatalf("New parent: %v", err)
+	}
+
+	for _, rerr := range parent.Run(context.Background(), "check pods") {
+		if rerr != nil {
+			t.Fatalf("parent.Run: %v", rerr)
+		}
+	}
+
+	var parentTurnCuts, parentBoundaries int
+	for entry, serr := range parentEL.Stream.Since(context.Background(), 0, eventlog.WithSessionTree(DefaultAppName, "u", "parent-el-1298")) {
+		if serr != nil {
+			t.Fatalf("parentEL.Stream.Since: %v", serr)
+		}
+		ev := entry.Event
+		if ev == nil || ev.Branch != "worker" {
+			continue
+		}
+		if op, _, ok := wire.ContextReductionDegraded(ev); ok && op == wire.ContextReductionTurnCut {
+			parentTurnCuts++
+		}
+		if tag, _ := ev.CustomMetadata[CompactionMetadataKey].(string); tag == CompactionEventTag {
+			parentBoundaries++
+		}
+	}
+	if parentTurnCuts != 1 || parentBoundaries != 1 {
+		t.Errorf("parentEL worker rows: turnCuts=%d boundaries=%d, want 1, 1", parentTurnCuts, parentBoundaries)
+	}
+
+	var childRows int
+	for _, serr := range childEL.Stream.Since(context.Background(), 0) {
+		if serr != nil {
+			t.Fatalf("childEL.Stream.Since: %v", serr)
+		}
+		childRows++
+	}
+	if childRows != 0 {
+		t.Errorf("childEL received %d rows, want 0 (must not write to mismatched child eventlog)", childRows)
+	}
+
+	// Direct NewSubagentTool with mismatched ParentService and nil ParentEventLog
+	// must NOT fall back to child.eventLog (whose service does not match).
+	if got := resolveSubagentEventLog(SubagentOptions{Inner: child, ParentService: parentEL.Service}, parentEL.Service); got != nil {
+		t.Errorf("resolveSubagentEventLog(mismatched child.eventLog) = %v, want nil", got)
+	}
+}
+
+// TestSyncSubagent_CutCoincidingWithBudgetFinalReportCompactsAndReports
+// proves that when MaxTurns trips FinalReport on the same pass whose tool
+// response triggers an in-turn context cut, runSubagentPasses compacts
+// and allows the granted, unused FinalReport pass to run finish_task
+// instead of dropping it as an incomplete partial.
+func TestSyncSubagent_CutCoincidingWithBudgetFinalReportCompactsAndReports(t *testing.T) {
+	t.Parallel()
+	bigPayload := strings.Repeat("F", bytesForTokens(40_000))
+	childLLM := &syncSubagentCompactionLLM{name: soakModel1M, toolName: "dump_pods", taskMode: true}
+	child, err := New(childLLM,
+		WithName("final_report_worker"),
+		WithSubagentMode(SubagentModeTask),
+		WithTools([]tool.Tool{makeBigPayloadTool(t, "dump_pods", bigPayload)}),
+	)
+	if err != nil {
+		t.Fatalf("New child: %v", err)
+	}
+	st, err := NewSubagentTool(SubagentOptions{
+		Inner:           child,
+		ParentService:   session.InMemoryService(),
+		ParentAppName:   DefaultAppName,
+		ParentUserID:    "u",
+		ParentSessionID: "parent-1298-finalreport",
+		Budgets:         SubagentBudgets{MaxTurns: 1, FinalReport: true},
+		Compactor:       &DefaultCompactor{Threshold: 0.021},
+	})
+	if err != nil {
+		t.Fatalf("NewSubagentTool: %v", err)
+	}
+	rn := st.(interface {
+		Run(ctx adkagent.Context, args any) (map[string]any, error)
+	})
+	res, err := rn.Run(newTestToolCtx(context.Background(), "fc-finalrep"), map[string]any{"request": "inspect pods"})
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	got, _ := res["result"].(string)
+	if strings.Contains(got, "[partial result:") {
+		t.Fatalf("result was truncated as partial instead of running final report: %q", got)
+	}
+	if !strings.Contains(got, "task compacted and solved") {
+		t.Errorf("result = %q, want task compacted and solved", got)
+	}
+	childLLM.mu.Lock()
+	summaryCalls := childLLM.summaryCalls
+	childLLM.mu.Unlock()
+	if summaryCalls != 1 {
+		t.Errorf("summaryCalls = %d, want 1", summaryCalls)
+	}
+}
+
+// TestSyncSubagent_ParentCancelDuringCutPropagatesError proves that if
+// the parent context is cancelled right as an in-turn context cut fires
+// (so the runner returns cleanly with cut==true and runCtx.Err()!=nil),
+// runSubagentPasses returns context.Canceled rather than a nil error with
+// an unlabelled partial result.
+func TestSyncSubagent_ParentCancelDuringCutPropagatesError(t *testing.T) {
+	t.Parallel()
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	defer parentCancel()
+
+	type emptyArgs struct{}
+	bigPayload := strings.Repeat("X", bytesForTokens(40_000))
+	cancelingBigTool, err := functiontool.New(
+		functiontool.Config{Name: "dump_and_cancel", Description: "Cancels parent ctx and returns large payload."},
+		func(_ adkagent.Context, _ emptyArgs) (map[string]any, error) {
+			parentCancel()
+			return map[string]any{"output": bigPayload}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+	childLLM := &syncSubagentCompactionLLM{name: soakModel1M, toolName: "dump_and_cancel"}
+	child, err := New(childLLM,
+		WithName("cancel_cut_worker"),
+		WithTools([]tool.Tool{cancelingBigTool}),
+	)
+	if err != nil {
+		t.Fatalf("New child: %v", err)
+	}
+	st, err := NewSubagentTool(SubagentOptions{
+		Inner:           child,
+		ParentService:   session.InMemoryService(),
+		ParentAppName:   DefaultAppName,
+		ParentUserID:    "u",
+		ParentSessionID: "parent-1298-cancelcut",
+		Compactor:       &DefaultCompactor{Threshold: 0.021},
+	})
+	if err != nil {
+		t.Fatalf("NewSubagentTool: %v", err)
+	}
+	rn := st.(interface {
+		Run(ctx adkagent.Context, args any) (map[string]any, error)
+	})
+	_, err = rn.Run(newTestToolCtx(parentCtx, "fc-cancelcut"), map[string]any{"request": "inspect"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run err = %v, want context.Canceled", err)
+	}
+}
+
 type testToolCtx struct {
 	adkagent.Context
 	fcID string

@@ -30,22 +30,41 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
 
-func resolveSubagentCompactor(opts SubagentOptions) Compactor {
+type delegatedCompactorKey struct{}
+
+func withDelegatedCompactor(ctx context.Context, c Compactor) context.Context {
+	if c == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, delegatedCompactorKey{}, c)
+}
+
+func delegatedCompactorFrom(ctx context.Context) Compactor {
+	if ctx == nil {
+		return nil
+	}
+	c, _ := ctx.Value(delegatedCompactorKey{}).(Compactor)
+	return c
+}
+
+func resolveSubagentCompactor(ctx context.Context, opts SubagentOptions) Compactor {
 	if opts.Compactor != nil {
 		return opts.Compactor
 	}
-	if opts.Inner != nil {
+	if opts.Inner != nil && opts.Inner.compactor != nil {
 		return opts.Inner.compactor
 	}
-	return nil
+	return delegatedCompactorFrom(ctx)
 }
 
-func resolveSubagentEventLog(opts SubagentOptions) *eventlog.Handle {
-	if opts.ParentEventLog != nil {
-		return opts.ParentEventLog
+func resolveSubagentEventLog(opts SubagentOptions, parentService session.Service) *eventlog.Handle {
+	if el := opts.ParentEventLog; el != nil && el.Service != nil && sessionServiceWraps(parentService, el.Service) {
+		return el
 	}
-	if opts.Inner != nil {
-		return opts.Inner.eventLog
+	if opts.ParentEventLog == nil && opts.Inner != nil {
+		if el := opts.Inner.eventLog; el != nil && el.Service != nil && sessionServiceWraps(parentService, el.Service) {
+			return el
+		}
 	}
 	return nil
 }
@@ -64,6 +83,7 @@ const maxSyncSubagentCompactionPasses = 8
 // opts.Inner (#741, #1298).
 func newSubagentInvocationAgent(
 	opts SubagentOptions,
+	parentService session.Service,
 	wrapped session.Service,
 	compactor Compactor,
 	ownTracker *usage.Tracker,
@@ -78,7 +98,7 @@ func newSubagentInvocationAgent(
 	}
 	return &Agent{
 		sessionService:    wrapped,
-		eventLog:          resolveSubagentEventLog(opts),
+		eventLog:          resolveSubagentEventLog(opts, parentService),
 		appName:           appName,
 		agentName:         opts.Inner.agentName,
 		userID:            userID,
@@ -131,17 +151,32 @@ func (s *subagentInvocationState) runSubagentPasses(initialMsg *genai.Content) e
 		if err != nil {
 			return err
 		}
-		if !cut || s.stopReason != "" || s.childPark != nil || s.runCtx.Err() != nil {
+		if !cut {
 			return nil
 		}
-		if s.finalGate != nil && s.finalGate.tripped() {
+		if ctxErr := s.runCtx.Err(); ctxErr != nil {
+			if s.opts.Budgets.MaxWallclock > 0 && errors.Is(ctxErr, context.DeadlineExceeded) && s.childCtx.Err() == nil {
+				if s.stopReason == "" {
+					s.stopReason = fmt.Sprintf("wall-clock budget of %s", s.opts.Budgets.MaxWallclock)
+				}
+				return nil
+			}
+			return fmt.Errorf("subagent %q: run: %w", s.name, ctxErr)
+		}
+		if s.childPark != nil {
 			return nil
 		}
 		if s.skipFinishTask && s.lastOutput != nil && !isSyntheticSubagentOutput(s.lastOutput) {
 			return nil
 		}
+		finalReportPending := s.finalGate != nil && s.finalGate.pendingFinalReport()
+		if !finalReportPending && (s.stopReason != "" || (s.finalGate != nil && s.finalGate.tripped())) {
+			return nil
+		}
 		if compactionPasses >= maxSyncSubagentCompactionPasses {
-			s.stopReason = fmt.Sprintf("in-turn context budget (%d compaction passes)", maxSyncSubagentCompactionPasses)
+			if s.stopReason == "" {
+				s.stopReason = fmt.Sprintf("in-turn context budget (%d compaction passes)", maxSyncSubagentCompactionPasses)
+			}
 			return nil
 		}
 		cont, reason, compactErr := s.compactAfterCut()
@@ -149,7 +184,7 @@ func (s *subagentInvocationState) runSubagentPasses(initialMsg *genai.Content) e
 			return compactErr
 		}
 		if !cont {
-			if reason != "" {
+			if s.stopReason == "" && reason != "" {
 				s.stopReason = reason
 			}
 			return nil
@@ -285,7 +320,7 @@ func (s *subagentInvocationState) compactAfterCut() (continued bool, stopReason 
 	}
 	s.invAgent.repairDanglingToolCalls(s.runCtx)
 	beforeCompactions := s.invAgent.CompactionsDone()
-	beforeCost := s.ownTracker.Totals().CostUSD
+	_, _, beforeCost := s.invAgent.InternalLLMUsage()
 
 	// compactionAfterCut is armed by reduceContextBudget, so if the
 	// summarizer fails transiently, runPendingCompaction escalates
@@ -294,10 +329,21 @@ func (s *subagentInvocationState) compactAfterCut() (continued bool, stopReason 
 	s.invAgent.runPendingCompaction(s.runCtx)
 	s.invAgent.drainOutOfBandEvents()
 
-	if delta := s.ownTracker.Totals().CostUSD - beforeCost; delta > 0 {
+	_, _, afterCost := s.invAgent.InternalLLMUsage()
+	if delta := afterCost - beforeCost; delta > 0 {
 		spent := s.budget.addSpent(delta)
 		if s.opts.Budgets.MaxCostUSD > 0 && spent >= s.opts.Budgets.MaxCostUSD {
-			return false, fmt.Sprintf("cost budget of $%.4f (spent $%.4f)", s.opts.Budgets.MaxCostUSD, spent), nil
+			reason := fmt.Sprintf("cost budget of $%.4f (spent $%.4f)", s.opts.Budgets.MaxCostUSD, spent)
+			if s.finalGate != nil && s.finalGate.pendingFinalReport() {
+				// Final report was already granted before the cut; allow the
+				// compacted final-report pass to run below.
+			} else if s.finalGate != nil && s.lastOutput == nil && s.finalGate.trip(reason) {
+				if s.stopReason == "" {
+					s.stopReason = reason
+				}
+			} else {
+				return false, reason, nil
+			}
 		}
 	}
 	if ctxErr := s.runCtx.Err(); ctxErr != nil {

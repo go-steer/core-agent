@@ -93,7 +93,7 @@ func logSites() []struct {
 			// something other than errNothingToTruncate — the one
 			// branch where both context-reduction strategies are down.
 			a := &Agent{sessionID: session}
-			a.fallBackToMechanicalCompaction(context.Background(), errors.New("summarizer down"))
+			a.fallBackToMechanicalCompaction(context.Background(), errors.New("summarizer down"), false)
 		},
 	}, {
 		name:    "auto-compaction failed",

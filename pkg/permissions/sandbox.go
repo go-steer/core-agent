@@ -166,10 +166,21 @@ func (s *Sandbox) ScopeChildren() bool {
 }
 
 // ScopeBashChildren reports whether the bash tool should start ctx's
-// commands scoped (Sandbox.ScopeChildren), reading the session's gate when
-// ctx carries one, as WrapBashCommand does.
-func (g *Gate) ScopeBashChildren(ctx context.Context) bool {
-	return g.resolveSessionGate(ctx).Sandbox().ScopeChildren()
+// commands scoped, reading the session's gate when ctx carries one, as
+// WrapBashCommand does. requested is what the tool's own configuration
+// asks for. Either source asking is enough, so a gate built without the
+// config's sandbox can't silently drop the request; a gate whose sandbox is
+// off (mode "off", --no-sandbox) turns it off. A nil gate defers to
+// requested.
+func (g *Gate) ScopeBashChildren(ctx context.Context, requested bool) bool {
+	sb := g.resolveSessionGate(ctx).Sandbox()
+	if sb == nil {
+		return requested
+	}
+	if !sb.Enabled() {
+		return false
+	}
+	return requested || sb.scopeChildren
 }
 
 // Sandbox returns the gate's active Sandbox configuration.

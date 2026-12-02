@@ -46,8 +46,9 @@ func TestBash_ScopeChildrenKeepsCommandsFromTheAgentsFds(t *testing.T) {
 	run := func(scope bool) string {
 		cfg := config.DefaultConfig()
 		cfg.Safety.EnsureSandbox().ScopeChildren = scope
-		// As a config-built gate is (permissions.FromConfig passes the config's sandbox).
-		gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo, Sandbox: cfg.Safety.SandboxConfig()})
+		// A gate built without the config's sandbox, as a host that builds
+		// its own gate may: the config's request still counts.
+		gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo})
 		res, err := bashFunc(gate, cfg)(adkagent.Context(nil), bashArgs{Command: reachParentFd})
 		if err != nil {
 			t.Fatal(err)
@@ -86,5 +87,16 @@ func TestBash_ScopeChildrenComesFromTheGate(t *testing.T) {
 	}
 	if got := run(config.SandboxConfig{ScopeChildren: true, Mode: config.SandboxModeOff}); got != "REACHED" {
 		t.Errorf("sandbox mode off: the command reported %q; want REACHED", got)
+	}
+	// The config's mode off wins over a gate that asks.
+	cfg := config.DefaultConfig()
+	cfg.Safety.EnsureSandbox().Mode = config.SandboxModeOff
+	gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo, Sandbox: config.SandboxConfig{ScopeChildren: true}})
+	res, err := bashFunc(gate, cfg)(adkagent.Context(nil), bashArgs{Command: reachParentFd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(res.Stdout); got != "REACHED" {
+		t.Errorf("config mode off with a scoping gate: the command reported %q; want REACHED", got)
 	}
 }

@@ -23,15 +23,24 @@ import (
 	"sync"
 
 	"github.com/go-steer/core-agent/v3/pkg/childenv"
+	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 )
 
-// scopeBashChildren reports whether a bash command starts scoped, as the
-// gate's sandbox says (safety.sandbox.scope_children; session overrides and
-// mode "off" included), the way the bash tool takes the sandbox's other
-// settings from the gate.
-func scopeBashChildren(ctx context.Context, gate *permissions.Gate) bool {
-	return gate != nil && gate.ScopeBashChildren(ctx)
+// scopeBashChildren reports whether a bash command starts scoped
+// (safety.sandbox.scope_children): when the tool's config or the gate's
+// sandbox asks for it, unless either one has sandboxing off. See
+// Gate.ScopeBashChildren.
+func scopeBashChildren(ctx context.Context, gate *permissions.Gate, cfg *config.Config) bool {
+	requested := false
+	if cfg != nil {
+		sb := cfg.Safety.SandboxConfig()
+		if sb.Mode == config.SandboxModeOff {
+			return false
+		}
+		requested = sb.ScopeChildren
+	}
+	return gate.ScopeBashChildren(ctx, requested)
 }
 
 // scopeUnsupportedOnce limits the "can't scope" warning to one per process.

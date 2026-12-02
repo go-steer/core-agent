@@ -148,10 +148,10 @@ func TestAScopedChildCannotReachItsParentsFds(t *testing.T) {
 			t.Errorf("a scoped child reported %s on its parent's fd", reach)
 		}
 	}
-	// The scope belonged to the starting thread alone: a child started
-	// afterwards without it is unscoped again.
+	// A child started unscoped afterwards can still reach the parent: the
+	// scoped start changed nothing about this process.
 	if got := probeParent(t, false); !strings.Contains(got, "OPENED") {
-		t.Errorf("after a scoped start, an unscoped child reported %q; the scope leaked into this process", got)
+		t.Errorf("after a scoped start, an unscoped child reported %q; the scoped start changed this process", got)
 	}
 }
 

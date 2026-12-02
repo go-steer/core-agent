@@ -43,10 +43,11 @@ func TestBash_ScopeChildrenKeepsCommandsFromTheAgentsFds(t *testing.T) {
 	} else if err == nil {
 		_ = probe.Wait()
 	}
-	gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo})
 	run := func(scope bool) string {
 		cfg := config.DefaultConfig()
 		cfg.Safety.EnsureSandbox().ScopeChildren = scope
+		// As a config-built gate is (permissions.FromConfig passes the config's sandbox).
+		gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo, Sandbox: cfg.Safety.SandboxConfig()})
 		res, err := bashFunc(gate, cfg)(adkagent.Context(nil), bashArgs{Command: reachParentFd})
 		if err != nil {
 			t.Fatal(err)
@@ -58,5 +59,32 @@ func TestBash_ScopeChildrenKeepsCommandsFromTheAgentsFds(t *testing.T) {
 	}
 	if got := run(true); got != "DENIED" {
 		t.Errorf("a scoped command reported %q; want DENIED", got)
+	}
+}
+
+// The bash tool takes scope_children from the gate's sandbox, the way it
+// takes the sandbox's other settings: a gate configured with it scopes
+// commands even when the tool's config doesn't set it, and sandbox mode
+// "off" turns it off.
+func TestBash_ScopeChildrenComesFromTheGate(t *testing.T) {
+	probe := exec.Command("/bin/true")
+	if err := childenv.StartScoped(probe); errors.Is(err, childenv.ErrScopeUnsupported) {
+		t.Skip("Landlock not available")
+	} else if err == nil {
+		_ = probe.Wait()
+	}
+	run := func(sb config.SandboxConfig) string {
+		gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo, Sandbox: sb})
+		res, err := bashFunc(gate, config.DefaultConfig())(adkagent.Context(nil), bashArgs{Command: reachParentFd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(res.Stdout)
+	}
+	if got := run(config.SandboxConfig{ScopeChildren: true}); got != "DENIED" {
+		t.Errorf("a gate with scope_children: the command reported %q; want DENIED", got)
+	}
+	if got := run(config.SandboxConfig{ScopeChildren: true, Mode: config.SandboxModeOff}); got != "REACHED" {
+		t.Errorf("sandbox mode off: the command reported %q; want REACHED", got)
 	}
 }

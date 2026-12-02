@@ -324,11 +324,14 @@ type SandboxConfig struct {
 	// other processes, so the agent's attach socket and listeners, other
 	// processes that run code for the command (a per-user service manager,
 	// git hooks and config, binaries on a writable PATH) and privileged
-	// daemons are outside it. On Landlock ABI 2 to 5 the
-	// command can't mount, so it doesn't combine with driver "bwrap" there.
-	// Off by default. On a system without Landlock ABI 2 (non-Linux,
-	// or a kernel before 5.19 or without Landlock enabled) commands run
-	// unscoped and the agent warns once.
+	// daemons are outside it. On Landlock ABI 2 to 5 the command can't
+	// mount, so it doesn't combine with a bwrap sandbox there (driver
+	// "bwrap", or mode "enforce" with driver "auto" selecting bwrap). It
+	// takes effect only while sandboxing is on: mode "off" (--no-sandbox)
+	// turns it off too. A host that builds its permissions.Gate itself sets
+	// it in permissions.Options.Sandbox. Off by default. On a system without
+	// Landlock ABI 2 (non-Linux, or a kernel before 5.19 or without Landlock
+	// enabled) commands run unscoped and the agent warns once.
 	ScopeChildren bool `json:"scope_children,omitempty"`
 }
 

@@ -71,7 +71,7 @@ func startAndWait(cmd *exec.Cmd, scope bool) error {
 	err := childenv.StartScoped(cmd)
 	if errors.Is(err, childenv.ErrScopeUnsupported) {
 		scopeUnsupportedOnce.Do(func() {
-			slog.Warn("core-agent: safety.sandbox.scope_children is set, but this system has no Landlock; bash commands run unscoped")
+			slog.Warn("core-agent: safety.sandbox.scope_children is set, but Landlock ABI 2+ isn't usable here (no Landlock, Landlock ABI 1, or blocked by seccomp); bash commands run unscoped")
 		})
 		return cmd.Run()
 	}

@@ -47,6 +47,22 @@ permissions:
 # dev/ci/presubmits/. The same scripts are what `dev/tools/ci` runs
 # locally, so a green local run is the same green run as remote CI.
 # Keep the wiring boring — logic lives in dev/tools/, not in YAML.
+#
+# The four required jobs are four parallel lanes, and the wall clock of a
+# PR is the slowest lane (docs/ci-parallelism-design.md). `test` used to
+# run everything slow one after another; the three checks that neither
+# need its outputs nor feed it now ride the lanes that had room:
+#
+#   test                  build, guards, unit tests, evals, examples,
+#                         terraform, release notes
+#   lint                  gofmt, golangci-lint, go vet
+#   go mod tidy is clean  go mod tidy, the offline GKE drill
+#   govulncheck           govulncheck, apidiff
+#
+# A check is placed by where there is time for it, not by the lane's
+# name: every lane is a required check, so a step gates the merge
+# wherever it runs, and a red lane names the failing step. Before adding
+# a slow step to `test`, look for a shorter lane.
 
 jobs:
   test:
@@ -55,10 +71,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # fetch-depth: 0 is needed both by `./.github/actions/classify-changes`
-          # (HEAD^1 on PR merge commits and `before` SHAs on pushes) and by
-          # `verify-apidiff` (nearest v[1-9]* release tag reachable from HEAD,
-          # #1368).
+          # fetch-depth: 0 is needed by `./.github/actions/classify-changes`
+          # (HEAD^1 on PR merge commits and `before` SHAs on pushes).
           fetch-depth: 0
       - name: Classify changes
         id: classify
@@ -71,7 +85,9 @@ jobs:
       - name: Action and base-image pins
         run: dev/ci/presubmits/verify-action-pins
       - uses: ./.github/actions/go-toolchain
-        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true' || steps.classify.outputs.breaking_fragment_changed == 'true'
+        # changelog_changed: the changelog invariant tests below need Go
+        # on a CHANGELOG.md-only PR.
+        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true'
         with:
           # setup-go@v5 caches ~/go/pkg/mod + ~/.cache/go-build using a
           # key derived from go.sum. Letting it own those paths avoids
@@ -84,9 +100,6 @@ jobs:
           terraform_wrapper: false
       - if: steps.classify.outputs.go_required != 'false'
         run: go mod download
-      - name: Vet
-        if: steps.classify.outputs.go_required != 'false'
-        run: dev/ci/presubmits/vet
       - name: Build
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/build
@@ -109,13 +122,6 @@ jobs:
       - name: Slim embed deps
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-slim-deps
-      # Promised packages in dev/api-surface.txt remain SemVer-compatible
-      # with the latest release tag (#1368, #1398). Also runs when
-      # CHANGELOG.md or changelog.d/*.breaking.md changes on non-Go PRs so
-      # **BREAKING:** acknowledgements stay validated (#1427, #1619).
-      - name: API compatibility (apidiff)
-        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true' || steps.classify.outputs.breaking_fragment_changed == 'true'
-        run: dev/ci/presubmits/verify-apidiff
       # Stability-promise sync (internal/testutil) and recipe overlay-pin
       # checks (examples/internal/recipecheck) parse CHANGELOG.md directly;
       # run them on CHANGELOG.md-only PRs too (full test-unit already covers
@@ -149,9 +155,6 @@ jobs:
       - name: Examples smoke
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/examples-smoke
-      - name: GKE drill (offline)
-        if: steps.classify.outputs.go_required != 'false'
-        run: dev/ci/presubmits/verify-gke-drill
       - name: Terraform
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-terraform
@@ -200,7 +203,7 @@ jobs:
       # fresh local run (same v2.12.1, same config) couldn't
       # reproduce — likely because the cached entries were computed
       # by a previous run whose bundled staticcheck version differed
-      # from the one a fresh `go install` resolves. Lint runs ~45s
+      # from the one a fresh `go install` resolves. Lint runs 3-4 minutes
       # without the cache; deterministic results are worth more than
       # the savings.
       - name: Format
@@ -209,6 +212,13 @@ jobs:
       - name: golangci-lint
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/lint-go
+      # `go vet ./...`, then again with -tags no_tui (#1227). Here rather
+      # than in `test`: it shares nothing with the test run, which
+      # recompiles everything under -race, and it was the second-longest
+      # thing `test` waited on.
+      - name: Vet
+        if: steps.classify.outputs.go_required != 'false'
+        run: dev/ci/presubmits/vet
       - name: Non-Go fast path
         if: steps.classify.outputs.go_required == 'false'
         run: echo "non-Go change — no Go to lint"
@@ -228,6 +238,15 @@ jobs:
       - name: Verify tidy
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-mod-tidy
+      # The offline GKE drill is five minutes of bash, jq and python3
+      # that mostly waits on its own timers. It uses no Go and nothing
+      # another step produces, so it runs in the lane that otherwise
+      # finishes in twenty seconds. It also wants a quiet machine: its
+      # cases assert on elapsed time, and its cleanup is a
+      # `pkill -f socket.socket`, so it is not run beside the Go tests.
+      - name: GKE drill (offline)
+        if: steps.classify.outputs.go_required != 'false'
+        run: dev/ci/presubmits/verify-gke-drill
       - name: Non-Go fast path
         if: steps.classify.outputs.go_required == 'false'
         run: echo "non-Go change — go.mod unaffected"
@@ -238,15 +257,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # fetch-depth: 0 is needed both by `./.github/actions/classify-changes`
+          # and by `verify-apidiff` (nearest v[1-9]* release tag reachable
+          # from HEAD, #1368).
           fetch-depth: 0
       - name: Classify changes
         id: classify
         uses: ./.github/actions/classify-changes
       - uses: ./.github/actions/go-toolchain
-        if: steps.classify.outputs.go_required != 'false'
+        # The changelog conditions: apidiff below needs Go on a non-Go PR
+        # that touches CHANGELOG.md or a changelog.d/*.breaking.md fragment.
+        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true' || steps.classify.outputs.breaking_fragment_changed == 'true'
       - name: Vuln scan
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-vuln
+      # Promised packages in dev/api-surface.txt remain SemVer-compatible
+      # with the latest release tag (#1368, #1398). Also runs when
+      # CHANGELOG.md or changelog.d/*.breaking.md changes on non-Go PRs so
+      # **BREAKING:** acknowledgements stay validated (#1427, #1619).
+      # Here rather than in `test`: it type-checks the release tag's tree
+      # and this one, and reads nothing the test run builds.
+      - name: API compatibility (apidiff)
+        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true' || steps.classify.outputs.breaking_fragment_changed == 'true'
+        run: dev/ci/presubmits/verify-apidiff
       - name: Non-Go fast path
         if: steps.classify.outputs.go_required == 'false'
         run: echo "non-Go change — no Go to scan"

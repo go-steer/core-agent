@@ -87,7 +87,10 @@ dev/
 2. Add it to the `STEPS` array in `dev/tools/ci`.
 3. Add a one-line delegator under `dev/ci/presubmits/<name>` that
    `exec`s the tool script.
-4. Reference the presubmit from `.github/workflows/ci.yml`.
+4. Reference the presubmit from `.github/workflows/ci.yml`. A check that
+   takes more than a few seconds and does not need another step's output
+   goes in the shortest of the four required jobs, not in `test` by
+   default (see [CI on PRs](#ci-on-prs)).
 
 That's it — the delegator pattern means the GitHub workflow never has
 to know what the check actually does.
@@ -266,9 +269,22 @@ each of the four required jobs (`test`, `lint`, `go mod tidy is clean`,
 the non-Go allowlist, and fails closed into the full Go pipeline on any
 Go-relevant, embedded, Go-tested, or unknown file (#1271). `test` still runs `verify-ci-routing` and `verify-action-pins` unconditionally,
 plus `verify-release-notes` whenever `changelog.d/` or `CHANGELOG.md` changes,
-`verify-apidiff` whenever `changelog.d/*.breaking.md` or `CHANGELOG.md`
-changes, and the changelog Go invariant tests (`./internal/testutil`,
+and the changelog Go invariant tests (`./internal/testutil`,
 `./examples/internal/recipecheck`) whenever `CHANGELOG.md` changes.
+`govulncheck` still runs `verify-apidiff` whenever
+`changelog.d/*.breaking.md` or `CHANGELOG.md` changes.
+
+Those four jobs run in parallel, so a PR waits for the slowest one. The
+checks are spread across them by how long they take, not by the job's name
+([`docs/ci-parallelism-design.md`](../docs/ci-parallelism-design.md)):
+
+| Required job | Runs |
+|---|---|
+| `test` | build, guards, unit tests, evals, examples smoke, terraform, release notes |
+| `lint` | gofmt, golangci-lint, `go vet` |
+| `go mod tidy is clean` | `go mod tidy`, the offline GKE drill |
+| `govulncheck` | govulncheck, apidiff |
+
 The other four required checks come from their own workflows and run on every
 PR.
 

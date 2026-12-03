@@ -61,10 +61,11 @@ type checkpointPayload struct {
 	// Absent from pre-v2.9 checkpoints, which decode to false — the
 	// safe direction, since it only permits an overwrite that the old
 	// code would have made unconditionally.
-	FinalTextSubstantive bool      `json:"final_text_substantive,omitempty"`
-	NextWakeAt           time.Time `json:"next_wake_at,omitempty"`
-	AwaitingApproval     bool      `json:"awaiting_approval,omitempty"`
-	Returned             bool      `json:"returned,omitempty"`
+	FinalTextSubstantive   bool      `json:"final_text_substantive,omitempty"`
+	NextWakeAt             time.Time `json:"next_wake_at,omitempty"`
+	AwaitingApproval       bool      `json:"awaiting_approval,omitempty"`
+	Returned               bool      `json:"returned,omitempty"`
+	ConsecutiveContextCuts int       `json:"consecutive_context_cuts,omitempty"`
 }
 
 // toMap projects the typed payload into the untyped map[string]any
@@ -92,6 +93,9 @@ func (p checkpointPayload) toMap() map[string]any {
 	}
 	if p.Returned {
 		m["returned"] = true
+	}
+	if p.ConsecutiveContextCuts > 0 {
+		m["consecutive_context_cuts"] = p.ConsecutiveContextCuts
 	}
 	return m
 }
@@ -148,19 +152,20 @@ func checkpointFromMap(m map[string]any) checkpointPayload {
 		return time.Time{}
 	}
 	return checkpointPayload{
-		Turn:                 getInt("turn"),
-		InputTokens:          getInt("input_tokens"),
-		OutputTokens:         getInt("output_tokens"),
-		CostUSD:              getFloat("cost_usd"),
-		Goal:                 getStr("goal"),
-		ContinuationPrompt:   getStr("continuation_prompt"),
-		StopReason:           getStr("stop_reason"),
-		DoneDetail:           getStr("done_detail"),
-		FinalText:            getStr("final_text"),
-		FinalTextSubstantive: getBool("final_text_substantive"),
-		NextWakeAt:           getTime("next_wake_at"),
-		AwaitingApproval:     getBool("awaiting_approval"),
-		Returned:             getBool("returned"),
+		Turn:                   getInt("turn"),
+		InputTokens:            getInt("input_tokens"),
+		OutputTokens:           getInt("output_tokens"),
+		CostUSD:                getFloat("cost_usd"),
+		Goal:                   getStr("goal"),
+		ContinuationPrompt:     getStr("continuation_prompt"),
+		StopReason:             getStr("stop_reason"),
+		DoneDetail:             getStr("done_detail"),
+		FinalText:              getStr("final_text"),
+		FinalTextSubstantive:   getBool("final_text_substantive"),
+		NextWakeAt:             getTime("next_wake_at"),
+		AwaitingApproval:       getBool("awaiting_approval"),
+		Returned:               getBool("returned"),
+		ConsecutiveContextCuts: getInt("consecutive_context_cuts"),
 	}
 }
 

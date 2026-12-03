@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	adkagent "google.golang.org/adk/v2/agent"
 	adkmodel "google.golang.org/adk/v2/model"
@@ -764,7 +765,95 @@ func TestAutonomous_ConsecutiveScheduledContextCutsStopBeforeMaxTurns(t *testing
 	if summaryCalls != maxConsecutiveContextCuts-1 {
 		t.Errorf("summaryCalls = %d, want %d", summaryCalls, maxConsecutiveContextCuts-1)
 	}
-	if wakes != maxConsecutiveContextCuts {
-		t.Errorf("scheduler wakes = %d, want %d", wakes, maxConsecutiveContextCuts)
+	if wakes != maxConsecutiveContextCuts-1 {
+		t.Errorf("scheduler wakes = %d, want %d (abort before sleeping on terminal cut)", wakes, maxConsecutiveContextCuts-1)
+	}
+}
+
+// TestAutonomous_DeferredResumptionsPreserveConsecutiveContextCuts proves
+// that consecutiveContextCuts persists across StopReasonDeferred checkpoints
+// and Resume boundaries so repeated cut+defer turns still abort cleanly at
+// maxConsecutiveContextCuts rather than resetting to zero on every Resume.
+func TestAutonomous_DeferredResumptionsPreserveConsecutiveContextCuts(t *testing.T) {
+	t.Parallel()
+	const modelID = "gemini-2.5-pro"
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+
+	type emptyArgs struct{}
+	bigPayload := strings.Repeat("D", 40_000*usage.BytesPerTokenEstimate)
+	bigTool, err := functiontool.New(
+		functiontool.Config{Name: "big_read", Description: "Returns oversized output."},
+		func(_ adkagent.Context, _ emptyArgs) (map[string]any, error) {
+			return map[string]any{"output": bigPayload}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	llm := &alwaysScheduleAndCutLLM{name: modelID, toolName: "big_read"}
+	newRun := func() (BuildFunc, ResumeBuildFunc, *usage.Tracker) {
+		tr := usage.NewTracker()
+		buildRes := func(extras []tool.Tool, sessionID string) (*agent.Agent, error) {
+			all := append([]tool.Tool{bigTool}, extras...)
+			return agent.New(llm,
+				agent.WithAppName("app"),
+				agent.WithSession("u-defer-cuts", sessionID),
+				agent.WithEventLog(h),
+				agent.WithMode(agent.ModeAutonomous),
+				agent.WithUsageTracker(tr),
+				agent.WithCompactor(&agent.DefaultCompactor{Threshold: 0.021}),
+				agent.WithTools(all),
+			)
+		}
+		build := func(extras []tool.Tool) (*agent.Agent, error) {
+			return buildRes(extras, "sess-defer-cuts")
+		}
+		return build, buildRes, tr
+	}
+
+	// Run 1: cut #1 -> StopReasonDeferred with consecutive_context_cuts=1.
+	build1, _, tr1 := newRun()
+	res1, err := Run(context.Background(), build1, "monitor oversized stream",
+		WithMaxTurns(20),
+		WithMaxDefer(50*time.Millisecond),
+		WithScheduler(coretools.ExitOnDeferScheduler()),
+		WithTracker(tr1, usage.Pricing{}),
+	)
+	if err != nil || res1.Reason != StopReasonDeferred {
+		t.Fatalf("Run 1 = (%+v, %v), want StopReasonDeferred", res1, err)
+	}
+
+	ref := SessionRef{Handle: h, AppName: "app", UserID: "u-defer-cuts", SessionID: "sess-defer-cuts"}
+
+	// Resume 1: cut #2 -> StopReasonDeferred with consecutive_context_cuts=2.
+	_, buildRes2, tr2 := newRun()
+	res2, err := Resume(context.Background(), buildRes2, ref,
+		WithMaxTurns(20),
+		WithMaxDefer(50*time.Millisecond),
+		WithScheduler(coretools.ExitOnDeferScheduler()),
+		WithTracker(tr2, usage.Pricing{}),
+	)
+	if err != nil || res2.Reason != StopReasonDeferred {
+		t.Fatalf("Resume 1 = (%+v, %v), want StopReasonDeferred", res2, err)
+	}
+
+	// Resume 2: cut #3 reaches maxConsecutiveContextCuts -> StopReasonRetryAborted.
+	_, buildRes3, tr3 := newRun()
+	res3, err := Resume(context.Background(), buildRes3, ref,
+		WithMaxTurns(20),
+		WithMaxDefer(50*time.Millisecond),
+		WithScheduler(coretools.ExitOnDeferScheduler()),
+		WithTracker(tr3, usage.Pricing{}),
+	)
+	if err == nil || res3.Reason != StopReasonRetryAborted {
+		t.Fatalf("Resume 2 = (%+v, %v), want StopReasonRetryAborted with error", res3, err)
+	}
+	if !strings.Contains(err.Error(), "consecutive turns cut by in-turn context budget") {
+		t.Errorf("Resume 2 err = %q, want consecutive turns cut message", err.Error())
+	}
+	if res3.Turns != maxConsecutiveContextCuts {
+		t.Errorf("Resume 2 Turns = %d, want %d", res3.Turns, maxConsecutiveContextCuts)
 	}
 }

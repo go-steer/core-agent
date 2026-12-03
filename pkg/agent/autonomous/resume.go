@@ -184,8 +184,9 @@ func Resume(ctx context.Context, build ResumeBuildFunc, ref SessionRef, opts ...
 		// that forgot the pre-crash FinalText came from a tool-using turn
 		// would let the first idle turn after the restart overwrite it,
 		// which is #731 with an extra step.
-		haveSubstantive: latest.FinalTextSubstantive,
-		lock:            lock,
+		haveSubstantive:        latest.FinalTextSubstantive,
+		consecutiveContextCuts: latest.ConsecutiveContextCuts,
+		lock:                   lock,
 	}
 	return loop.run()
 }

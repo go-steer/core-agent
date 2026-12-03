@@ -162,19 +162,20 @@ func (l *turnLoop) run() (RunResult, error) {
 		}
 
 		if turnRes.scheduleSignaled && l.cfg.scheduler != nil {
+			// Enforce the consecutive context-cut limit (and compactor
+			// presence) BEFORE waiting on or deferring to the scheduler so
+			// a run that is certain to abort neither sleeps out a wake
+			// interval nor defers past maxConsecutiveContextCuts across
+			// Resume boundaries (#1298).
+			if turnRes.contextBudgetCut && (!l.a.HasCompactor() || l.consecutiveContextCuts >= maxConsecutiveContextCuts) {
+				return l.finishWithError(StopReasonRetryAborted, l.contextCutStopError())
+			}
 			cont, err := l.handleSchedule(turnRes.scheduleEvent, &prompt)
 			if err != nil {
 				return l.result, err
 			}
 			if !cont {
 				break
-			}
-			// Enforce the consecutive context-cut limit (and compactor
-			// presence) before starting another turn after a scheduled
-			// wake, while keeping StopReasonDeferred above intact when the
-			// scheduler defers.
-			if turnRes.contextBudgetCut && (!l.a.HasCompactor() || l.consecutiveContextCuts >= maxConsecutiveContextCuts) {
-				return l.finishWithError(StopReasonRetryAborted, l.contextCutStopError())
 			}
 			continue
 		}
@@ -349,6 +350,7 @@ func (l *turnLoop) emitTurn(payload checkpointPayload) {
 	if l.cfg.disableCheckpoints || leaseLost(l.lock) {
 		return
 	}
+	payload.ConsecutiveContextCuts = l.consecutiveContextCuts
 	_ = emitCheckpoint(l.turnBaseCtx, l.a, payload)
 }
 
@@ -365,19 +367,20 @@ func (l *turnLoop) writeFinal(reason StopReason) {
 		contPrompt = l.deferredPrompt
 	}
 	emitFinalCheckpointDetached(l.ctx, l.a, checkpointPayload{
-		Turn:                 l.result.Turns,
-		InputTokens:          l.result.InputTokens,
-		OutputTokens:         l.result.OutputTokens,
-		CostUSD:              l.result.CostUSD,
-		Goal:                 l.goal,
-		ContinuationPrompt:   contPrompt,
-		StopReason:           string(reason),
-		DoneDetail:           l.result.DoneDetail,
-		FinalText:            l.result.FinalText,
-		FinalTextSubstantive: l.haveSubstantive,
-		NextWakeAt:           l.result.NextWakeAt,
-		AwaitingApproval:     l.result.AwaitingApproval,
-		Returned:             l.result.Returned,
+		Turn:                   l.result.Turns,
+		InputTokens:            l.result.InputTokens,
+		OutputTokens:           l.result.OutputTokens,
+		CostUSD:                l.result.CostUSD,
+		Goal:                   l.goal,
+		ContinuationPrompt:     contPrompt,
+		StopReason:             string(reason),
+		DoneDetail:             l.result.DoneDetail,
+		FinalText:              l.result.FinalText,
+		FinalTextSubstantive:   l.haveSubstantive,
+		NextWakeAt:             l.result.NextWakeAt,
+		AwaitingApproval:       l.result.AwaitingApproval,
+		Returned:               l.result.Returned,
+		ConsecutiveContextCuts: l.consecutiveContextCuts,
 	})
 }
 

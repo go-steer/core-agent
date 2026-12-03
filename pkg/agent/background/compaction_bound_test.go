@@ -341,8 +341,9 @@ func TestBackgroundSubagent_InheritsCompactionBoundsInTurnAndPreservesParentLast
 		if tag, _ := ev.CustomMetadata[agent.CompactionMetadataKey].(string); tag == agent.CompactionEventTag {
 			sawBoundary = true
 		}
-		if _, hasCheckpoint := ev.CustomMetadata["autonomous_checkpoint"]; hasCheckpoint {
-			t.Errorf("unexpected autonomous checkpoint row written on background subagent branch bg.cluster: %+v", ev.CustomMetadata)
+		if strings.HasPrefix(ev.ID, "checkpoint-") || strings.HasSuffix(ev.Author, "/autonomous") ||
+			ev.CustomMetadata["turn"] != nil || ev.CustomMetadata["stop_reason"] != nil {
+			t.Errorf("unexpected autonomous checkpoint row written on background subagent branch bg.cluster: id=%q author=%q meta=%+v", ev.ID, ev.Author, ev.CustomMetadata)
 		}
 		if kind, _ := ev.CustomMetadata["kind"].(string); kind == "paused" || kind == "resumed" {
 			t.Errorf("unexpected autonomous note row (%q) written on background subagent branch bg.cluster", kind)

@@ -346,7 +346,7 @@ func (l *turnLoop) finishWithError(reason StopReason, err error) (RunResult, err
 // emitTurn writes a per-turn or schedule checkpoint unless the session lease
 // has been lost.
 func (l *turnLoop) emitTurn(payload checkpointPayload) {
-	if leaseLost(l.lock) {
+	if l.cfg.disableCheckpoints || leaseLost(l.lock) {
 		return
 	}
 	_ = emitCheckpoint(l.turnBaseCtx, l.a, payload)
@@ -355,6 +355,9 @@ func (l *turnLoop) emitTurn(payload checkpointPayload) {
 // writeFinal is the unguarded detached final checkpoint write; emitFinal and
 // loseLease decide whether it may run.
 func (l *turnLoop) writeFinal(reason StopReason) {
+	if l.cfg.disableCheckpoints {
+		return
+	}
 	// Detached write: the final checkpoint is the crash-resume anchor and is
 	// emitted even when the loop exits because ctx was cancelled (#365).
 	contPrompt := l.cfg.continuationPrompt

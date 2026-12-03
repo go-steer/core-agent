@@ -96,12 +96,13 @@ type Handle struct {
 	runCtx    context.Context
 	runCancel context.CancelFunc
 
-	mu         sync.Mutex
-	status     AutonomousStatus
-	result     *RunResult
-	runErr     error
-	agent      *agent.Agent // captured once build() returns; used for Inject + emitNoteEvent
-	stopCalled atomic.Bool
+	mu                 sync.Mutex
+	status             AutonomousStatus
+	result             *RunResult
+	runErr             error
+	agent              *agent.Agent // captured once build() returns; used for Inject + emitNoteEvent
+	stopCalled         atomic.Bool
+	disableCheckpoints bool
 
 	// pauseCh is nil when running, a channel when paused. Resume
 	// closes it and nils out the field so the next Pause can
@@ -126,13 +127,20 @@ func Start(ctx context.Context, build BuildFunc, goal string, opts ...Option) (*
 	if build == nil {
 		return nil, errors.New("agent: Start: build is required")
 	}
+	cfg := defaultAutoConfig()
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	h := &Handle{
-		runCtx:    runCtx,
-		runCancel: cancel,
-		status:    AutonomousRunning,
-		done:      make(chan struct{}),
-		ready:     make(chan struct{}),
+		runCtx:             runCtx,
+		runCancel:          cancel,
+		status:             AutonomousRunning,
+		disableCheckpoints: cfg.disableCheckpoints,
+		done:               make(chan struct{}),
+		ready:              make(chan struct{}),
 	}
 
 	// Capture the constructed agent so Inject and emitNoteEvent can
@@ -239,7 +247,9 @@ func (h *Handle) Pause() error {
 		// blocking side too — beforeTurn holds the loop, Agent.Run holds
 		// anything else driving the same agent.
 		a.Pause(agent.PauseReasonOperatorPause)
-		_ = emitNoteEvent(h.runCtx, a, "paused", "autonomous run paused")
+		if !h.disableCheckpoints {
+			_ = emitNoteEvent(h.runCtx, a, "paused", "autonomous run paused")
+		}
 	}
 	return nil
 }
@@ -273,7 +283,9 @@ func (h *Handle) Resume() error {
 		// attach, this clears that hold too rather than leaving the loop
 		// stuck behind a second gate they can't see from here.
 		a.Resume()
-		_ = emitNoteEvent(h.runCtx, a, "resumed", "autonomous run resumed")
+		if !h.disableCheckpoints {
+			_ = emitNoteEvent(h.runCtx, a, "resumed", "autonomous run resumed")
+		}
 	}
 	return nil
 }

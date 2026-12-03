@@ -967,6 +967,7 @@ type autoConfig struct {
 	scheduleToolDescription string
 	scheduleToolMaxDefer    time.Duration
 	meterProvider           metric.MeterProvider
+	disableCheckpoints      bool
 }
 
 // Sensible defaults used when no With* options override them. MaxTurns
@@ -1285,6 +1286,16 @@ func WithScheduleToolDescription(desc string) Option {
 // takes effect when WithScheduler is also set.
 func WithScheduleToolMaxDefer(d time.Duration) Option {
 	return func(c *autoConfig) { c.scheduleToolMaxDefer = d }
+}
+
+// WithoutCheckpoints disables autonomous per-turn/final checkpoint and
+// pause/resume note event writes to the agent's eventlog. Used by
+// non-resumable child runners (such as pkg/agent/background) that attach an
+// eventlog solely so agent-level out-of-band rows (compaction boundaries,
+// context-budget cuts, turn errors) land durably without altering the
+// child session's transcript with autonomous resume metadata (#1298).
+func WithoutCheckpoints() Option {
+	return func(c *autoConfig) { c.disableCheckpoints = true }
 }
 
 // RetryPolicy decides what Run does when a turn errors.

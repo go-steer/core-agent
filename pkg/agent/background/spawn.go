@@ -463,10 +463,13 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		// finished RCA and was told it had hallucinated the tool. The
 		// two rules are ordered, not competing: a call returns a curated
 		// result, silence still ends the run.
-		opts := []autonomous.Option{autonomous.WithReturnTool(autonomous.ReturnToolConfig{
-			Aliases:     subagentReturnToolAliases,
-			Description: subagentDoneToolDescription,
-		})}
+		opts := []autonomous.Option{
+			autonomous.WithoutCheckpoints(),
+			autonomous.WithReturnTool(autonomous.ReturnToolConfig{
+				Aliases:     subagentReturnToolAliases,
+				Description: subagentDoneToolDescription,
+			}),
+		}
 		if bounded {
 			opts = append(opts, autonomous.WithStopOnNaturalEnd())
 		}
@@ -891,24 +894,22 @@ func (m *Manager) newSpawnAgentBuilder(parent *agent.Agent, subModel adkmodel.LL
 		}
 		all := buildSpawnTools(subagentMode, baseTools, extraTools, newReportAlertTool(m, name, handle.noteAlert))
 		opts := make([]agent.Option, 0, len(instrOpts)+18)
-		// Wire parent's eventlog BEFORE WithSessionService(wrappedSvc) and
-		// bind Service: wrappedSvc onto a shallow copy so durable out-of-band
-		// rows (context-reduction-degraded turn-cut, compaction failures,
-		// turn errors) always traverse custom forwarding SessionService
-		// wrappers and carry the subagent's Branch label (#1298).
-		if el := parent.EventLog(); el != nil {
-			bound := el
-			if el.Service != nil && wrappedSvc != nil {
-				bound = &eventlog.Handle{
-					Stream:    el.Stream,
-					Service:   wrappedSvc,
-					Guardrail: el.Guardrail,
-					Spend:     el.Spend,
-					Decisions: el.Decisions,
-					DB:        el.DB,
-				}
+		// Wire a minimal eventlog handle (Stream + wrappedSvc only, matching
+		// synchronous subagents in resolveSubagentEventLog) so durable
+		// out-of-band rows (context-reduction-degraded turn-cut, compaction
+		// failures, turn errors) traverse custom forwarding SessionService
+		// wrappers with the subagent's Branch label without attaching the
+		// parent's Guardrail/Spend/Decisions stores to ephemeral child
+		// sessions (#1298).
+		if el := parent.EventLog(); el != nil && el.Service != nil {
+			svc := el.Service
+			if wrappedSvc != nil {
+				svc = wrappedSvc
 			}
-			opts = append(opts, agent.WithEventLog(bound))
+			opts = append(opts, agent.WithEventLog(&eventlog.Handle{
+				Stream:  el.Stream,
+				Service: svc,
+			}))
 		}
 		opts = append(opts,
 			agent.WithAppName(parent.AppName()),

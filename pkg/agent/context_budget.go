@@ -206,8 +206,20 @@ func (a *Agent) enforceContextBudget(allowMeasuredOnly bool) {
 
 	// Arm 2: the in-turn cut ceiling — the lower of the compactor's
 	// trigger-derived bound (#1298) and ContextBudgetHardCeiling (#975).
+	//
+	// If the irreducible post-compaction baseline (system instruction +
+	// tool declarations + compact summary measured on the first turn
+	// after a compaction boundary) already meets or exceeds the
+	// compaction trigger, floor the trigger-derived ceiling at
+	// min(hardLimit, max(limit, baseline+trigger)) so a large static
+	// tool surface cannot wedge every tool-using turn into an immediate
+	// cut loop while preserving ContextBudgetHardCeiling as the hard wall.
 	limit, trigger := a.inTurnContextCeiling(size)
 	if trigger > 0 {
+		hardLimit := int(ContextBudgetHardCeiling * float64(size))
+		if baseline := a.tracker.ContextWindowBaseline(); baseline >= trigger && limit < hardLimit {
+			limit = min(hardLimit, max(limit, baseline+trigger))
+		}
 		if used < limit {
 			return
 		}

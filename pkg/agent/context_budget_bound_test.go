@@ -825,3 +825,73 @@ func TestCostPreflight_PostCompactionPricesUncachedAndRefusesOverMaxTurnUSD(t *t
 		t.Errorf("LLM calls = %d, want 0 (preflight must refuse before calling provider)", calls)
 	}
 }
+
+// TestInTurnBound_FixedOverheadAboveCeilingDoesNotCutLoopAfterCompaction
+// verifies that when irreducible request overhead (system prompt + large
+// MCP tool surface + compact summary) exceeds 2x trigger even immediately
+// after compaction, the in-turn ceiling floors at min(hardLimit,
+// baseline+trigger) so tool-using turns make forward progress instead of
+// cutting on every FunctionResponse while still bounding growth well below
+// the 0.95 hard ceiling.
+func TestInTurnBound_FixedOverheadAboveCeilingDoesNotCutLoopAfterCompaction(t *testing.T) {
+	t.Parallel()
+	window := usage.ContextWindowSizeFor(soakModel1M)
+	comp := &DefaultCompactor{Threshold: 0.021}
+	trig := comp.TriggerFor(soakModel1M, window)
+	nominalLimit := comp.InTurnCeilingFor(soakModel1M, window)
+	const fixedOverhead = 45_000
+	if fixedOverhead <= nominalLimit {
+		t.Fatalf("test setup error: fixedOverhead=%d must exceed nominalLimit=%d", fixedOverhead, nominalLimit)
+	}
+
+	a := budgetAgentInMemory(t, "s-1298-overhead", soakModel1M, fixedOverhead, comp)
+	plantEvent(t, a, genai.RoleUser, "investigate cluster")
+
+	// Turn 1 cuts once because pre-compaction fill exceeds nominalLimit.
+	emptyToolEv := session.NewEvent(context.Background(), "tool")
+	emptyToolEv.Content = &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{
+				Name:     "ping",
+				Response: map[string]any{},
+			},
+		}},
+	}
+	a.observeContextGrowth(emptyToolEv)
+	if !a.ContextBudgetCut() {
+		t.Fatalf("expected turn 1 cut before compaction baseline is known")
+	}
+
+	// Compaction runs between turns and resets fill.
+	a.clearContextBudgetCut()
+	if _, err := a.mechanicalCompact(context.Background()); err != nil {
+		t.Fatalf("mechanicalCompact: %v", err)
+	}
+
+	// Turn 2's first model call still measures fixedOverhead (irreducible
+	// system prompt + tool schemas).
+	a.tracker.Append(soakModel1M, fixedOverhead, 50, usage.Pricing{})
+	if got := a.tracker.ContextWindowBaseline(); got != fixedOverhead {
+		t.Fatalf("ContextWindowBaseline = %d, want %d", got, fixedOverhead)
+	}
+
+	// Empty and moderate tool responses within one trigger above baseline
+	// must NOT cut Turn 2.
+	a.observeContextGrowth(emptyToolEv)
+	if a.ContextBudgetCut() {
+		t.Fatalf("Turn 2 cut immediately on empty tool result despite post-compaction baseline %d", fixedOverhead)
+	}
+	a.observeContextGrowth(toolResultEvent("kubectl", bytesForTokens(trig.TriggerTokens/2)))
+	if a.ContextBudgetCut() {
+		t.Fatalf("Turn 2 cut at %d tokens, want headroom up to baseline+trigger (%d)",
+			fixedOverhead+trig.TriggerTokens/2, fixedOverhead+trig.TriggerTokens)
+	}
+
+	// Pushing growth past baseline + trigger (~67K, still far under 95% of 1M)
+	// must cut cleanly.
+	a.observeContextGrowth(toolResultEvent("kubectl", bytesForTokens(trig.TriggerTokens)))
+	if !a.ContextBudgetCut() {
+		t.Fatalf("expected Turn 2 cut once growth exceeded baseline+trigger (%d)", fixedOverhead+trig.TriggerTokens)
+	}
+}

@@ -172,13 +172,28 @@ func TestResetContextWindowFill_ClearsFillAndTailWithoutDroppingWindow(t *testin
 		t.Errorf("Totals().Turns after reset + side append = %d, want 2", turns)
 	}
 
-	// Next conversation AppendUsage restores measured fill tracking and
-	// clears the reset latch.
+	// Next conversation AppendUsage restores measured fill tracking,
+	// clears the reset latch, and records the post-compaction baseline.
+	if got := tr.ContextWindowBaseline(); got != 0 {
+		t.Errorf("ContextWindowBaseline while reset = %d, want 0", got)
+	}
 	tr.Append("gemini-2.5-pro", 1_500, 40, usage.Pricing{})
 	if tr.ContextWindowFillReset() {
 		t.Errorf("ContextWindowFillReset after post-reset Append = true, want false")
 	}
 	if used, estimated := tr.ContextWindowUsedEstimated(); used != 1_500 || estimated {
 		t.Errorf("ContextWindowUsedEstimated after post-reset Append = (%d, %v), want (1500, false)", used, estimated)
+	}
+	if got := tr.ContextWindowBaseline(); got != 1_500 {
+		t.Errorf("ContextWindowBaseline after post-reset Append = %d, want 1500", got)
+	}
+	// Subsequent conversation turns in the same window keep the baseline unchanged.
+	tr.Append("gemini-2.5-pro", 4_000, 50, usage.Pricing{})
+	if got := tr.ContextWindowBaseline(); got != 1_500 {
+		t.Errorf("ContextWindowBaseline after second post-reset Append = %d, want 1500", got)
+	}
+	tr.ResetContextWindowFill()
+	if got := tr.ContextWindowBaseline(); got != 0 {
+		t.Errorf("ContextWindowBaseline after second reset = %d, want 0", got)
 	}
 }

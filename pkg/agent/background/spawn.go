@@ -33,6 +33,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/approval"
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/config"
+	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 	"github.com/go-steer/core-agent/v3/pkg/memory"
 	"github.com/go-steer/core-agent/v3/pkg/models"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
@@ -890,12 +891,24 @@ func (m *Manager) newSpawnAgentBuilder(parent *agent.Agent, subModel adkmodel.LL
 		}
 		all := buildSpawnTools(subagentMode, baseTools, extraTools, newReportAlertTool(m, name, handle.noteAlert))
 		opts := make([]agent.Option, 0, len(instrOpts)+18)
-		// Wire parent's eventlog BEFORE WithSessionService(wrappedSvc) so
-		// durable out-of-band rows (context-reduction-degraded turn-cut,
-		// compaction failures, turn errors) land in the child's durable
-		// session with the subagent's Branch label (#1298).
+		// Wire parent's eventlog BEFORE WithSessionService(wrappedSvc) and
+		// bind Service: wrappedSvc onto a shallow copy so durable out-of-band
+		// rows (context-reduction-degraded turn-cut, compaction failures,
+		// turn errors) always traverse custom forwarding SessionService
+		// wrappers and carry the subagent's Branch label (#1298).
 		if el := parent.EventLog(); el != nil {
-			opts = append(opts, agent.WithEventLog(el))
+			bound := el
+			if el.Service != nil && wrappedSvc != nil {
+				bound = &eventlog.Handle{
+					Stream:    el.Stream,
+					Service:   wrappedSvc,
+					Guardrail: el.Guardrail,
+					Spend:     el.Spend,
+					Decisions: el.Decisions,
+					DB:        el.DB,
+				}
+			}
+			opts = append(opts, agent.WithEventLog(bound))
 		}
 		opts = append(opts,
 			agent.WithAppName(parent.AppName()),

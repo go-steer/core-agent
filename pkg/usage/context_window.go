@@ -162,7 +162,26 @@ func (t *Tracker) ResetContextWindowFill() {
 	t.mu.Lock()
 	t.pendingContextBytes = 0
 	t.contextFillReset = true
+	t.contextBaseline = 0
 	t.mu.Unlock()
+}
+
+// ContextWindowBaseline returns the measured InputTokens of the first
+// conversation turn after the most recent ResetContextWindowFill (#1298),
+// representing the irreducible post-compaction prompt baseline (system
+// instruction + tool declarations + compact summary). Returns 0 when no
+// compaction boundary has run yet or before the first post-compaction
+// turn commits.
+func (t *Tracker) ContextWindowBaseline() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.contextFillReset {
+		return 0
+	}
+	return t.contextBaseline
 }
 
 // ContextWindowFillReset reports whether ResetContextWindowFill has

@@ -27,6 +27,7 @@ import (
 	"github.com/glebarez/sqlite"
 	adkagent "google.golang.org/adk/v2/agent"
 	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/genai"
@@ -426,5 +427,149 @@ func TestBackgroundManager_WithCompactorOverridesParentCompactor(t *testing.T) {
 	childLLM.mu.Unlock()
 	if summaryCalls != 1 {
 		t.Errorf("summaryCalls = %d, want 1 via manager WithCompactor", summaryCalls)
+	}
+}
+
+// opaqueForwardingService wraps a session.Service without exposing Unwrap(),
+// simulating a custom middleware service registered via WithSessionService
+// alongside WithEventLog.
+type opaqueForwardingService struct {
+	inner    session.Service
+	mu       sync.Mutex
+	appended []*session.Event
+}
+
+func (s *opaqueForwardingService) Create(ctx context.Context, req *session.CreateRequest) (*session.CreateResponse, error) {
+	return s.inner.Create(ctx, req)
+}
+
+func (s *opaqueForwardingService) Get(ctx context.Context, req *session.GetRequest) (*session.GetResponse, error) {
+	return s.inner.Get(ctx, req)
+}
+
+func (s *opaqueForwardingService) List(ctx context.Context, req *session.ListRequest) (*session.ListResponse, error) {
+	return s.inner.List(ctx, req)
+}
+
+func (s *opaqueForwardingService) Delete(ctx context.Context, req *session.DeleteRequest) error {
+	return s.inner.Delete(ctx, req)
+}
+
+func (s *opaqueForwardingService) AppendEvent(ctx context.Context, sess session.Session, ev *session.Event) error {
+	if ev != nil {
+		s.mu.Lock()
+		s.appended = append(s.appended, ev)
+		s.mu.Unlock()
+	}
+	return s.inner.AppendEvent(ctx, sess, ev)
+}
+
+func TestBackgroundSubagent_CustomForwardingSessionServicePreservesTurnCutRows(t *testing.T) {
+	t.Parallel()
+	const subModel = "gemini-2.5-pro"
+
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "bg-fwd-1298.db")
+	el, err := eventlog.Open(ctx, sqlite.Open(dbPath))
+	if err != nil {
+		t.Fatalf("eventlog.Open: %v", err)
+	}
+	defer func() { _ = el.Close() }()
+
+	fwd := &opaqueForwardingService{inner: el.Service}
+	if _, err := fwd.Create(ctx, &session.CreateRequest{
+		AppName:   agent.DefaultAppName,
+		UserID:    "u-fwd",
+		SessionID: "parent-fwd-1298",
+	}); err != nil {
+		t.Fatalf("Create parent session: %v", err)
+	}
+
+	type emptyArgs struct{}
+	bigPayload := strings.Repeat("F", 40_000*usage.BytesPerTokenEstimate)
+	dumpTool, err := functiontool.New(
+		functiontool.Config{Name: "cluster_dump", Description: "Returns large cluster telemetry."},
+		func(_ adkagent.Context, _ emptyArgs) (map[string]any, error) {
+			return map[string]any{"output": bigPayload}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	childLLM := &bgCompactionLLM{name: subModel, toolName: "cluster_dump"}
+	prov := &recordingProvider{llm: childLLM}
+	gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo})
+	mgr, err := NewManager(
+		WithProvider(prov, subModel),
+		WithGate(gate),
+		WithCatalog([]tool.Tool{dumpTool}),
+		WithAllowAdhoc(true),
+		WithDefaultBudgets(Budgets{MaxTurns: 5, MaxWallclock: 30 * time.Second}),
+	)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := agent.New(&scriptedBGLLM{},
+		agent.WithName("coordinator"),
+		agent.WithEventLog(el),
+		agent.WithSessionService(fwd),
+		agent.WithSession("u-fwd", "parent-fwd-1298"),
+		agent.WithCompactor(&agent.DefaultCompactor{Threshold: 0.021}),
+		agent.WithGate(gate),
+		agent.WithBackgroundManager(mgr),
+	); err != nil {
+		t.Fatalf("agent.New(parent): %v", err)
+	}
+
+	h, err := mgr.Spawn(ctx, "", Spec{
+		Name:         "fwd-cluster",
+		SystemPrompt: "Inspect the cluster.",
+		Goal:         "inspect cluster health",
+		Tools:        []string{"cluster_dump"},
+		Mode:         ModeBounded,
+	})
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+	select {
+	case <-h.Done():
+	case <-time.After(15 * time.Second):
+		t.Fatal("background subagent timed out")
+	}
+	if h.Status() != StatusCompleted {
+		t.Fatalf("Status = %s (err=%v), want completed", h.Status(), h.Err())
+	}
+
+	// Verify the out-of-band turn-cut row traversed fwd AND carried Branch == "bg.fwd-cluster".
+	var sawViaFwd bool
+	fwd.mu.Lock()
+	for _, ev := range fwd.appended {
+		if ev != nil && ev.Branch == "bg.fwd-cluster" {
+			if op, _, ok := wire.ContextReductionDegraded(ev); ok && op == wire.ContextReductionTurnCut {
+				sawViaFwd = true
+			}
+		}
+	}
+	fwd.mu.Unlock()
+	if !sawViaFwd {
+		t.Errorf("custom forwarding SessionService did not receive turn-cut row with Branch=bg.fwd-cluster")
+	}
+
+	var sawInStream bool
+	for entry, serr := range el.Stream.Since(ctx, 0, eventlog.WithSessionTree(agent.DefaultAppName, "u-fwd", "parent-fwd-1298")) {
+		if serr != nil {
+			t.Fatalf("Stream.Since: %v", serr)
+		}
+		if entry.Event != nil && entry.Event.Branch == "bg.fwd-cluster" {
+			if op, _, ok := wire.ContextReductionDegraded(entry.Event); ok && op == wire.ContextReductionTurnCut {
+				sawInStream = true
+			}
+		}
+	}
+	if !sawInStream {
+		t.Errorf("eventlog stream missing turn-cut row on branch bg.fwd-cluster")
 	}
 }

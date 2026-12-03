@@ -14,7 +14,8 @@ doc; CIP-2 to CIP-4 are unbuilt). This is the design of record for how
   (90 s).
 - **CIP-1 moves those three into the idle jobs.** No check is removed, no
   check name changes, branch protection is untouched. Predicted wall clock:
-  about 7.5 minutes, down from 16.
+  about 7.5 minutes, down from 16. The first run with the change took
+  6 minutes 20 seconds.
 - **Getting below that needs one of two things**, each with a cost: sharding
   `go test` (needs a maintainer to change the required check names, CIP-4)
   or a build cache that holds what the jobs compile (needs measuring first,
@@ -90,12 +91,21 @@ Move each of the three independent steps to a lane with room. Nothing else
 about them changes: same presubmit script, same `if:` condition, same
 classifier outputs.
 
-| Lane | Before | After | Predicted |
-|---|---|---|---|
-| `test` | everything below | build, guards, unit tests, evals, examples, terraform, release notes | 405–470 s |
-| `lint` | gofmt, golangci-lint | + `go vet` | about 400 s (302–433 s) |
-| `go mod tidy is clean` | `go mod tidy` | + offline GKE drill | 340 s |
-| `govulncheck` | govulncheck | + apidiff | 160 s |
+| Lane | Before | After | Predicted | First run |
+|---|---|---|---|---|
+| `test` | everything below | build, guards, unit tests, evals, examples, terraform, release notes | 405–470 s | 376 s |
+| `lint` | gofmt, golangci-lint | + `go vet` | about 400 s (302–433 s) | 257 s |
+| `go mod tidy is clean` | `go mod tidy` | + offline GKE drill | 340 s | 341 s |
+| `govulncheck` | govulncheck | + apidiff | 160 s | 173 s |
+
+"First run" is run 47169280407, the pull request that made this change:
+6 minutes 20 seconds from start to the last lane, against 14 to 17 minutes
+for the five runs above. It is one run. Two of its numbers moved further
+than predicted, and one run does not say whether they stay there:
+
+- **Vet took 36 s after `golangci-lint`, not 147 s.**
+- **Build took 91 s without vet ahead of it, up from 25 s**, and Test took
+  236 s, under the 268–348 s of the earlier runs.
 
 - **Why vet goes to `lint`.** It is a static check, and that lane is where
   a reader looks for one. The prediction is the two steps' times added run
@@ -167,9 +177,13 @@ itself:
 - **So a maintainer changes branch protection** in the same window as the
   workflow change, and `REQUIRED_CHECKS` in `verify-ci-routing` grows to
   match.
-- **The coverage floor needs one merged profile.** Each shard uploads its
-  `coverage.out`; one job merges them and applies the 67.0% floor. That job
-  is itself a required check.
+- **The coverage floor has nowhere to run under #1271.** The floor is on
+  the total, so some job has to wait for every shard's `coverage.out` and
+  merge them. Waiting on shards means `needs:`, and a required job may not
+  have one. Either that rule gets a reviewed exception for a merge job that
+  fails closed when a shard is missing, or the floor stops gating PRs and is
+  enforced on pushes to `main`. Both are amendments to a settled decision,
+  not implementation details.
 
 Do this only if CIP-3 leaves `test` over 5 minutes.
 
@@ -196,8 +210,9 @@ Do this only if CIP-3 leaves `test` over 5 minutes.
 
 ## Decisions needed
 
-1. **CIP-4 needs a maintainer** to edit branch protection. Decide after
-   CIP-3's measurement whether it is worth a change to the required checks.
+1. **CIP-4 needs a maintainer** to edit branch protection, and a decision
+   on where the coverage floor runs, which amends #1271 either way. Decide
+   after CIP-3's measurement whether sharding is worth both.
 2. **Lane names.** If a `go mod tidy is clean` check that also runs the drill
    reads as too confusing, the fix is the same branch-protection change:
    rename the four lanes to neutral names in one pass with CIP-4.

@@ -123,8 +123,8 @@ is_non_go_path() {
     # CHANGELOG.md, CONTRIBUTING.md, CODE_OF_CONDUCT.md). CHANGELOG.md and
     # changelog.d/ are additionally flagged via changelog_changed,
     # release_notes_changed, and breaking_fragment_changed so `test` still
-    # runs verify-release-notes, verify-apidiff, and CHANGELOG.md Go invariant
-    # tests on non-Go PRs (#1619).
+    # runs verify-release-notes and the CHANGELOG.md Go invariant tests, and
+    # `govulncheck` still runs verify-apidiff, on non-Go PRs (#1619).
     *.md)
       return 0
       ;;

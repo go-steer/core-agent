@@ -49,6 +49,7 @@ type Sandbox struct {
 	writablePaths    []string
 	containerImage   string
 	containerRuntime string
+	scopeChildren    bool
 
 	lookPath   func(string) (string, error)
 	probeBwrap func(string) bool
@@ -106,6 +107,7 @@ func newSandbox(cfg config.SandboxConfig) *Sandbox {
 		writablePaths:    writable,
 		containerImage:   strings.TrimSpace(cfg.ContainerImage),
 		containerRuntime: strings.TrimSpace(cfg.ContainerRuntime),
+		scopeChildren:    cfg.ScopeChildren,
 		lookPath:         exec.LookPath,
 		probeBwrap:       defaultProbeBwrap,
 		goos:             runtime.GOOS,
@@ -154,6 +156,31 @@ func (s *Sandbox) Network() string {
 		return config.SandboxNetworkAllow
 	}
 	return s.network
+}
+
+// ScopeChildren reports whether bash commands start in a Landlock domain of
+// their own (safety.sandbox.scope_children). It is false when sandboxing is
+// off (mode "off", --no-sandbox), like the sandbox's other checks.
+func (s *Sandbox) ScopeChildren() bool {
+	return s.Enabled() && s.scopeChildren
+}
+
+// ScopeBashChildren reports whether the bash tool should start ctx's
+// commands scoped, reading the session's gate when ctx carries one, as
+// WrapBashCommand does. requested is what the tool's own configuration
+// asks for. Either source asking is enough, so a gate built without the
+// config's sandbox can't silently drop the request; a gate whose sandbox is
+// off (mode "off", --no-sandbox) turns it off. A nil gate defers to
+// requested.
+func (g *Gate) ScopeBashChildren(ctx context.Context, requested bool) bool {
+	sb := g.resolveSessionGate(ctx).Sandbox()
+	if sb == nil {
+		return requested
+	}
+	if !sb.Enabled() {
+		return false
+	}
+	return requested || sb.scopeChildren
 }
 
 // Sandbox returns the gate's active Sandbox configuration.

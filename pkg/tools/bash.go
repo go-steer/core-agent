@@ -200,7 +200,7 @@ func bashFunc(gate *permissions.Gate, cfg *config.Config) functiontool.Func[bash
 		cmd.Stderr = &stderr
 		group := startInOwnGroup(cmd)
 
-		runErr := cmd.Run()
+		runErr := runToolChild(cmd, scopeBashChildren(parent, gate, cfg))
 		if execCtx.Err() != nil {
 			group.finishCancel()
 		}

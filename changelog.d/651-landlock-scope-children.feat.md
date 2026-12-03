@@ -1,0 +1,1 @@
+- **`safety.sandbox.scope_children` runs each bash command in its own Landlock domain.** It can't ptrace the agent, read its `/proc/<pid>` mem, environ or fd links; sockets and other processes aren't restricted. Off by default. ([#651](https://github.com/go-steer/core-agent/issues/651))

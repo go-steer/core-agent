@@ -2028,6 +2028,9 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 	// hand it — see turnspan.go), and the injects this turn is
 	// answering are attached to it as span links. Closed in the
 	// cleanup hook below. No-op cost when tracing is off.
+	if a.watchdog != nil {
+		runCtx = withParentProgressHook(runCtx, a.rebaselineWatchdogSpend)
+	}
 	runCtx, endTurnSpan := startTurnSpan(runCtx, a.sessionID, a.agentName, drained)
 	cancelGen := a.setCancelInFlight(cancel)
 	inner := a.runner.Run(runCtx, a.userID, a.sessionID, msg, adkagent.RunConfig{
@@ -2106,6 +2109,12 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 				// Tool *outcomes* (#639), for signals that read them.
 				// Same event, same dedup set, separate key space.
 				observed = a.observeToolResultsForWatchdog(ev, watchdogSeen) || observed
+				// Billed spend + model turns (#713), for progress-based cost
+				// alerting and turn enforcement. Skip partial streaming text
+				// chunks so tracker.Totals() is not walked per token delta.
+				if !ev.Partial {
+					observed = a.observeSpendForWatchdog() || observed
+				}
 				// What the model SAID (#655), for the signal that
 				// measures its absence. Deliberately NOT folded into
 				// `observed`: assistant text can only clear a run,

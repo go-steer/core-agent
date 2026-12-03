@@ -28,6 +28,7 @@ follow their own convention — see "REST response fixtures" below.
 | `guardrail-trip-boundary-v1.13.0.json` | `guardrail-trip` — a guardrail halted the session; the boundary variant, which pins `halted_turn: false` | 1.13.0 |
 | `guardrail-trip-cut-v1.19.0.json` | `guardrail-trip` — a per-turn cut, with the `event_id` naming its durable `guardrail-turn-trip` row (#1258) | 1.19.0 |
 | `turn-error-v1.19.0.json` | `turn-error` — with the `event_id` naming its durable `turn-error` row (#1258) | 1.19.0 |
+| `watchdog-alert-v1.21.0.json` | `watchdog-alert` — non-terminal watchdog alert; Warn variant pins omitted `scope` and `cleared` (#713) | 1.21.0 |
 
 `wake` is an *edge*, not a state: there is no matching "unwake" and
 nothing to reconcile on reconnect. The payload is only `at` because no

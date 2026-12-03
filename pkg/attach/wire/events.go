@@ -62,6 +62,13 @@ const (
 	// or out of the session's history.
 	EventGuardrailTrip = "guardrail-trip"
 
+	// EventWatchdogAlert (v1.21.0, #713) reports a behavioral or
+	// progress-based watchdog alert (Warn or Critical) as a structured
+	// non-terminal operator event on the SSE stream so attached clients
+	// and headless subscribers see early cost-rate and loop warnings
+	// well before a session ceiling or halt.
+	EventWatchdogAlert = "watchdog-alert"
+
 	// EventAgent is the legacy event type carrying ADK session.Event
 	// payloads (stream-chunk / tool-call / tool-result are all
 	// multiplexed onto this one event today). Kept for back-compat
@@ -474,4 +481,28 @@ type GuardrailTrip struct {
 	// once by a client that received both. Omitted when the session has
 	// no eventlog.
 	EventID string `json:"event_id,omitempty"`
+}
+
+// WatchdogAlert (v1.21.0, #713) is the payload of EventWatchdogAlert.
+// Non-terminal: emitted whenever the behavioral watchdog drains an alert
+// (Warn or Critical) so operators watching the SSE stream receive early
+// cost-rate and near-duplicate warnings before any halt or ceiling.
+type WatchdogAlert struct {
+	// Signal is the stable watchdog signal ID (e.g.
+	// "spend-without-progress", "near-duplicate-tool-call").
+	Signal string `json:"signal"`
+
+	// Severity is "warn" or "critical".
+	Severity string `json:"severity"`
+
+	// Scope is "turn" or "session" on critical alerts; omitted on warn
+	// alerts (a warn stops nothing).
+	Scope string `json:"scope,omitempty"`
+
+	// Reason is the operator-facing explanation from watchdog.Alert.
+	Reason string `json:"reason"`
+
+	// Cleared is true when a ClearsOnText alert (such as
+	// tools-without-text) was superseded by assistant text before drain.
+	Cleared bool `json:"cleared,omitempty"`
 }

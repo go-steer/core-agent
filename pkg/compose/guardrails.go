@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -107,6 +108,10 @@ type GuardrailInputs struct {
 	// mode, an unset approval_timeout defaults to
 	// DefaultUnattendedApprovalTimeout (#1364).
 	HasPromptSurface bool
+
+	// ProgressGuard is safety.progress_guard; nil == built-in defaults
+	// ($0.50 Warn across >= 8 turns, hard max_cost_usd disabled; #713).
+	ProgressGuard *config.ProgressGuardConfig
 }
 
 // GuardrailResolution is the decided posture plus, for each knob, the
@@ -127,6 +132,53 @@ type GuardrailResolution struct {
 	// wait indefinitely.
 	ApprovalTimeout       time.Duration
 	ApprovalTimeoutSource string
+
+	// ProgressGuardConfigured reports whether safety.progress_guard was
+	// explicitly supplied and resolved into the fields below (#713).
+	ProgressGuardConfigured bool
+	ProgressWarnCostUSD     float64
+	ProgressMaxCostUSD      float64
+	ProgressMinTurns        int
+}
+
+// ResolveProgressGuard turns an optional config.ProgressGuardConfig into
+// concrete SpendWithoutProgressSignal thresholds (#713). When pg is nil,
+// returns the built-in defaults (DefaultNoProgressWarnCostUSD, 0,
+// DefaultNoProgressMinTurns). When max_cost_usd is set below the default
+// warn threshold and warn_cost_usd is omitted, warn defaults to max/2 so
+// the early warning still fires before the hard cut.
+func ResolveProgressGuard(pg *config.ProgressGuardConfig) (warnUSD, maxUSD float64, minTurns int, err error) {
+	warnUSD = watchdog.DefaultNoProgressWarnCostUSD
+	minTurns = watchdog.DefaultNoProgressMinTurns
+	if pg == nil {
+		return warnUSD, 0, minTurns, nil
+	}
+	if pg.MaxCostUSD != nil {
+		v := *pg.MaxCostUSD
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return 0, 0, 0, fmt.Errorf("invalid safety.progress_guard.max_cost_usd=%v (must be finite >= 0)", v)
+		}
+		maxUSD = v
+	}
+	if pg.WarnCostUSD != nil {
+		v := *pg.WarnCostUSD
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return 0, 0, 0, fmt.Errorf("invalid safety.progress_guard.warn_cost_usd=%v (must be finite >= 0)", v)
+		}
+		warnUSD = v
+	} else if maxUSD > 0 && warnUSD >= maxUSD {
+		warnUSD = maxUSD / 2
+	}
+	if pg.MinTurns != nil {
+		if *pg.MinTurns < 0 {
+			return 0, 0, 0, fmt.Errorf("invalid safety.progress_guard.min_turns=%d (must be >= 0)", *pg.MinTurns)
+		}
+		minTurns = *pg.MinTurns
+	}
+	if pg.WarnCostUSD != nil && warnUSD > 0 && maxUSD > 0 && warnUSD >= maxUSD {
+		return 0, 0, 0, fmt.Errorf("invalid safety.progress_guard: warn_cost_usd ($%.4f) must be less than max_cost_usd ($%.4f)", warnUSD, maxUSD)
+	}
+	return warnUSD, maxUSD, minTurns, nil
 }
 
 // ResolveGuardrailsFromConfig resolves the runaway-backstop posture from
@@ -141,6 +193,7 @@ func ResolveGuardrailsFromConfig(cfg *config.Config, unattended, hasPromptSurfac
 		in.SessionCostConfig = cfg.Agent.MaxSessionCostUSD
 		in.ApprovalTimeoutConfig = cfg.Permissions.ApprovalTimeout
 		in.PermMode = cfg.Permissions.Mode
+		in.ProgressGuard = cfg.Safety.ProgressGuard
 	}
 	return ResolveGuardrails(in)
 }
@@ -235,6 +288,17 @@ func ResolveGuardrails(in GuardrailInputs) (GuardrailResolution, error) {
 		res.ApprovalTimeout, res.ApprovalTimeoutSource = 0, ApprovalTimeoutSourceUnset
 	}
 
+	if in.ProgressGuard != nil {
+		warnUSD, maxUSD, minTurns, err := ResolveProgressGuard(in.ProgressGuard)
+		if err != nil {
+			return res, err
+		}
+		res.ProgressGuardConfigured = true
+		res.ProgressWarnCostUSD = warnUSD
+		res.ProgressMaxCostUSD = maxUSD
+		res.ProgressMinTurns = minTurns
+	}
+
 	return res, nil
 }
 
@@ -277,10 +341,17 @@ func AppendWatchdogOpts(opts []agent.Option, guard GuardrailResolution, send fun
 		return opts
 	}
 	w := watchdog.NewDefaultWatchdog()
+	if guard.ProgressGuardConfigured {
+		w.ConfigureSpendWithoutProgress(guard.ProgressWarnCostUSD, guard.ProgressMaxCostUSD, guard.ProgressMinTurns)
+	}
 	opts = append(opts, agent.WithWatchdog(w, func(a watchdog.Alert) {
 		send(fmt.Sprintf("watchdog %s", a.String()))
 	}))
 	detail := "observes tool-call stream; logs structured alerts on runaway patterns"
+	if guard.ProgressGuardConfigured {
+		detail += fmt.Sprintf("; progress guard warn=$%.2f max=$%.2f min_turns=%d",
+			guard.ProgressWarnCostUSD, guard.ProgressMaxCostUSD, guard.ProgressMinTurns)
+	}
 	if guard.Watchdog == config.WatchdogFeedback || guard.Watchdog == config.WatchdogEnforce {
 		opts = append(opts, agent.WithWatchdogFeedback())
 		detail += "; injects the observation into the model's next turn"

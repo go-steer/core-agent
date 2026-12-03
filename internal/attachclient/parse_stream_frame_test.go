@@ -254,6 +254,7 @@ func TestParseStreamFrame_MalformedJSONDropped(t *testing.T) {
 		attach.EventTurnComplete,
 		attach.EventTurnError,
 		attach.EventGuardrailTrip,
+		attach.EventWatchdogAlert,
 		attach.EventCapabilities,
 	} {
 		_, ok := parseStreamFrame(et, `{not json}`)
@@ -261,4 +262,43 @@ func TestParseStreamFrame_MalformedJSONDropped(t *testing.T) {
 			t.Errorf("eventType=%q: parseStreamFrame returned ok=true on malformed JSON", et)
 		}
 	}
+}
+
+func TestParseStreamFrame_WatchdogAlert(t *testing.T) {
+	t.Parallel()
+
+	t.Run("warn omits scope", func(t *testing.T) {
+		t.Parallel()
+		raw := `{"signal":"spend-without-progress","severity":"warn","reason":"spent $0.55 across 9 model turns"}`
+		frame, ok := parseStreamFrame(attach.EventWatchdogAlert, raw)
+		if !ok {
+			t.Fatal("parseStreamFrame(watchdog-alert) returned ok=false")
+		}
+		if frame.Type != attach.EventWatchdogAlert {
+			t.Errorf("Type = %q, want %q", frame.Type, attach.EventWatchdogAlert)
+		}
+		al, ok := frame.TypedData.(*attach.WatchdogAlert)
+		if !ok || al == nil {
+			t.Fatalf("TypedData = %T, want *attach.WatchdogAlert", frame.TypedData)
+		}
+		if al.Signal != "spend-without-progress" || al.Severity != "warn" || al.Scope != "" {
+			t.Errorf("WatchdogAlert = %+v, want spend-without-progress/warn with empty scope", al)
+		}
+	})
+
+	t.Run("critical carries turn scope", func(t *testing.T) {
+		t.Parallel()
+		raw := `{"signal":"spend-without-progress","severity":"critical","scope":"turn","reason":"reached no-progress limit"}`
+		frame, ok := parseStreamFrame(attach.EventWatchdogAlert, raw)
+		if !ok {
+			t.Fatal("parseStreamFrame(watchdog-alert critical) returned ok=false")
+		}
+		al, ok := frame.TypedData.(*attach.WatchdogAlert)
+		if !ok || al == nil {
+			t.Fatalf("TypedData = %T, want *attach.WatchdogAlert", frame.TypedData)
+		}
+		if al.Signal != "spend-without-progress" || al.Severity != "critical" || al.Scope != "turn" {
+			t.Errorf("WatchdogAlert = %+v, want spend-without-progress/critical/turn", al)
+		}
+	})
 }

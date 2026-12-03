@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -248,6 +249,41 @@ type SafetyConfig struct {
 	// sandbox when Mode == "enforce" or an explicit Driver ("bwrap",
 	// "seatbelt", "container") is configured.
 	Sandbox *SandboxConfig `json:"sandbox,omitempty"`
+
+	// ProgressGuard configures the watchdog's progress-based spend guard
+	// (spend-without-progress, #713). Nil/omitted keeps the safe default:
+	// early Warn alerting at $0.50 across >= 8 model turns with hard
+	// turn-cutting disabled (max_cost_usd = 0).
+	ProgressGuard *ProgressGuardConfig `json:"progress_guard,omitempty"`
+}
+
+// ProgressGuardConfig tunes the watchdog's spend-without-progress signal
+// (#713). Pointer fields distinguish "unset" (use built-in default) from
+// an explicit 0 ("disabled"), mirroring agent.max_turn_cost_usd and
+// agent.max_session_cost_usd.
+type ProgressGuardConfig struct {
+	// WarnCostUSD is the spend (USD) without substantive progress that
+	// emits a Warn alert (operator log, watchdog-alert SSE event, OTel
+	// metric, and [watchdog] feedback under feedback/enforce). Nil uses
+	// the default ($0.50); explicit 0 disables the warning stage.
+	WarnCostUSD *float64 `json:"warn_cost_usd,omitempty"`
+
+	// MaxCostUSD is the spend (USD) without substantive progress that
+	// emits a Critical (turn-scoped) alert. Under safety.watchdog="enforce"
+	// this cuts the turn in flight, records a durable guardrail-turn-trip
+	// row, and stands down auto-continue / AutoResumer (#1300). Nil or 0
+	// disables hard cuts (default). Must exceed WarnCostUSD when both are
+	// positive.
+	//
+	// Like subagents[].budgets.max_cost_usd, spend thresholds do not bind
+	// for unpriced models ($0/token); behavioral loop signals (including
+	// near-duplicate-tool-call) still run regardless.
+	MaxCostUSD *float64 `json:"max_cost_usd,omitempty"`
+
+	// MinTurns is the minimum number of billed model turns since the last
+	// progress milestone before WarnCostUSD or MaxCostUSD can fire. Nil
+	// uses the default (8); explicit 0 disables the turn floor.
+	MinTurns *int `json:"min_turns,omitempty"`
 }
 
 // SandboxConfig returns the configured SandboxConfig, or a zero-value
@@ -2503,32 +2539,8 @@ func (c *Config) Validate() error {
 	if err := validatePermissionLayout(c.UI.PermissionLayout); err != nil {
 		return err
 	}
-	switch c.Safety.SmallTierParent {
-	case "", SmallTierParentWarn, SmallTierParentRefuse, SmallTierParentAllow:
-		// ok; "" defaults to warn.
-	default:
-		return fmt.Errorf("config: unknown safety.small_tier_parent %q (want one of %q, %q, %q)", c.Safety.SmallTierParent, SmallTierParentWarn, SmallTierParentRefuse, SmallTierParentAllow)
-	}
-	switch c.Safety.Watchdog {
-	case "", WatchdogOff, WatchdogWarn, WatchdogFeedback, WatchdogEnforce:
-		// ok; "" resolves to the mode-dependent default (see
-		// SafetyConfig.Watchdog).
-	default:
-		return fmt.Errorf("config: unknown safety.watchdog %q (want one of %q, %q, %q, %q)", c.Safety.Watchdog, WatchdogOff, WatchdogWarn, WatchdogFeedback, WatchdogEnforce)
-	}
-	switch c.Safety.BashSearchGate {
-	case "", BashSearchGateEnforce, BashSearchGateWarn, BashSearchGateAllow:
-		// ok; "" defaults to enforce (see SafetyConfig.BashSearchGate).
-	default:
-		return fmt.Errorf("config: unknown safety.bash_search_gate %q (want one of %q, %q, %q)",
-			c.Safety.BashSearchGate, BashSearchGateEnforce, BashSearchGateWarn, BashSearchGateAllow)
-	}
-	switch c.Safety.ParallelSubagentWrites {
-	case "", ParallelSubagentWritesRefuse, ParallelSubagentWritesWarn, ParallelSubagentWritesAllow, ParallelSubagentWritesWorktree:
-		// ok; "" defaults to refuse (see SafetyConfig.ParallelSubagentWrites).
-	default:
-		return fmt.Errorf("config: unknown safety.parallel_subagent_writes %q (want one of %q, %q, %q, %q)",
-			c.Safety.ParallelSubagentWrites, ParallelSubagentWritesRefuse, ParallelSubagentWritesWarn, ParallelSubagentWritesAllow, ParallelSubagentWritesWorktree)
+	if err := validateSafetyConfig(c.Safety); err != nil {
+		return err
 	}
 	switch c.Permissions.PlanMode {
 	case "", PlanModeOff, PlanModeAdvisory, PlanModeRequired:
@@ -2681,6 +2693,61 @@ const (
 	WatchdogFeedback = "feedback"
 	WatchdogEnforce  = "enforce"
 )
+
+func validateSafetyConfig(s SafetyConfig) error {
+	switch s.SmallTierParent {
+	case "", SmallTierParentWarn, SmallTierParentRefuse, SmallTierParentAllow:
+		// ok; "" defaults to warn.
+	default:
+		return fmt.Errorf("config: unknown safety.small_tier_parent %q (want one of %q, %q, %q)", s.SmallTierParent, SmallTierParentWarn, SmallTierParentRefuse, SmallTierParentAllow)
+	}
+	switch s.Watchdog {
+	case "", WatchdogOff, WatchdogWarn, WatchdogFeedback, WatchdogEnforce:
+		// ok; "" resolves to the mode-dependent default (see SafetyConfig.Watchdog).
+	default:
+		return fmt.Errorf("config: unknown safety.watchdog %q (want one of %q, %q, %q, %q)", s.Watchdog, WatchdogOff, WatchdogWarn, WatchdogFeedback, WatchdogEnforce)
+	}
+	switch s.BashSearchGate {
+	case "", BashSearchGateEnforce, BashSearchGateWarn, BashSearchGateAllow:
+		// ok; "" defaults to enforce (see SafetyConfig.BashSearchGate).
+	default:
+		return fmt.Errorf("config: unknown safety.bash_search_gate %q (want one of %q, %q, %q)",
+			s.BashSearchGate, BashSearchGateEnforce, BashSearchGateWarn, BashSearchGateAllow)
+	}
+	switch s.ParallelSubagentWrites {
+	case "", ParallelSubagentWritesRefuse, ParallelSubagentWritesWarn, ParallelSubagentWritesAllow, ParallelSubagentWritesWorktree:
+		// ok; "" defaults to refuse (see SafetyConfig.ParallelSubagentWrites).
+	default:
+		return fmt.Errorf("config: unknown safety.parallel_subagent_writes %q (want one of %q, %q, %q, %q)",
+			s.ParallelSubagentWrites, ParallelSubagentWritesRefuse, ParallelSubagentWritesWarn, ParallelSubagentWritesAllow, ParallelSubagentWritesWorktree)
+	}
+	return validateProgressGuardConfig(s.ProgressGuard)
+}
+
+func validateProgressGuardConfig(pg *ProgressGuardConfig) error {
+	if pg == nil {
+		return nil
+	}
+	if pg.WarnCostUSD != nil {
+		v := *pg.WarnCostUSD
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("config: safety.progress_guard.warn_cost_usd=%v must be a finite number >= 0 (0 disables)", v)
+		}
+	}
+	if pg.MaxCostUSD != nil {
+		v := *pg.MaxCostUSD
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("config: safety.progress_guard.max_cost_usd=%v must be a finite number >= 0 (0 disables)", v)
+		}
+	}
+	if pg.MinTurns != nil && *pg.MinTurns < 0 {
+		return fmt.Errorf("config: safety.progress_guard.min_turns=%d must be >= 0 (0 disables turn floor)", *pg.MinTurns)
+	}
+	if pg.WarnCostUSD != nil && *pg.WarnCostUSD > 0 && pg.MaxCostUSD != nil && *pg.MaxCostUSD > 0 && *pg.WarnCostUSD >= *pg.MaxCostUSD {
+		return fmt.Errorf("config: safety.progress_guard.warn_cost_usd ($%.4f) must be less than max_cost_usd ($%.4f)", *pg.WarnCostUSD, *pg.MaxCostUSD)
+	}
+	return nil
+}
 
 // Checkpoint mode constants. See CheckpointConfig.Mode for behavior.
 // Listed strongest to weakest; each mode is a subset of the one

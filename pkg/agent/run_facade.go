@@ -565,6 +565,25 @@ func mergeFacadeScopesAndRuntime(dst, src *config.Config) {
 	if src.Safety.ParallelSubagentWrites != "" {
 		dst.Safety.ParallelSubagentWrites = src.Safety.ParallelSubagentWrites
 	}
+	if src.Safety.ProgressGuard != nil {
+		if dst.Safety.ProgressGuard == nil {
+			cp := *src.Safety.ProgressGuard
+			dst.Safety.ProgressGuard = &cp
+		} else {
+			if src.Safety.ProgressGuard.WarnCostUSD != nil {
+				v := *src.Safety.ProgressGuard.WarnCostUSD
+				dst.Safety.ProgressGuard.WarnCostUSD = &v
+			}
+			if src.Safety.ProgressGuard.MaxCostUSD != nil {
+				v := *src.Safety.ProgressGuard.MaxCostUSD
+				dst.Safety.ProgressGuard.MaxCostUSD = &v
+			}
+			if src.Safety.ProgressGuard.MinTurns != nil {
+				v := *src.Safety.ProgressGuard.MinTurns
+				dst.Safety.ProgressGuard.MinTurns = &v
+			}
+		}
+	}
 	if src.Providers != nil {
 		dst.Providers = src.Providers
 	}
@@ -1538,16 +1557,18 @@ func buildFacadeCompactor(cc config.CompactionConfig) *DefaultCompactor {
 }
 
 func appendFacadeGuardrailOptions(opts []Option, loadedCfg *config.Config) []Option {
+	newWatchdog := func() *watchdog.DefaultWatchdog {
+		w := watchdog.NewDefaultWatchdog()
+		configureFacadeProgressGuard(w, loadedCfg.Safety.ProgressGuard)
+		return w
+	}
 	switch loadedCfg.Safety.Watchdog {
 	case "", config.WatchdogEnforce:
-		w := watchdog.NewDefaultWatchdog()
-		opts = append(opts, WithWatchdog(w, nil), WithWatchdogFeedback(), WithWatchdogEnforce())
+		opts = append(opts, WithWatchdog(newWatchdog(), nil), WithWatchdogFeedback(), WithWatchdogEnforce())
 	case config.WatchdogFeedback:
-		w := watchdog.NewDefaultWatchdog()
-		opts = append(opts, WithWatchdog(w, nil), WithWatchdogFeedback())
+		opts = append(opts, WithWatchdog(newWatchdog(), nil), WithWatchdogFeedback())
 	case config.WatchdogWarn:
-		w := watchdog.NewDefaultWatchdog()
-		opts = append(opts, WithWatchdog(w, nil))
+		opts = append(opts, WithWatchdog(newWatchdog(), nil))
 	case config.WatchdogOff:
 	}
 
@@ -1560,6 +1581,27 @@ func appendFacadeGuardrailOptions(opts []Option, loadedCfg *config.Config) []Opt
 		opts = append(opts, WithoutMarkTaskDoneTool())
 	}
 	return opts
+}
+
+func configureFacadeProgressGuard(w *watchdog.DefaultWatchdog, pg *config.ProgressGuardConfig) {
+	if w == nil || pg == nil {
+		return
+	}
+	warnUSD := watchdog.DefaultNoProgressWarnCostUSD
+	maxUSD := 0.0
+	minTurns := watchdog.DefaultNoProgressMinTurns
+	if pg.MaxCostUSD != nil {
+		maxUSD = *pg.MaxCostUSD
+	}
+	if pg.WarnCostUSD != nil {
+		warnUSD = *pg.WarnCostUSD
+	} else if maxUSD > 0 && warnUSD >= maxUSD {
+		warnUSD = maxUSD / 2
+	}
+	if pg.MinTurns != nil {
+		minTurns = *pg.MinTurns
+	}
+	w.ConfigureSpendWithoutProgress(warnUSD, maxUSD, minTurns)
 }
 
 func collectFacadeTurn(

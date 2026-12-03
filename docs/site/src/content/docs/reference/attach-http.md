@@ -511,6 +511,25 @@ Detect it the normal way: `"guardrail-trip"` in the `capabilities` frame's `even
 
 The stream frame is the live notification; it is not replayed. A client that attaches *after* a trip finds it in the session's event log instead: since protocol 1.19.0 every trip leaves a row there, which replays from `?since=0` — see [Trips and turn errors are durable](#trips-and-turn-errors-are-durable-protocol-1190). For whether the session is halted *now*, `GET /guardrails` is the authoritative answer.
 
+### Watchdog alerts (protocol 1.21.0)
+
+Non-halting watchdog observations — and the signal-level detail behind a Critical watchdog trip — now arrive over `/events` as a non-terminal `watchdog-alert` frame ([#713](https://github.com/go-steer/core-agent/issues/713)):
+
+```
+event: watchdog-alert
+data: {"signal":"spend-without-progress","severity":"warn","reason":"session spent $0.62 across 10 model turns (total session spend $0.62) with no substantive progress (no file/artifact write, report, alert, or task checkpoint) — early cost-rate alert ($0.50 threshold, before the session ceiling). If the session is wandering, consider /interrupt or setting safety.progress_guard.max_cost_usd."}
+```
+
+| Field | Meaning |
+|---|---|
+| `signal` | Detector name (`near-duplicate-tool-call`, `spend-without-progress`, `repeated-tool-call`, …). |
+| `severity` | `"warn"` or `"critical"`. |
+| `scope` | Optional (`"turn"` or `"session"` on `critical` alerts; omitted on `warn` alerts). |
+| `reason` | Operator-facing explanation. |
+| `cleared` | Optional boolean; `true` when the signal self-cleared before next-turn feedback delivery (e.g., the model spoke after `tools-without-text`). |
+
+Emitted in every active watchdog mode (`warn`, `feedback`, and `enforce`). Under `enforce`, a Critical alert emits `watchdog-alert` and then the corresponding `guardrail-trip` frame. Detect support via `"watchdog-alert"` in the `capabilities` frame's `event_types`; older clients ignore unknown event types.
+
 ### Trips and turn errors are durable (protocol 1.19.0)
 
 Before 1.19.0 a guardrail trip that did not halt the session — a per-turn cost trip, a turn-scoped watchdog cut — and every `turn-error` reached only the clients attached at that moment and a line in the daemon log. A client that attached a minute later, or replayed the session afterwards, saw a turn that simply stopped ([#1258](https://github.com/go-steer/core-agent/issues/1258)). Now each one appends a row to the session's event log, written at the same moment as the log line and the frame. The rows reach every client as ordinary `agent` frames on `/events`, live and on replay, and are readable from `GET /sessions/{app}/{sid}/events?since=0` after the fact.

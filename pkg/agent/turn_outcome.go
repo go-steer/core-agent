@@ -96,12 +96,24 @@ type guardrailState struct {
 	wakeFenced      bool
 	fencedLogReason string
 
-	// Watchdog runtime state (#159, #623, #1090).
+	// Watchdog runtime state (#159, #623, #713, #1090).
 	watchdogTripped       bool
 	watchdogReason        string
 	watchdogPending       []watchdog.Alert
 	watchdogTurnCut       bool
 	watchdogTurnCutStreak int
+
+	// watchdogSpendMu serializes spend-without-progress baseline seeding,
+	// spend observations, progress re-baselining, turn boundaries, and
+	// watchdog resets (#713) so a concurrent ResetWatchdog cannot zero the
+	// signal's baseline between reading watchdogSpendSeeded and delivering
+	// ObserveSpend. Lock order: watchdogSpendMu -> a.mu (never reverse).
+	watchdogSpendMu          sync.Mutex
+	watchdogSpendSeeded      bool
+	watchdogTurnMadeProgress bool
+	watchdogLastCostUSD      float64
+	watchdogLastTurns        int
+	watchdogLastNonSideTurns int
 }
 
 // turnAction is the decision the turn-outcome reducer reaches for a guardrail

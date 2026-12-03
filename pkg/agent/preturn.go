@@ -128,6 +128,16 @@ var preTurnSteps = []preTurnStep{
 		run: func(a *Agent, tp *turnPrep) error { a.maybeEnforceCostCeiling(false); return nil },
 	},
 	{
+		name: "settle-watchdog-spend",
+		enforces: "#713 (mirroring #362): observes any main-model spend the harness appended " +
+			"after the prior turn's post-turn cleanup and drains watchdog alerts BEFORE " +
+			"drain-out-of-band-events, preflight-watchdog, and prepend-watchdog-feedback so " +
+			"durable rows flush, escalations refuse before work starts, and feedback reaches " +
+			"this turn. Gated on watchdogSpendSeeded so a resumed session's historical spend " +
+			"never trips before its first turn.",
+		run: func(a *Agent, tp *turnPrep) error { a.settleWatchdogSpend(); return nil },
+	},
+	{
 		name: "drain-out-of-band-events",
 		enforces: "#643: flushes any guardrail row still queued, and must come BEFORE the " +
 			"two preflights. They return early, so a trip left unwritten here would sit " +

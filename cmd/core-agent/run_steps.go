@@ -732,6 +732,7 @@ func stepBuildPermissionGate(s *runState) int {
 		ApprovalTimeoutConfig: s.cfg.Permissions.ApprovalTimeout,
 		PermMode:              s.cfg.Permissions.Mode,
 		HasPromptSurface:      hasPromptSurface,
+		ProgressGuard:         s.cfg.Safety.ProgressGuard,
 	})
 	if err != nil {
 		log.Printf("%v", err)

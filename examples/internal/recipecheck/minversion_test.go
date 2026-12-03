@@ -189,6 +189,11 @@ func TestRequiredVersion(t *testing.T) {
 			name: "an absent block does not",
 			cfg:  config.Config{Agent: config.AgentConfig{AutoContinue: nil}},
 		},
+		{
+			name: "safety.progress_guard needs the release that honors it",
+			cfg:  config.Config{Safety: config.SafetyConfig{ProgressGuard: &config.ProgressGuardConfig{}}},
+			want: "3.3.0-dev.2",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

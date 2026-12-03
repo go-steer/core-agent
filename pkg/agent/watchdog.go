@@ -221,52 +221,6 @@ func (a *Agent) observeToolCallsForWatchdog(ev *session.Event, seen map[string]s
 	return observed
 }
 
-// observeToolResultsForWatchdog walks ev's content parts and feeds any
-// function-response parts to the wired watchdog, when it implements
-// the optional watchdog.ToolResultObserver extension (#639). A
-// watchdog that only counts calls is left alone.
-//
-// Success vs failure follows ADK's convention (base_flow.go): a tool
-// error is a reserved "error" key inside FunctionResponse.Response.
-// Flattening it here means the watchdog never has to know a provider's
-// response shape, and one place decides what "failed" means.
-//
-// Shares the per-Run dedup set with call observation, under a
-// distinct key prefix, so a re-emitted FunctionResponse cannot trip a
-// streak signal at half its threshold.
-//
-// A response with NO ID is observed unconditionally, and that is a
-// deliberate reversal of what this function used to do (#907). It
-// previously fell back to name+error, on the reasoning that
-// undercounting is the safe direction to be wrong in. It is not: since
-// a rejection is not an error, thirteen consecutive "already recorded
-// for this turn" no-ops all hashed to one key and arrived at the
-// watchdog as a single observation. The runaway this file exists to
-// see is one that repeats WITHIN a Run, so a key that collapses
-// repeats within a Run cannot see it.
-//
-// #907 argued that from "ADK never synthesizes call IDs, so on every
-// Gemini deployment EVERY response takes the fallback". That premise
-// is wrong and is corrected here (#915): finalizeModelResponseEvent
-// calls utils.PopulateClientFunctionCallID, which stamps an
-// `adk-`-prefixed UUID on every ID-less call before the event is
-// yielded, and handleFunctionCalls copies that ID onto the response.
-// The empty-ID shape is real in REPLAYED histories — the ID is
-// stripped again on the way back to the model — but not on the live
-// event stream this tap reads. The fix stands on its own reasoning:
-// an ID-less part is a part nothing can tell apart from a genuine
-// repeat, and a repeat is the signal.
-//
-// Dropping the fallback is safe because the duplication it guarded
-// against is a FunctionCall phenomenon, not a FunctionResponse one:
-// responses are emitted once, by handleFunctionCalls, and never go
-// through the streaming aggregator that re-emits an intermediate
-// aggregate plus a final (pkg/runner/events.go says the same, and
-// dedups them only symmetrically-in-case). Responses that DO carry an
-// ID keep exact ID dedup, so if a future ADK change starts re-emitting
-// them, the path where that is detectable is still guarded. Counting
-// ID-less parts positionally also matches how history_pairing.go
-// handles the identical empty-ID Gemini shape (#367).
 // observeTurnStartForWatchdog tells the watchdog a turn is beginning,
 // for the signals that scope their evidence to one (#655). Called from
 // Run once the preflights have passed, so a refused turn is not a
@@ -291,8 +245,265 @@ func (a *Agent) observeTurnStartForWatchdog() {
 	}
 	a.watchdogTurnCut = false
 	a.mu.Unlock()
+
+	a.watchdogSpendMu.Lock()
+	a.watchdogTurnMadeProgress = false
 	if to, ok := w.(watchdog.TurnObserver); ok {
 		to.ObserveTurnStart()
+	}
+	// Anchor the spend-without-progress baseline at every turn/wake boundary
+	// (including Turn 1 of a resumed session and post-reset turns) BEFORE any
+	// model calls of this turn run, so quiet periodic wakes and historical
+	// restored spend start from the current watermark rather than $0 (#713).
+	a.anchorWatchdogSpendLocked(w)
+	a.watchdogSpendMu.Unlock()
+}
+
+func (a *Agent) nonSideTurnCount() int {
+	if a == nil || a.tracker == nil {
+		return 0
+	}
+	n := 0
+	for _, t := range a.tracker.All() {
+		if !t.Side {
+			n++
+		}
+	}
+	return n
+}
+
+// anchorWatchdogSpendLocked atomically snapshots tracker totals and delivers a
+// Baseline SpendObservation before marking watchdogSpendSeeded=true. Caller
+// MUST hold a.watchdogSpendMu.
+func (a *Agent) anchorWatchdogSpendLocked(w watchdog.Watchdog) {
+	if a.tracker == nil {
+		return
+	}
+	so, ok := w.(watchdog.SpendObserver)
+	if !ok {
+		return
+	}
+	totals := a.tracker.Totals()
+	so.ObserveSpend(watchdog.SpendObservation{
+		SessionCostUSD: totals.CostUSD,
+		Turns:          totals.Turns,
+		Baseline:       true,
+	})
+	a.watchdogLastCostUSD = totals.CostUSD
+	a.watchdogLastTurns = totals.Turns
+	a.watchdogLastNonSideTurns = a.nonSideTurnCount()
+	a.watchdogSpendSeeded = true
+}
+
+// observeSpendForWatchdog feeds updated cumulative spend and billed model
+// turn totals to the wired watchdog when it implements watchdog.SpendObserver
+// (#713). Returns true when totals changed since the last observation so
+// Run's event tap can trigger in-turn enforcement only on real spend updates.
+//
+// Serialized with ResetWatchdog / resetWatchdogSignals / turn boundaries via
+// a.watchdogSpendMu so a concurrent reset cannot zero the signal baseline
+// between checking watchdogSpendSeeded and delivering ObserveSpend.
+func (a *Agent) observeSpendForWatchdog() bool {
+	if a == nil || a.tracker == nil {
+		return false
+	}
+	a.watchdogSpendMu.Lock()
+	defer a.watchdogSpendMu.Unlock()
+	if !a.watchdogSpendSeeded {
+		return false
+	}
+	a.mu.Lock()
+	w := a.watchdog
+	a.mu.Unlock()
+
+	so, ok := w.(watchdog.SpendObserver)
+	if !ok {
+		return false
+	}
+	totals := a.tracker.Totals()
+	if totals.Turns == a.watchdogLastTurns && totals.CostUSD == a.watchdogLastCostUSD {
+		return false
+	}
+	a.watchdogLastCostUSD = totals.CostUSD
+	a.watchdogLastTurns = totals.Turns
+	a.watchdogLastNonSideTurns = a.nonSideTurnCount()
+	so.ObserveSpend(watchdog.SpendObservation{
+		SessionCostUSD: totals.CostUSD,
+		Turns:          totals.Turns,
+	})
+	return true
+}
+
+// rebaselineWatchdogSpend anchors the spend observer's progress baseline to
+// the usage tracker's current totals without evaluating thresholds (#713).
+// Used for delegated subagent progress (synchronous and background), which
+// absorbs the completed milestone without setting watchdogTurnMadeProgress
+// so an idle background subagent cannot suppress settle-time checks for the
+// parent's finished turn.
+func (a *Agent) rebaselineWatchdogSpend() {
+	a.rebaselineWatchdogSpendMarked(false)
+}
+
+func (a *Agent) rebaselineWatchdogSpendMarked(markTurnProgress bool) {
+	if a == nil || a.tracker == nil {
+		return
+	}
+	a.watchdogSpendMu.Lock()
+	defer a.watchdogSpendMu.Unlock()
+	if !a.watchdogSpendSeeded {
+		return
+	}
+	if markTurnProgress {
+		a.watchdogTurnMadeProgress = true
+	}
+	a.mu.Lock()
+	w := a.watchdog
+	a.mu.Unlock()
+	a.anchorWatchdogSpendLocked(w)
+}
+
+// clearWatchdogTurnProgress clears the per-turn progress marker whenever a
+// non-progress tool result lands after an earlier progress call (#713), so a
+// harness-billed turn that writes early and then spins read-only is still
+// evaluated at settle time.
+func (a *Agent) clearWatchdogTurnProgress() {
+	if a == nil {
+		return
+	}
+	a.watchdogSpendMu.Lock()
+	a.watchdogTurnMadeProgress = false
+	a.watchdogSpendMu.Unlock()
+}
+
+type parentProgressHookKey struct{}
+
+// withParentProgressHook attaches a callback notified whenever a delegated
+// subagent running under ctx performs a substantive progress tool call (#713).
+// Composes with any outer hook already present on ctx so nested delegations
+// (grandchild -> child -> parent) re-baseline every ancestor sharing spend.
+func withParentProgressHook(ctx context.Context, fn func()) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	prev, _ := ctx.Value(parentProgressHookKey{}).(func())
+	if prev == nil {
+		return context.WithValue(ctx, parentProgressHookKey{}, fn)
+	}
+	return context.WithValue(ctx, parentProgressHookKey{}, func() {
+		prev()
+		fn()
+	})
+}
+
+func notifyParentProgress(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(parentProgressHookKey{}).(func()); ok && fn != nil {
+		fn()
+	}
+}
+
+// isDelegatedReturnTool reports whether name is a subagent loop-termination
+// tool (kept in sync with pkg/agent/background's subagentReturnToolAliases).
+// Completing a read-only subagent with one of these return signals must NOT
+// clear the parent's spend-without-progress window (#713).
+func isDelegatedReturnTool(name string) bool {
+	switch name {
+	case FinishTaskToolName, "return_result", "report_done", "report_completed", "mark_task_done":
+		return true
+	}
+	return false
+}
+
+// eventHasDelegatedProgress reports whether ev carries a substantive progress
+// tool result from a delegated subagent (#713). Delegated loop-termination
+// tools (finish_task, return_result, report_done, report_completed,
+// mark_task_done) are excluded so a purely read-only subagent returning text
+// after spinning does not clear the parent's no-progress spend window, while
+// real file edits, VCS writes, alerts, fresh plans, or explicit boolean
+// "progress": true tool responses do.
+func eventHasDelegatedProgress(ev *session.Event) bool {
+	if ev == nil || ev.Content == nil {
+		return false
+	}
+	for _, p := range ev.Content.Parts {
+		if p == nil || p.FunctionResponse == nil {
+			continue
+		}
+		name := p.FunctionResponse.Name
+		if isDelegatedReturnTool(name) {
+			continue
+		}
+		tr := watchdog.ToolResult{
+			Name:            name,
+			Error:           toolResponseError(p.FunctionResponse.Response),
+			NoOp:            toolResponseNoOp(p.FunctionResponse.Response),
+			UpdatedArtifact: toolResponseUpdatedArtifact(p.FunctionResponse.Response),
+			Progress:        toolResponseProgress(p.FunctionResponse.Response),
+		}
+		if watchdog.IsProgressResult(tr) {
+			return true
+		}
+	}
+	return false
+}
+
+// ObserveDelegatedEvent inspects an event emitted by a delegated background
+// subagent sharing this agent's usage tracker (#713). When the subagent
+// completes a substantive progress tool call (e.g. write_file, edit_file,
+// delete_file removal, alert, vcs_commit, or boolean "progress": true), the
+// parent's spend-without-progress baseline re-anchors to current totals so
+// productive delegating orchestrators do not trip spurious no-progress alerts,
+// while wandering read-only subagents remain caught.
+func (a *Agent) ObserveDelegatedEvent(ev *session.Event) {
+	if a == nil || !eventHasDelegatedProgress(ev) {
+		return
+	}
+	a.rebaselineWatchdogSpend()
+}
+
+// settleWatchdogSpend is the pre-turn settle pass mirroring
+// settle-cost-ceiling (#362, #713). In harness-driven deployments the
+// harness commits the just-finished turn's main-model spend after Run's
+// post-turn cleanup; observing and draining here (before turn-boundary
+// re-anchors the next turn, and only when a prior turn already seeded a
+// baseline) ensures both early warnings and opt-in no-progress breaches
+// surface before the next turn starts.
+//
+// Passing haltedTurn=false matches settle-cost-ceiling: no turn is in
+// flight so Interrupt() is not called and guardrail-trip reports
+// halted_turn=false, while a turn-scoped Critical breach still counts
+// once toward maxConsecutiveWatchdogTurnCuts so a re-driven harness loop
+// that keeps crossing max_cost_usd escalates to a session halt on turn 3.
+// A turn already cut in-turn or post-turn cannot double-count here
+// because reduceWatchdogTurn both sets watchdogTurnCut=true and scrubs
+// watchdogSpendSeeded=false.
+func (a *Agent) settleWatchdogSpend() {
+	if a == nil || a.tracker == nil {
+		return
+	}
+	a.watchdogSpendMu.Lock()
+	seeded := a.watchdogSpendSeeded
+	madeProgress := a.watchdogTurnMadeProgress
+	lastNonSide := a.watchdogLastNonSideTurns
+	a.watchdogSpendMu.Unlock()
+	if !seeded || madeProgress {
+		// Either no turn has seeded a baseline yet, or the prior turn ended
+		// on a substantive progress tool call without subsequent non-progress
+		// tool work; late harness spend from that turn is absorbed cleanly
+		// when turn-boundary re-anchors the next turn (#713).
+		return
+	}
+	// Only settle when the harness appended new main-model (non-side) spend
+	// after Run exited. Side-only spend billed by idle background subagents
+	// between turns is bounded by per-subagent budgets and must not cause a
+	// phantom turn cut for a turn that never ran (#713).
+	if a.nonSideTurnCount() <= lastNonSide {
+		return
+	}
+	if a.observeSpendForWatchdog() {
+		a.drainWatchdogAlerts(false)
 	}
 }
 
@@ -372,6 +583,52 @@ func (a *Agent) dropTextClearedFeedback() {
 	a.watchdogPending = kept
 }
 
+// observeToolResultsForWatchdog walks ev's content parts and feeds any
+// function-response parts to the wired watchdog, when it implements
+// the optional watchdog.ToolResultObserver extension (#639). A
+// watchdog that only counts calls is left alone.
+//
+// Success vs failure follows ADK's convention (base_flow.go): a tool
+// error is a reserved "error" key inside FunctionResponse.Response.
+// Flattening it here means the watchdog never has to know a provider's
+// response shape, and one place decides what "failed" means.
+//
+// Shares the per-Run dedup set with call observation, under a
+// distinct key prefix, so a re-emitted FunctionResponse cannot trip a
+// streak signal at half its threshold.
+//
+// A response with NO ID is observed unconditionally, and that is a
+// deliberate reversal of what this function used to do (#907). It
+// previously fell back to name+error, on the reasoning that
+// undercounting is the safe direction to be wrong in. It is not: since
+// a rejection is not an error, thirteen consecutive "already recorded
+// for this turn" no-ops all hashed to one key and arrived at the
+// watchdog as a single observation. The runaway this file exists to
+// see is one that repeats WITHIN a Run, so a key that collapses
+// repeats within a Run cannot see it.
+//
+// #907 argued that from "ADK never synthesizes call IDs, so on every
+// Gemini deployment EVERY response takes the fallback". That premise
+// is wrong and is corrected here (#915): finalizeModelResponseEvent
+// calls utils.PopulateClientFunctionCallID, which stamps an
+// `adk-`-prefixed UUID on every ID-less call before the event is
+// yielded, and handleFunctionCalls copies that ID onto the response.
+// The empty-ID shape is real in REPLAYED histories — the ID is
+// stripped again on the way back to the model — but not on the live
+// event stream this tap reads. The fix stands on its own reasoning:
+// an ID-less part is a part nothing can tell apart from a genuine
+// repeat, and a repeat is the signal.
+//
+// Dropping the fallback is safe because the duplication it guarded
+// against is a FunctionCall phenomenon, not a FunctionResponse one:
+// responses are emitted once, by handleFunctionCalls, and never go
+// through the streaming aggregator that re-emits an intermediate
+// aggregate plus a final (pkg/runner/events.go says the same, and
+// dedups them only symmetrically-in-case). Responses that DO carry an
+// ID keep exact ID dedup, so if a future ADK change starts re-emitting
+// them, the path where that is detectable is still guarded. Counting
+// ID-less parts positionally also matches how history_pairing.go
+// handles the identical empty-ID Gemini shape (#367).
 func (a *Agent) observeToolResultsForWatchdog(ev *session.Event, seen map[string]struct{}) bool {
 	if ev == nil || ev.Content == nil {
 		return false
@@ -381,6 +638,7 @@ func (a *Agent) observeToolResultsForWatchdog(ev *session.Event, seen map[string
 		return false
 	}
 	observed := false
+	batchProgress := false
 	for _, p := range ev.Content.Parts {
 		if p == nil || p.FunctionResponse == nil {
 			continue
@@ -394,13 +652,29 @@ func (a *Agent) observeToolResultsForWatchdog(ev *session.Event, seen map[string
 			seen[key] = struct{}{}
 		}
 		observed = true
-		obs.ObserveToolResult(watchdog.ToolResult{
+		tr := watchdog.ToolResult{
 			Name:            p.FunctionResponse.Name,
 			Error:           errText,
 			NoOp:            toolResponseNoOp(p.FunctionResponse.Response),
 			Digest:          toolResponseDigest(p.FunctionResponse.Response),
 			UpdatedArtifact: toolResponseUpdatedArtifact(p.FunctionResponse.Response),
-		})
+			Progress:        toolResponseProgress(p.FunctionResponse.Response),
+		}
+		obs.ObserveToolResult(tr)
+		if watchdog.IsProgressResult(tr) {
+			batchProgress = true
+		}
+	}
+	// Evaluate turn progress at the batch (event) boundary rather than
+	// per-part so a parallel [write_file, read_file] tool-response batch
+	// does not clear watchdogTurnMadeProgress set by an earlier sibling
+	// in the same concurrent batch (#713).
+	if observed {
+		if batchProgress {
+			a.rebaselineWatchdogSpendMarked(true)
+		} else {
+			a.clearWatchdogTurnProgress()
+		}
 	}
 	return observed
 }
@@ -487,6 +761,22 @@ func toolResponseUpdatedArtifact(resp map[string]any) string {
 	return strings.TrimSpace(s)
 }
 
+// ToolResultProgressKey is the reserved response key a custom tool (or
+// built-in delete_file on actual removal) sets to declare that an invocation
+// made substantive forward progress (#713). Strictly requires a JSON boolean
+// true so unrelated tools emitting string/numeric/object "progress" fields
+// (e.g. "50%", 0.75, 0) never silently disarm no-progress guardrails.
+const ToolResultProgressKey = "progress"
+
+func toolResponseProgress(resp map[string]any) bool {
+	v, ok := resp[ToolResultProgressKey]
+	if !ok || v == nil {
+		return false
+	}
+	b, ok := v.(bool)
+	return ok && b
+}
+
 // toolResponseDigest fingerprints what a tool call actually returned,
 // for watchdog.NoNewStateSignal (#655). Two calls that ask the same
 // question differently come back with the same payload, and that is the
@@ -545,6 +835,7 @@ func (a *Agent) drainWatchdogAlerts(haltedTurn bool) bool {
 	if a.watchdog == nil {
 		return false
 	}
+	a.observeSpendForWatchdog()
 	alerts := a.watchdog.Check()
 	// Count BEFORE the nil-callback early return (#338): the metric
 	// covers every alert the watchdog raised, whether or not a host
@@ -558,6 +849,23 @@ func (a *Agent) drainWatchdogAlerts(haltedTurn bool) bool {
 				attribute.String(AttrMetricSessionID, a.sessionID),
 			))
 		}
+	}
+	// Structured non-terminal operator SSE event (#713, protocol v1.21.0).
+	// Runs outside the onWatchdogAlert==nil guard so attached operators
+	// receive early Warn alerts (such as spend-without-progress and
+	// near-duplicate-tool-call) well before any ceiling or halt.
+	for _, alert := range alerts {
+		scope := ""
+		if alert.Severity == watchdog.SeverityCritical {
+			scope = alert.Scope.String()
+		}
+		a.emit(wire.EventWatchdogAlert, wire.WatchdogAlert{
+			Signal:   alert.Signal,
+			Severity: string(alert.Severity),
+			Scope:    scope,
+			Reason:   redactWatchdogReasonForSSE(alert.Reason),
+			Cleared:  alert.Cleared,
+		})
 	}
 	// Operator callback (the warn-mode surface). Runs regardless of
 	// enforce mode so operators still see the alert logged.
@@ -583,58 +891,75 @@ func (a *Agent) drainWatchdogAlerts(haltedTurn bool) bool {
 	return false
 }
 
-// enforceWatchdogInTurn is the in-turn arm of enforce mode (#705). It
-// runs from Run's event tap, right after the tool-call/result
-// observations, and halts a turn that is looping WHILE it loops.
+// redactWatchdogReasonForSSE strips embedded raw tool argument payloads
+// ("Args: ...") and raw tool error text ("Last error: ...") from a watchdog
+// Reason before broadcasting it on the attach SSE watchdog-alert stream (#713).
+// Pre-existing detectors embed up to 200 bytes of raw args or error text for
+// local operator logs; stripping them here keeps credentials, URLs with
+// embedded tokens, or secrets out of broadcast frames while preserving the
+// diagnostic prefix and operator-guidance suffix.
+func redactWatchdogReasonForSSE(reason string) string {
+	reason = redactWatchdogMarker(reason, "Args: ", ". If the agent is stuck")
+	reason = redactWatchdogMarker(reason, "Last error: ", "")
+	return reason
+}
+
+func redactWatchdogMarker(reason, label, trailingAnchor string) string {
+	idx := -1
+	if strings.HasPrefix(reason, label) {
+		idx = 0
+	} else if i := strings.Index(reason, " "+label); i >= 0 {
+		idx = i + 1
+	}
+	if idx < 0 {
+		return reason
+	}
+	prefix := reason[:idx] + label + "[redacted]"
+	rest := reason[idx+len(label):]
+	if trailingAnchor != "" {
+		// Use LastIndex so even if a raw payload contained the guidance
+		// phrase, only the real trailing operator guidance sentence survives.
+		if tailIdx := strings.LastIndex(rest, trailingAnchor); tailIdx >= 0 {
+			return prefix + rest[tailIdx:]
+		}
+	}
+	return prefix
+}
+
+// enforceWatchdogInTurn is the in-turn watchdog drain arm (#705, #713). It
+// runs from Run's event tap right after tool-call, tool-result, or spend
+// observations land so alerts surface live mid-turn across warn, feedback,
+// and enforce modes, and Critical alerts under enforce halt a looping turn
+// WHILE it loops.
 //
-// Why a second call site. Until this, every watchdog decision happened
-// at a turn boundary: observations accumulated during the turn and
-// drainWatchdogAlerts ran from the post-turn cleanup. That is fine for
-// a loop spread across turns — turn N trips, turn N+1 is refused at
-// preflight. It is useless for a loop INSIDE one turn, which is the
-// shape the tool-calling flow actually produces: the model emits a
-// tool call, the flow executes it and calls the model again, all
-// within a single Run. An agent stuck in that inner loop never reaches
-// the post-turn hook, so the backstop that the boot line advertises as
-// "halts the agent" cannot fire at all, and nothing is logged either.
-// The cost ceiling has the same structural blind spot and needed its
-// own out-of-band re-check to work around it (#362, see Run).
+// Why live in-turn draining matters for every mode (#705, #713): an agent
+// loop runs inside one Agent.Run turn (model -> tool -> model -> tool), so
+// draining only at the post-turn boundary delays operator stderr logs and
+// watchdog-alert SSE events until after a runaway has already finished
+// burning budget, and leaves enforce unable to cancel an in-flight loop.
+// Under warn and feedback modes, drainWatchdogAlerts emits watchdog-alert,
+// updates OTel counters, runs the operator callback, and (for feedback)
+// queues next-turn guidance without cutting the turn — halting remains
+// gated on a.watchdogEnforce inside drainWatchdogAlerts. If the model later
+// speaks during the same turn, observeAssistantTextForWatchdog drops any
+// queued ClearsOnText feedback (#1166).
 //
 // Called only when an observation actually landed this event (see the
 // bool the observe helpers return): a signal can only newly trip on a
 // new observation, so re-checking on every text delta of a streaming
 // turn would be pure mutex traffic.
 //
-// Enforce only. Below enforce nothing halts, so nothing is drained
-// early: warn's contract is an operator log line and feedback queues
-// the observation for the NEXT turn's prompt, so draining either one
-// sooner would only change when a human or the model reads it. Under
-// enforce those two surfaces do fire earlier, which is the point —
-// the log line should precede the halt it explains. Legacy timing for
-// them: warn's contract is an operator log line, and feedback queues
-// the observation for the NEXT turn's prompt, so draining early would
-// change when the model sees its own correction. Enforce's contract is
-// "stop", and stopping is worth doing at the first opportunity.
-//
-// Interrupt() is the same mechanism an operator /interrupt uses, so the
-// turn unwinds through the ordinary cancelled-runCtx path: the event
-// stream ends, cleanup runs, and the post-turn drain is a no-op because
-// Check() already emptied the buffer and maybeTripWatchdog is
-// idempotent. It does NOT set pendingInterruptAudit — that flag is
-// only raised by MarkInterruptPending from the attach handler — so a
-// watchdog halt is never mislabeled as an operator interrupt. The
-// cleanup DOES report the cancellation as a `canceled` turn-error —
-// that is the cut turn's accurate outcome and its only terminal frame,
-// now that the trip has its own non-terminal event to ride (#891,
-// replacing #818's suppression).
+// Under enforce, Interrupt() uses the same mechanism as an operator
+// /interrupt, so the turn unwinds through the ordinary cancelled-runCtx
+// path without setting pendingInterruptAudit.
 func (a *Agent) enforceWatchdogInTurn() {
-	if a == nil || a.watchdog == nil || !a.watchdogEnforce {
+	if a == nil || a.watchdog == nil {
 		return
 	}
-	if a.watchdogStopped() {
+	if a.watchdogEnforce && a.watchdogStopped() {
 		return
 	}
-	a.drainWatchdogAlerts(true)
+	a.drainWatchdogAlerts(a.watchdogEnforce)
 }
 
 // watchdogStopped reports whether the watchdog has already stopped
@@ -824,6 +1149,7 @@ func (a *Agent) ResetWatchdog() {
 	if a == nil {
 		return
 	}
+	a.watchdogSpendMu.Lock()
 	a.mu.Lock()
 	a.watchdogTripped = false
 	a.watchdogReason = ""
@@ -831,9 +1157,21 @@ func (a *Agent) ResetWatchdog() {
 	a.watchdogTurnCutStreak = 0
 	w := a.watchdog
 	a.mu.Unlock()
+	a.watchdogSpendSeeded = false
+	a.watchdogTurnMadeProgress = false
+	a.watchdogLastCostUSD = 0
+	a.watchdogLastTurns = 0
+	a.watchdogLastNonSideTurns = 0
 	if w != nil {
 		w.Reset()
 	}
+	// Re-anchor the spend baseline atomically to current tracker totals so
+	// an operator ResetWatchdog invoked while a turn is active continues
+	// monitoring post-reset spend within that turn without counting
+	// pre-reset historical spend (#713). When a.tracker == nil this is a
+	// no-op and watchdogSpendSeeded stays false.
+	a.anchorWatchdogSpendLocked(w)
+	a.watchdogSpendMu.Unlock()
 	// Release any wake the halt swallowed, so input queued behind the
 	// trip drives the next turn instead of waiting for the next inject
 	// to arrive (#1040). No-op when the cost ceiling is also tripped —
@@ -857,12 +1195,19 @@ func (a *Agent) resetWatchdogSignals() {
 	if a == nil {
 		return
 	}
+	a.watchdogSpendMu.Lock()
 	a.mu.Lock()
 	w := a.watchdog
 	a.mu.Unlock()
+	a.watchdogSpendSeeded = false
+	a.watchdogTurnMadeProgress = false
+	a.watchdogLastCostUSD = 0
+	a.watchdogLastTurns = 0
+	a.watchdogLastNonSideTurns = 0
 	if w != nil {
 		w.Reset()
 	}
+	a.watchdogSpendMu.Unlock()
 }
 
 // WatchdogTripped reports whether the agent is currently blocking new

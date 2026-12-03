@@ -29,6 +29,7 @@ import (
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/pkg/agent/internal/subsession"
@@ -893,5 +894,39 @@ func TestInTurnBound_FixedOverheadAboveCeilingDoesNotCutLoopAfterCompaction(t *t
 	a.observeContextGrowth(toolResultEvent("kubectl", bytesForTokens(trig.TriggerTokens)))
 	if !a.ContextBudgetCut() {
 		t.Fatalf("expected Turn 2 cut once growth exceeded baseline+trigger (%d)", fixedOverhead+trig.TriggerTokens)
+	}
+}
+
+// TestObserveContextGrowth_SkipsCutOnRequestedToolConfirmations proves that
+// a FunctionResponse carrying Actions.RequestedToolConfirmations records its
+// pending bytes and marks compaction pending (Arm 1) without triggering Arm 2
+// or calling Interrupt before ADK persists and yields the companion
+// adk_request_confirmation park event (#1298).
+func TestObserveContextGrowth_SkipsCutOnRequestedToolConfirmations(t *testing.T) {
+	t.Parallel()
+	comp := &DefaultCompactor{Threshold: 0.021}
+	a := budgetAgentInMemory(t, "s-1298-park", soakModel1M, 10_000, comp)
+
+	parkedEv := toolResultEvent("kubectl", bytesForTokens(40_000))
+	parkedEv.Actions.RequestedToolConfirmations = map[string]toolconfirmation.ToolConfirmation{
+		"call-write-1": {Hint: "approve write"},
+	}
+
+	a.observeContextGrowth(parkedEv)
+	if a.ContextBudgetCut() {
+		t.Fatalf("ContextBudgetCut = true on FunctionResponse with RequestedToolConfirmations, want false")
+	}
+	if !a.compactionPendingForTest() {
+		t.Errorf("compactionPending = false after oversized FunctionResponse with RequestedToolConfirmations, want true")
+	}
+	if got := a.tracker.PendingContextBytes(); got <= 0 {
+		t.Errorf("PendingContextBytes = %d, want > 0", got)
+	}
+
+	// A subsequent normal FunctionResponse (without RequestedToolConfirmations)
+	// still cuts as usual.
+	a.observeContextGrowth(toolResultEvent("kubectl", bytesForTokens(1_000)))
+	if !a.ContextBudgetCut() {
+		t.Fatalf("ContextBudgetCut = false on normal FunctionResponse after park check, want true")
 	}
 }

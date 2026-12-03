@@ -1839,6 +1839,21 @@ func (a *Agent) Compactor() Compactor {
 	return a.compactor
 }
 
+// ArmCompactionAfterCut marks compaction pending with urgent post-cut
+// priority so the next Run compacts history before invoking the model
+// (#1298). No-op when no compactor is configured. Used by autonomous.Resume
+// when recovering from a checkpoint written after an in-turn context-budget
+// cut so the newly built Agent preserves the cut-then-compact guarantee.
+func (a *Agent) ArmCompactionAfterCut() {
+	if a == nil || a.compactor == nil {
+		return
+	}
+	a.mu.Lock()
+	a.compactionPending = true
+	a.compactionAfterCut = true
+	a.mu.Unlock()
+}
+
 // CompactionsDone reports how many compaction boundaries (summarized or
 // mechanical) this Agent has persisted in this process. Multi-turn
 // drivers such as pkg/agent/autonomous read it across turns to confirm

@@ -856,4 +856,32 @@ func TestAutonomous_DeferredResumptionsPreserveConsecutiveContextCuts(t *testing
 	if res3.Turns != maxConsecutiveContextCuts {
 		t.Errorf("Resume 2 Turns = %d, want %d", res3.Turns, maxConsecutiveContextCuts)
 	}
+	// Both Resume 1 and Resume 2 must have armed and run pre-turn compaction
+	// on their newly built Agents before issuing the resumed model request.
+	llm.mu.Lock()
+	summariesBeforeAbort := llm.summaryCalls
+	llm.mu.Unlock()
+	if summariesBeforeAbort < 2 {
+		t.Errorf("summaryCalls across deferred resumes = %d, want >= 2 (ArmCompactionAfterCut must compact before resumed turns)", summariesBeforeAbort)
+	}
+
+	// Resume 3 after StopReasonRetryAborted (operator resuming an aborted run):
+	// must compact the oversized history AND reset consecutiveContextCuts so
+	// the resumed run gets a fresh cut budget instead of aborting on cut #1.
+	_, buildRes4, tr4 := newRun()
+	res4, err := Resume(context.Background(), buildRes4, ref,
+		WithMaxTurns(20),
+		WithMaxDefer(50*time.Millisecond),
+		WithScheduler(coretools.ExitOnDeferScheduler()),
+		WithTracker(tr4, usage.Pricing{}),
+	)
+	if err != nil || res4.Reason != StopReasonDeferred {
+		t.Fatalf("Resume 3 after abort = (%+v, %v), want StopReasonDeferred (fresh cut budget)", res4, err)
+	}
+	llm.mu.Lock()
+	summariesAfterAbortResume := llm.summaryCalls
+	llm.mu.Unlock()
+	if summariesAfterAbortResume <= summariesBeforeAbort {
+		t.Errorf("summaryCalls after abort resume = %d, want > %d (must compact before resumed turn)", summariesAfterAbortResume, summariesBeforeAbort)
+	}
 }

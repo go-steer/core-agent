@@ -93,7 +93,12 @@ func (a *Agent) observeContextGrowth(ev *session.Event) {
 	if n := contextGrowthBytes(ev); n > 0 {
 		a.tracker.AddPendingContextBytes(n)
 	}
-	a.enforceContextBudget(true)
+	// A FunctionResponse carrying RequestedToolConfirmations is followed
+	// immediately by ADK's adk_request_confirmation park event, which
+	// terminates the turn without another model call. Run Arm 1 so pending
+	// compaction is armed, but never cut/interrupt before ADK persists and
+	// yields the park event (#1298).
+	a.enforceContextBudget(true, len(ev.Actions.RequestedToolConfirmations) == 0)
 }
 
 // contextGrowthBytes measures what an event adds to the conversation
@@ -168,20 +173,20 @@ func (a *Agent) inTurnContextCeiling(window int) (limit, trigger int) {
 // would mean a turn with no tool calls paying for a threshold evaluation
 // on every streamed text delta.
 func (a *Agent) enforceContextBudgetInTurn() {
-	a.enforceContextBudget(false)
+	a.enforceContextBudget(false, true)
 }
 
-// enforceContextBudget evaluates Arm 1 (mark compaction pending) and
-// Arm 2 (cut the turn before context balloons past the effective
-// ceiling: min(multiplier * triggerTokens, ContextBudgetHardCeiling *
-// window), #1298).
+// enforceContextBudget evaluates Arm 1 (mark compaction pending) and,
+// when allowCut is true, Arm 2 (cut the turn before context balloons
+// past the effective ceiling: min(multiplier * triggerTokens,
+// ContextBudgetHardCeiling * window), #1298).
 //
 // When allowMeasuredOnly is true (called right after a FunctionResponse
 // arrived mid-turn), the check still runs even if that tool response
 // added 0 bytes — a sequence of small tool calls can push the measured
 // PromptTokenCount itself past the in-turn bound before the next tool
 // returns an empty payload.
-func (a *Agent) enforceContextBudget(allowMeasuredOnly bool) {
+func (a *Agent) enforceContextBudget(allowMeasuredOnly, allowCut bool) {
 	if a == nil || a.tracker == nil {
 		return
 	}
@@ -202,6 +207,9 @@ func (a *Agent) enforceContextBudget(allowMeasuredOnly bool) {
 		a.mu.Lock()
 		a.compactionPending = true
 		a.mu.Unlock()
+	}
+	if !allowCut {
+		return
 	}
 
 	// Arm 2: the in-turn cut ceiling — the lower of the compactor's

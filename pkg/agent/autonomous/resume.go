@@ -160,6 +160,22 @@ func Resume(ctx context.Context, build ResumeBuildFunc, ref SessionRef, opts ...
 		return res, err
 	}
 
+	// Preserve the cut-then-compact guarantee across deferred wakes and
+	// restarts (#1298): the newly built Agent does not carry the prior
+	// process's in-memory compactionPending flag.
+	if found && latest.ConsecutiveContextCuts > 0 {
+		a.ArmCompactionAfterCut()
+	}
+
+	// Carry consecutiveContextCuts across in-progress crash checkpoints
+	// (empty StopReason) and deferred wakes (StopReasonDeferred), but reset
+	// after a terminal interruption such as StopReasonRetryAborted so an
+	// operator resuming an aborted run gets a fresh cut allowance (#1298).
+	restoredContextCuts := 0
+	if found && (latest.StopReason == "" || StopReason(latest.StopReason) == StopReasonDeferred) {
+		restoredContextCuts = latest.ConsecutiveContextCuts
+	}
+
 	loop := &turnLoop{
 		callerPrefix:  "agent: Resume",
 		ctx:           ctx,
@@ -185,7 +201,7 @@ func Resume(ctx context.Context, build ResumeBuildFunc, ref SessionRef, opts ...
 		// would let the first idle turn after the restart overwrite it,
 		// which is #731 with an extra step.
 		haveSubstantive:        latest.FinalTextSubstantive,
-		consecutiveContextCuts: latest.ConsecutiveContextCuts,
+		consecutiveContextCuts: restoredContextCuts,
 		lock:                   lock,
 	}
 	return loop.run()

@@ -899,13 +899,15 @@ func TestInTurnBound_FixedOverheadAboveCeilingDoesNotCutLoopAfterCompaction(t *t
 
 // TestObserveContextGrowth_SkipsCutOnRequestedToolConfirmations proves that
 // a FunctionResponse carrying Actions.RequestedToolConfirmations records its
-// pending bytes and marks compaction pending (Arm 1) without triggering Arm 2
-// or calling Interrupt before ADK persists and yields the companion
-// adk_request_confirmation park event (#1298).
+// pending bytes without arming compactionPending or cutting the turn before
+// ADK persists and yields the companion adk_request_confirmation park event,
+// and that a FunctionResponse RunContent resume defers pending compaction so
+// it cannot slice away the parked confirmation call (#1298).
 func TestObserveContextGrowth_SkipsCutOnRequestedToolConfirmations(t *testing.T) {
 	t.Parallel()
 	comp := &DefaultCompactor{Threshold: 0.021}
 	a := budgetAgentInMemory(t, "s-1298-park", soakModel1M, 10_000, comp)
+	plantEvent(t, a, genai.RoleUser, "run write tool")
 
 	parkedEv := toolResultEvent("kubectl", bytesForTokens(40_000))
 	parkedEv.Actions.RequestedToolConfirmations = map[string]toolconfirmation.ToolConfirmation{
@@ -916,11 +918,27 @@ func TestObserveContextGrowth_SkipsCutOnRequestedToolConfirmations(t *testing.T)
 	if a.ContextBudgetCut() {
 		t.Fatalf("ContextBudgetCut = true on FunctionResponse with RequestedToolConfirmations, want false")
 	}
-	if !a.compactionPendingForTest() {
-		t.Errorf("compactionPending = false after oversized FunctionResponse with RequestedToolConfirmations, want true")
+	if a.compactionPendingForTest() {
+		t.Errorf("compactionPending = true on FunctionResponse with RequestedToolConfirmations, want false")
 	}
 	if got := a.tracker.PendingContextBytes(); got <= 0 {
 		t.Errorf("PendingContextBytes = %d, want > 0", got)
+	}
+
+	// Even if compactionPending was armed at turn end (e.g. post-turn hook),
+	// a FunctionResponse RunContent resume (such as adk_request_confirmation)
+	// must defer pending-compaction instead of writing a boundary over the
+	// parked confirmation call.
+	a.ArmCompactionAfterCut()
+	tpResume := &turnPrep{ctx: context.Background(), hasContent: true, hasFunctionResponse: true}
+	if err := a.runPreTurn(tpResume, preTurnSteps); err != nil {
+		t.Fatalf("runPreTurn(hasFunctionResponse=true): %v", err)
+	}
+	if !a.compactionPendingForTest() {
+		t.Fatalf("compactionPending was drained during FunctionResponse RunContent resume; must defer to preserve parked confirmation")
+	}
+	if got := a.CompactionsDone(); got != 0 {
+		t.Fatalf("CompactionsDone = %d during FunctionResponse RunContent resume, want 0", got)
 	}
 
 	// A subsequent normal FunctionResponse (without RequestedToolConfirmations)

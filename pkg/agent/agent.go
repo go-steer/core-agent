@@ -1952,6 +1952,18 @@ func (a *Agent) RunContent(ctx context.Context, msg *genai.Content) iter.Seq2[*s
 	return a.runTurn(ctx, "", msg)
 }
 
+func contentHasFunctionResponse(msg *genai.Content) bool {
+	if msg == nil {
+		return false
+	}
+	for _, p := range msg.Parts {
+		if p != nil && p.FunctionResponse != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) iter.Seq2[*session.Event, error] {
 	// Everything between here and the runner call is the pre-turn
 	// pipeline (#659): an ordered list of small steps whose sequence is
@@ -1979,7 +1991,12 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 			yield(nil, err)
 		}
 	}
-	tp := &turnPrep{ctx: ctx, prompt: prompt, hasContent: msg != nil}
+	tp := &turnPrep{
+		ctx:                 ctx,
+		prompt:              prompt,
+		hasContent:          msg != nil,
+		hasFunctionResponse: contentHasFunctionResponse(msg),
+	}
 	if err := a.runPreTurn(tp, preTurnSteps); err != nil {
 		return func(yield func(*session.Event, error) bool) {
 			a.recordInvocation(0, err)

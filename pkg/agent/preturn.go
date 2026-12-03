@@ -81,6 +81,13 @@ type turnPrep struct {
 	// their queues intact for the next text-prompt turn instead of draining
 	// into an unused tp.prompt string (#1469).
 	hasContent bool
+
+	// hasFunctionResponse is true when RunContent carries a FunctionResponse
+	// part (e.g. an adk_request_confirmation approval resume). Boundary-
+	// writing steps (pending-checkpoint, pending-compaction) defer on these
+	// turns so a newly appended boundary never slices away the parked
+	// FunctionCall before ADK processes the confirmation response (#1298).
+	hasFunctionResponse bool
 }
 
 // preTurnStep is one ordered stage of the pipeline.
@@ -197,12 +204,24 @@ var preTurnSteps = []preTurnStep{
 		enforces: "Before pending-compaction: a checkpoint subsumes the slicing baseline, " +
 			"making any pending compaction redundant for the same span. Reversed, the " +
 			"turn pays for a summarization it is about to discard.",
-		run: func(a *Agent, tp *turnPrep) error { a.runPendingCheckpoint(tp.ctx); return nil },
+		run: func(a *Agent, tp *turnPrep) error {
+			if tp.hasFunctionResponse {
+				return nil
+			}
+			a.runPendingCheckpoint(tp.ctx)
+			return nil
+		},
 	},
 	{
 		name:     "pending-compaction",
 		enforces: "After pending-checkpoint, and before the request is built against this history.",
-		run:      func(a *Agent, tp *turnPrep) error { a.runPendingCompaction(tp.ctx); return nil },
+		run: func(a *Agent, tp *turnPrep) error {
+			if tp.hasFunctionResponse {
+				return nil
+			}
+			a.runPendingCompaction(tp.ctx)
+			return nil
+		},
 	},
 	{
 		name: "snapshot-turn-start-cost",

@@ -414,6 +414,7 @@ var fatalLeafTargets = []string{
 	"allow_metadata_endpoints",
 	"max_session_cost_usd",
 	"max_turn_cost_usd",
+	"max_daily_cost_usd",
 	"budgets",
 	"max_cost_usd",
 	"max_turns",

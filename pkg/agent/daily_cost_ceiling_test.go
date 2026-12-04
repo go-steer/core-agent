@@ -1838,13 +1838,18 @@ func TestDailyCostCeiling_InnocentSiblingCutResetsPerTurnStreak(t *testing.T) {
 
 // TestRunOneShot_WithUsageTrackerOverrideRecordsDailySpend proves that when a
 // caller supplies a custom tracker via OneShotConfig.AgentOptions
-// (WithUsageTracker), RunOneShot attaches the rolling 24h spend hook to the
-// agent's active tracker so turns are still counted toward MaxDailyUSD (#1275).
+// (WithUsageTracker), RunOneShot chains its rolling 24h spend hook via
+// PushOnTurn so BOTH the caller's existing SetOnTurn observer AND daily spend
+// tracking receive turns, and detaches cleanly on exit (#1275).
 func TestRunOneShot_WithUsageTrackerOverrideRecordsDailySpend(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	appName := "app-oneshot-custom-tracker-" + t.Name()
 	customTr := usage.NewTracker()
+	var callerObserved atomic.Int32
+	customTr.SetOnTurn(func(usage.Turn) {
+		callerObserved.Add(1)
+	})
 
 	llm := &countedCostLLM{
 		name: pricedModel,
@@ -1871,7 +1876,114 @@ func TestRunOneShot_WithUsageTrackerOverrideRecordsDailySpend(t *testing.T) {
 	if res.Usage.CostUSD <= 0 {
 		t.Fatalf("OneShotResult.Usage.CostUSD = %v, want > 0 from custom tracker", res.Usage.CostUSD)
 	}
-	if got := SharedDailySpendUSD(appName); got <= 0 {
-		t.Fatalf("SharedDailySpendUSD(%q) = %v, want > 0 (custom tracker turns must be recorded)", appName, got)
+	if got := callerObserved.Load(); got != 1 {
+		t.Fatalf("caller SetOnTurn observer count = %d, want 1 (RunOneShot must not clobber caller observer)", got)
+	}
+	beforeAfter := SharedDailySpendUSD(appName)
+	if beforeAfter <= 0 {
+		t.Fatalf("SharedDailySpendUSD(%q) = %v, want > 0 (custom tracker turns must be recorded)", appName, beforeAfter)
+	}
+	// After RunOneShot returns, the facade hook must be detached while the
+	// caller's own SetOnTurn observer continues receiving turns.
+	customTr.AppendUsage(pricedModel, usage.TurnUsage{InputTokens: 1_000_000}, usage.Pricing{InputPerMTok: 1.0})
+	if got := callerObserved.Load(); got != 2 {
+		t.Fatalf("caller SetOnTurn observer count after RunOneShot = %d, want 2", got)
+	}
+	if after := SharedDailySpendUSD(appName); after != beforeAfter {
+		t.Fatalf("SharedDailySpendUSD changed after RunOneShot exit (%v -> %v); facade hook leaked", beforeAfter, after)
+	}
+}
+
+// TestAddDailyCostBudget_WakesStrandedInboxOnUnlatchedSibling proves that
+// raising MaxDailyUSD via AddDailyCostBudget on an unlatched sibling session
+// releases a wake when inbox messages were stranded by prior daily-cap
+// preflight refusals (#1275).
+func TestAddDailyCostBudget_WakesStrandedInboxOnUnlatchedSibling(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a, err := New(&countedCostLLM{name: pricedModel},
+		WithSession("u-wake-daily", "s-wake-daily"),
+		WithCostCeiling(CostCeiling{MaxDailyUSD: 50.0}),
+		WithDailySpendSource(func(context.Context) (float64, error) { return 55.0, nil }),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	wakeCh := a.WakeRequested()
+	if err := a.Inject("stranded prompt"); err != nil {
+		t.Fatalf("Inject: %v", err)
+	}
+	// Drain the initial inject wake as WakeLoop would before preflight refuses.
+	select {
+	case <-wakeCh:
+	default:
+		t.Fatal("expected initial wake from Inject")
+	}
+	// Run refuses at preflight-cost-ceiling, leaving the message in inbox.
+	var runErr error
+	for _, err := range a.Run(ctx, "") {
+		if err != nil {
+			runErr = err
+		}
+	}
+	if !IsCostCeilingExceeded(runErr) {
+		t.Fatalf("Run err = %v, want IsCostCeilingExceeded", runErr)
+	}
+	if tripped, _ := a.CostCeilingTripped(); tripped {
+		t.Fatal("expected unlatched sibling session (CostCeilingTripped=false)")
+	}
+	if a.PendingInboxCount() == 0 {
+		t.Fatal("expected stranded message still in inbox")
+	}
+	// Raising MaxDailyUSD must fire WakeRequested so WakeLoop drains the inbox.
+	if _, err := a.AddDailyCostBudget(10.0); err != nil {
+		t.Fatalf("AddDailyCostBudget: %v", err)
+	}
+	select {
+	case <-wakeCh:
+	default:
+		t.Fatal("AddDailyCostBudget did not fire WakeRequested for stranded inbox message")
+	}
+}
+
+// TestEnforceDailyCostCeiling_DoesNotAdvancePastUncommittedOnTurn proves that
+// enforceDailyCostCeiling only advances lastDailyCheckTurns for turns whose
+// SetOnTurn store write completed before the clean dailySpendUSD read, so a
+// concurrent side turn whose SpendStore write commits later still latches a
+// durable daily halt on the post-turn enforcement pass (#1275).
+func TestEnforceDailyCostCeiling_DoesNotAdvancePastUncommittedOnTurn(t *testing.T) {
+	t.Parallel()
+	tr := usage.NewTracker()
+	var storeSpend atomic.Int64
+	tr.SetOnTurn(func(turn usage.Turn) {
+		storeSpend.Add(int64(math.Round(turn.CostUSD)))
+	})
+	a, err := New(&countedCostLLM{name: pricedModel},
+		WithSession("u-enforce-wm", "s-enforce-wm"),
+		WithUsageTracker(tr),
+		WithCostCeiling(CostCeiling{MaxDailyUSD: 10.0}),
+		WithDailySpendSource(func(context.Context) (float64, error) {
+			return float64(storeSpend.Load()), nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a.snapshotTurnStartCost()
+	// Concurrent subagent appends $12 to parent tracker with notify deferred
+	// (onTurnSeq == 0, store still at $0).
+	_, notify := tr.AppendSideUsageDeferred(pricedModel, usage.TurnUsage{InputTokens: 1_000_000}, usage.Pricing{InputPerMTok: 12.0})
+	// In-turn check sees $0 < $10; must NOT advance lastDailyCheckTurns to 1.
+	if a.maybeEnforceCostCeiling(true) {
+		t.Fatal("unexpected trip while storeSpend=0")
+	}
+	// Now the subagent's onTurn commits $12 to the external store.
+	notify()
+	// Post-turn check sees $12 >= $10 and billedHere=true -> must latch halt!
+	if !a.maybeEnforceCostCeiling(false) {
+		t.Fatal("post-turn enforceDailyCostCeiling failed to trip after deferred onTurn committed $12")
+	}
+	if tripped, _ := a.CostCeilingTripped(); !tripped {
+		t.Fatal("CostCeilingTripped = false after post-turn daily over-cap commit, want true")
 	}
 }

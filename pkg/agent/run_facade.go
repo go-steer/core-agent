@@ -230,23 +230,26 @@ func RunOneShot(ctx context.Context, cfg OneShotConfig, prompt string) (*OneShot
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = a.EndSession(context.Background()) }()
 	resolvedApp := a.AppName()
 	appNameRef.Store(&resolvedApp)
-	// Attach the spend hook to the Agent's active tracker (not the internal
-	// default) so a custom tracker supplied via cfg.AgentOptions (e.g.
-	// WithUsageTracker) still records turns into the rolling 24h cap (#1275).
+	// Chain the spend hook onto the Agent's active tracker via PushOnTurn so a
+	// caller-supplied tracker (WithUsageTracker in cfg.AgentOptions) keeps its
+	// own SetOnTurn observer intact while still recording turns into the
+	// rolling 24h cap, and unregister cleanly after EndSession completes (#1275).
 	effectiveTracker := a.Tracker()
 	if effectiveTracker == nil {
 		effectiveTracker = tracker
 	}
+	var detachSpendHook func()
 	if cfg.EventLog != nil && cfg.EventLog.Spend != nil {
-		wireFacadeSpendLedger(ctx, cfg.EventLog.Spend, effectiveTracker, resolvedApp, a.UserID(), a.SessionID())
+		detachSpendHook = wireFacadeSpendLedger(ctx, cfg.EventLog.Spend, effectiveTracker, resolvedApp, a.UserID(), a.SessionID())
 	} else {
-		effectiveTracker.SetOnTurn(func(turn usage.Turn) {
+		detachSpendHook = effectiveTracker.PushOnTurn(func(turn usage.Turn) {
 			RecordSharedDailySpend(resolvedApp, turn)
 		})
 	}
+	defer detachSpendHook()
+	defer func() { _ = a.EndSession(context.Background()) }()
 
 	return collectFacadeTurn(ctx, a, prompt, effectiveTracker, llm.Name())
 }
@@ -1894,15 +1897,15 @@ func facadeDurableSpendTotal(ctx context.Context, store *eventlog.SpendStore, ap
 	return facadePendingSpendBuf.total(ctx, store, app)
 }
 
-func wireFacadeSpendLedger(ctx context.Context, store *eventlog.SpendStore, tracker *usage.Tracker, app, user, sid string) {
+func wireFacadeSpendLedger(ctx context.Context, store *eventlog.SpendStore, tracker *usage.Tracker, app, user, sid string) func() {
 	if store == nil || tracker == nil {
-		return
+		return func() {}
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	baseCtx := context.WithoutCancel(ctx)
-	tracker.SetOnTurn(func(turn usage.Turn) {
+	return tracker.PushOnTurn(func(turn usage.Turn) {
 		writeCtx, cancel := context.WithTimeout(baseCtx, facadeSpendWriteTimeout)
 		defer cancel()
 		at := turn.At.UTC()

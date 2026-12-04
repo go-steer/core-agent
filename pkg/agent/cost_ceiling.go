@@ -389,12 +389,19 @@ func (a *Agent) AddDailyCostBudget(usd float64) (CostCeiling, error) {
 		return a.CostCeilingLimits(), fmt.Errorf("additional budget must be a finite number > 0, got %v", usd)
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.costCeiling.MaxDailyUSD <= 0 {
-		return a.costCeiling, errors.New("no daily cost ceiling is configured; nothing to raise")
+		lim := a.costCeiling
+		a.mu.Unlock()
+		return lim, errors.New("no daily cost ceiling is configured; nothing to raise")
 	}
 	a.costCeiling.MaxDailyUSD += usd
-	return a.costCeiling, nil
+	lim := a.costCeiling
+	a.mu.Unlock()
+	// Wake a loop whose inbox messages or background alerts were stranded by
+	// prior daily-cap preflight refusals on an unlatched sibling session
+	// (#1275). No-op when another halt stands or both queues are empty.
+	a.releaseFencedWake()
+	return lim, nil
 }
 
 // WouldRetripDailyCostCeiling reports whether rolling 24-hour spend is
@@ -594,10 +601,27 @@ func (a *Agent) maybeEnforceCostCeilingWithContext(ctx context.Context, haltedTu
 	}
 }
 
+func committedTurnsUpTo(seqs []uint64, wm uint64) int {
+	n := 0
+	for _, seq := range seqs {
+		if seq > 0 && seq <= wm {
+			n++
+		}
+	}
+	return n
+}
+
 func (a *Agent) enforceDailyCostCeiling(ctx context.Context, haltedTurn bool, prevDailyTurns int, maxDaily float64) bool {
-	var turnsBefore int
+	var (
+		wmBefore    uint64
+		turnsBefore int
+	)
 	if a.tracker != nil {
-		turnsBefore = a.tracker.Totals().Turns
+		if a.dailySpendSource != nil {
+			wmBefore = a.tracker.OnTurnWatermark()
+		} else {
+			turnsBefore = a.tracker.Totals().Turns
+		}
 	}
 	dailyCost, err := a.dailySpendUSD(ctx)
 	if err != nil {
@@ -608,8 +632,13 @@ func (a *Agent) enforceDailyCostCeiling(ctx context.Context, haltedTurn bool, pr
 	}
 	if dailyCost < maxDaily {
 		if a.tracker != nil {
+			committed := turnsBefore
+			if a.dailySpendSource != nil {
+				_, seqs := a.tracker.AllWithOnTurnSeq()
+				committed = committedTurnsUpTo(seqs, wmBefore)
+			}
 			a.mu.Lock()
-			a.lastDailyCheckTurns = turnsBefore
+			a.lastDailyCheckTurns = committed
 			a.mu.Unlock()
 		}
 		return false
@@ -1122,9 +1151,13 @@ func (a *Agent) tryReservePreflightOnce(
 	definiteDaily := dailySnap.spent
 	effectiveDaily := dailySnap.spent
 	billedHere := false
-	var turnCount int
+	var (
+		turnCount  int
+		onTurnSeqs []uint64
+	)
 	if a.tracker != nil {
-		turns, onTurnSeqs := a.tracker.AllWithOnTurnSeq()
+		var turns []usage.Turn
+		turns, onTurnSeqs = a.tracker.AllWithOnTurnSeq()
 		turnCount = len(turns)
 		billedHere = turnCount != a.lastDailyCheckTurns
 		turnCost = trackerTurnCost(turns) - a.turnStartCost
@@ -1171,7 +1204,11 @@ func (a *Agent) tryReservePreflightOnce(
 			return nil, retry, false, err
 		}
 		if a.tracker != nil {
-			a.lastDailyCheckTurns = turnCount
+			if a.dailySpendSource != nil {
+				a.lastDailyCheckTurns = committedTurnsUpTo(onTurnSeqs, dailySnap.wmBefore)
+			} else {
+				a.lastDailyCheckTurns = turnCount
+			}
 		}
 	}
 	release, settle := a.reservePreflightEstimateLocked(call, modelName, isChild, inputCost, live)

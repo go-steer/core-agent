@@ -85,4 +85,12 @@ func TestLoad_MaxDailyCostUSD(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("close typo fails Load fatally", func(t *testing.T) {
+		t.Parallel()
+		_, err := Load(writeCfg(t, `{"agent":{"max_daily_cot_us":50}}`))
+		if err == nil {
+			t.Fatalf("Load(typo max_daily_cot_us) = nil, want fatal unknown-key error")
+		}
+	})
 }

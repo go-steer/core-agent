@@ -1973,10 +1973,15 @@ func TestEnforceDailyCostCeiling_DoesNotAdvancePastUncommittedOnTurn(t *testing.
 	// Concurrent subagent appends $12 to parent tracker with notify deferred
 	// (onTurnSeq == 0, store still at $0).
 	_, notify := tr.AppendSideUsageDeferred(pricedModel, usage.TurnUsage{InputTokens: 1_000_000}, usage.Pricing{InputPerMTok: 12.0})
-	// In-turn check sees $0 < $10; must NOT advance lastDailyCheckTurns to 1.
+	// In-turn check, pre-turn preflight, and snapshotTurnStartCost see $0 < $10;
+	// none of them may advance lastDailyCheckTurns past the uncommitted seq == 0 turn.
 	if a.maybeEnforceCostCeiling(true) {
 		t.Fatal("unexpected trip while storeSpend=0")
 	}
+	if err := a.preflightCostCeiling(); err != nil {
+		t.Fatalf("preflightCostCeiling while storeSpend=0: %v", err)
+	}
+	a.snapshotTurnStartCost()
 	// Now the subagent's onTurn commits $12 to the external store.
 	notify()
 	// Post-turn check sees $12 >= $10 and billedHere=true -> must latch halt!

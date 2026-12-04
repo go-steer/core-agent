@@ -1569,15 +1569,31 @@ func (a *Agent) snapshotTurnStartCost() {
 	}
 	a.mu.Lock()
 	if a.tracker != nil {
-		turns := a.tracker.All()
+		turns, seqs := a.tracker.AllWithOnTurnSeq()
 		a.turnStartCost = trackerTurnCost(turns)
 		a.turnPreflightBaseTurns = trackerModelTurnCounts(turns)
-		a.lastDailyCheckTurns = len(turns)
+		if !a.dailyPreflightChecked {
+			if a.dailySpendSource != nil {
+				// Exclude turns whose SetOnTurn store write is still in flight
+				// (seq == 0) so a concurrent side turn appended right before
+				// turn start cannot evade durable halt latching (#1275).
+				committed := 0
+				for _, seq := range seqs {
+					if seq > 0 {
+						committed++
+					}
+				}
+				a.lastDailyCheckTurns = committed
+			} else {
+				a.lastDailyCheckTurns = len(turns)
+			}
+		}
 	} else {
 		a.turnStartCost = 0
 		a.turnPreflightBaseTurns = make(map[preflightTurnKey]int)
 		a.lastDailyCheckTurns = 0
 	}
+	a.dailyPreflightChecked = false
 	a.turnStartCostSet = true
 	a.turnPreflightReservedUSD = 0
 	a.turnPreflightInFlight = make(map[preflightTurnKey]int)
@@ -1624,6 +1640,10 @@ func (a *Agent) preflightCostCeilingWithContext(ctx context.Context) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
 	}
+	var wmBefore uint64
+	if a.tracker != nil && a.dailySpendSource != nil {
+		wmBefore = a.tracker.OnTurnWatermark()
+	}
 	dailySpent, err := a.dailySpendUSD(ctx)
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
@@ -1634,6 +1654,14 @@ func (a *Agent) preflightCostCeilingWithContext(ctx context.Context) error {
 	}
 	if dailySpent >= maxDaily {
 		return &costCeilingError{reason: refusalReason(dailySiblingCapReachedReason(dailySpent, maxDaily))}
+	}
+	if a.tracker != nil && a.dailySpendSource != nil {
+		_, seqs := a.tracker.AllWithOnTurnSeq()
+		committed := committedTurnsUpTo(seqs, wmBefore)
+		a.mu.Lock()
+		a.lastDailyCheckTurns = committed
+		a.dailyPreflightChecked = true
+		a.mu.Unlock()
 	}
 	return nil
 }

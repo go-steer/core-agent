@@ -21,10 +21,13 @@ import (
 	"fmt"
 	"io/fs"
 	"iter"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	adkagent "google.golang.org/adk/v2/agent"
@@ -185,11 +188,16 @@ func RunOneShot(ctx context.Context, cfg OneShotConfig, prompt string) (*OneShot
 	}
 	defer closeMem()
 
+	var appNameRef atomic.Pointer[string]
+	defaultApp := DefaultAppName
+	appNameRef.Store(&defaultApp)
+	dailySpendSource := facadeDailySpendSource(cfg, &appNameRef)
+
 	tracker := usage.NewTracker()
 	subagents, closeSubMem, err := buildFacadeSubagents(
 		ctx, cfg, loadedCfg, llm, provider, backend, gate, tracker, pricingCatalog,
 		rootTools, builtinTools, rootToolsets, appendPrompt, projectRoot, agentsDir,
-		memRouter, memSettings,
+		memRouter, memSettings, dailySpendSource,
 	)
 	defer closeSubMem()
 	if err != nil {
@@ -216,15 +224,34 @@ func RunOneShot(ctx context.Context, cfg OneShotConfig, prompt string) (*OneShot
 	opts := buildFacadeAgentOptions(
 		cfg, loadedCfg, backend, gate, tracker, pricingCatalog,
 		rootTools, rootToolsets, subagents, userInst, replacePrompt, appendPrompt,
-		memRouter, memSettings, durableOpts,
+		memRouter, memSettings, durableOpts, dailySpendSource,
 	)
 	a, err := New(llm, opts...)
 	if err != nil {
 		return nil, err
 	}
+	resolvedApp := a.AppName()
+	appNameRef.Store(&resolvedApp)
+	// Chain the spend hook onto the Agent's active tracker via PushOnTurn so a
+	// caller-supplied tracker (WithUsageTracker in cfg.AgentOptions) keeps its
+	// own SetOnTurn observer intact while still recording turns into the
+	// rolling 24h cap, and unregister cleanly after EndSession completes (#1275).
+	effectiveTracker := a.Tracker()
+	if effectiveTracker == nil {
+		effectiveTracker = tracker
+	}
+	var detachSpendHook func()
+	if cfg.EventLog != nil && cfg.EventLog.Spend != nil {
+		detachSpendHook = wireFacadeSpendLedger(ctx, cfg.EventLog.Spend, effectiveTracker, resolvedApp, a.UserID(), a.SessionID())
+	} else {
+		detachSpendHook = effectiveTracker.PushOnTurn(func(turn usage.Turn) {
+			RecordSharedDailySpend(resolvedApp, turn)
+		})
+	}
+	defer detachSpendHook()
 	defer func() { _ = a.EndSession(context.Background()) }()
 
-	return collectFacadeTurn(ctx, a, prompt, tracker, llm.Name())
+	return collectFacadeTurn(ctx, a, prompt, effectiveTracker, llm.Name())
 }
 
 // RunRecipe loads the recipe directory dir (containing .agents/config.json,
@@ -465,6 +492,9 @@ func mergeFacadeAgentConfig(dst, src *config.AgentConfig) {
 	}
 	if src.MaxSessionCostUSD != nil {
 		dst.MaxSessionCostUSD = src.MaxSessionCostUSD
+	}
+	if src.MaxDailyCostUSD != nil {
+		dst.MaxDailyCostUSD = src.MaxDailyCostUSD
 	}
 	if src.AutoContinue != nil {
 		dst.AutoContinue = src.AutoContinue
@@ -791,6 +821,7 @@ func buildFacadeSubagents(
 	projectRoot, agentsDir string,
 	memRouter *memory.Router,
 	memSettings MemorySettings,
+	dailySpendSource func(context.Context) (float64, error),
 ) ([]*Agent, func(), error) {
 	noop := func() {}
 	if len(loadedCfg.Subagents) == 0 {
@@ -819,7 +850,7 @@ func buildFacadeSubagents(
 		sub, closeSub, err := buildSingleFacadeSubagent(
 			ctx, cfg, spec, loadedCfg, subLLM, subBackend, gate, tracker, pricingCatalog,
 			rootTools, candidateTools, rootToolsets, appendPrompt, projectRoot, agentsDir,
-			memRouter, memSettings,
+			memRouter, memSettings, dailySpendSource,
 		)
 		closers = append(closers, closeSub)
 		if err != nil {
@@ -914,6 +945,7 @@ func buildSingleFacadeSubagent(
 	projectRoot, agentsDir string,
 	memRouter *memory.Router,
 	memSettings MemorySettings,
+	dailySpendSource func(context.Context) (float64, error),
 ) (*Agent, func(), error) {
 	noop := func() {}
 	preResolvedToolsets, hasPreResolved := cfg.SubagentToolsets[spec.Name]
@@ -969,7 +1001,9 @@ func buildSingleFacadeSubagent(
 		WithCostCeiling(CostCeiling{
 			MaxTurnUSD:    maxTurnUSD,
 			MaxSessionUSD: derefFloat64(loadedCfg.Agent.MaxSessionCostUSD),
+			MaxDailyUSD:   derefFloat64(loadedCfg.Agent.MaxDailyCostUSD),
 		}),
+		WithDailySpendSource(dailySpendSource),
 		WithThinkingLevel(loadedCfg.SubagentThinkingLevel(spec)),
 	}
 	if spec.OutputSchema != "" {
@@ -1472,6 +1506,7 @@ func buildFacadeAgentOptions(
 	memRouter *memory.Router,
 	memSettings MemorySettings,
 	durableOpts []Option,
+	dailySpendSource func(context.Context) (float64, error),
 ) []Option {
 	opts := []Option{
 		WithMode(ModeAutonomous),
@@ -1482,6 +1517,7 @@ func buildFacadeAgentOptions(
 		WithCostCeiling(CostCeiling{
 			MaxTurnUSD:    derefFloat64(loadedCfg.Agent.MaxTurnCostUSD),
 			MaxSessionUSD: derefFloat64(loadedCfg.Agent.MaxSessionCostUSD),
+			MaxDailyUSD:   derefFloat64(loadedCfg.Agent.MaxDailyCostUSD),
 		}),
 		WithCompactor(buildFacadeCompactor(loadedCfg.Compaction)),
 		WithMemory(memRouter, memSettings),
@@ -1535,12 +1571,383 @@ func buildFacadeAgentOptions(
 	if cfg.EventLog != nil {
 		opts = append(opts, WithEventLog(cfg.EventLog))
 	}
+	if dailySpendSource != nil {
+		opts = append(opts, WithDailySpendSource(dailySpendSource))
+	}
 	if cfg.SessionID != "" {
 		opts = append(opts, WithSession(defaultUserID, cfg.SessionID))
 	}
 	opts = append(opts, durableOpts...)
 	opts = append(opts, cfg.AgentOptions...)
 	return opts
+}
+
+func facadeDailySpendSource(cfg OneShotConfig, appNameRef *atomic.Pointer[string]) func(context.Context) (float64, error) {
+	resolveApp := func() string {
+		if appNameRef != nil {
+			if p := appNameRef.Load(); p != nil && *p != "" {
+				return *p
+			}
+		}
+		return DefaultAppName
+	}
+	if cfg.EventLog != nil && cfg.EventLog.Spend != nil {
+		spendStore := cfg.EventLog.Spend
+		return func(callCtx context.Context) (float64, error) {
+			return facadeDurableSpendTotal(callCtx, spendStore, resolveApp())
+		}
+	}
+	return func(context.Context) (float64, error) {
+		return SharedDailySpendUSD(resolveApp()), nil
+	}
+}
+
+const (
+	facadeSpendWriteTimeout      = 10 * time.Second
+	maxFacadePendingSpendRecords = 10_000
+	maxFacadePendingFlushBatch   = 64
+	maxFacadeConsecutiveFlushErr = 3
+)
+
+type facadeDailySpendEntry struct {
+	at      time.Time
+	costUSD float64
+}
+
+type facadeDailySpendLedger struct {
+	mu           sync.Mutex
+	entriesByApp map[string][]facadeDailySpendEntry
+	now          func() time.Time
+}
+
+var defaultFacadeDailySpend = &facadeDailySpendLedger{now: time.Now}
+
+// RecordSharedDailySpend records a billed turn in the process-wide in-memory
+// rolling 24-hour ledger for app (#1275). Shared between RunOneShot and
+// pkg/compose's default no-store DailySpendLedger so both APIs enforce one
+// process-wide cap when no durable SpendStore is configured.
+func RecordSharedDailySpend(app string, turn usage.Turn) {
+	defaultFacadeDailySpend.recordForApp(app, turn)
+}
+
+// SharedDailySpendUSD returns rolling 24-hour spend for app from the
+// process-wide in-memory ledger (#1275).
+func SharedDailySpendUSD(app string) float64 {
+	return defaultFacadeDailySpend.totalForApp(app)
+}
+
+func (l *facadeDailySpendLedger) currentTime() time.Time {
+	if l.now == nil {
+		return time.Now().UTC()
+	}
+	return l.now().UTC()
+}
+
+func (l *facadeDailySpendLedger) recordForApp(app string, turn usage.Turn) {
+	if turn.CostUSD <= 0 {
+		return
+	}
+	if app == "" {
+		app = DefaultAppName
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.currentTime()
+	at := turn.At.UTC()
+	if at.IsZero() {
+		at = now
+	}
+	cutoff := now.Add(-DailyCostWindow)
+	l.pruneAppLocked(app, cutoff)
+	if !at.Before(cutoff) {
+		if l.entriesByApp == nil {
+			l.entriesByApp = make(map[string][]facadeDailySpendEntry)
+		}
+		l.entriesByApp[app] = append(l.entriesByApp[app], facadeDailySpendEntry{at: at, costUSD: turn.CostUSD})
+	}
+}
+
+func (l *facadeDailySpendLedger) totalForApp(app string) float64 {
+	if app == "" {
+		app = DefaultAppName
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cutoff := l.currentTime().Add(-DailyCostWindow)
+	l.pruneAppLocked(app, cutoff)
+	var sum float64
+	for _, e := range l.entriesByApp[app] {
+		sum += e.costUSD
+	}
+	return sum
+}
+
+func (l *facadeDailySpendLedger) reset() {
+	l.mu.Lock()
+	l.entriesByApp = nil
+	l.now = time.Now
+	l.mu.Unlock()
+}
+
+func (l *facadeDailySpendLedger) pruneAppLocked(app string, cutoff time.Time) {
+	entries := l.entriesByApp[app]
+	if len(entries) == 0 {
+		return
+	}
+	kept := entries[:0]
+	for _, e := range entries {
+		if !e.at.Before(cutoff) {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) == 0 {
+		delete(l.entriesByApp, app)
+		return
+	}
+	l.entriesByApp[app] = kept
+}
+
+type facadePendingSpend struct {
+	id   uint64
+	app  string
+	user string
+	sid  string
+	rec  eventlog.SpendRecord
+}
+
+// facadeStorePending isolates retry synchronization and pending-count tracking
+// to one *eventlog.SpendStore so reads/retries on one store never block another.
+type facadeStorePending struct {
+	flushMu      sync.Mutex
+	mu           sync.Mutex
+	nextID       uint64
+	pendingCount atomic.Int64
+	items        []facadePendingSpend
+}
+
+type facadePendingSpendStore struct {
+	mu           sync.Mutex
+	nextWriteSeq atomic.Uint64
+	byStore      map[*eventlog.SpendStore]*facadeStorePending
+}
+
+var facadePendingSpendBuf = &facadePendingSpendStore{}
+
+func (p *facadePendingSpendStore) bucket(store *eventlog.SpendStore, create bool) *facadeStorePending {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if b, ok := p.byStore[store]; ok {
+		return b
+	}
+	if !create {
+		return nil
+	}
+	if p.byStore == nil {
+		p.byStore = make(map[*eventlog.SpendStore]*facadeStorePending)
+	}
+	b := &facadeStorePending{}
+	p.byStore[store] = b
+	return b
+}
+
+func (p *facadePendingSpendStore) add(store *eventlog.SpendStore, app, user, sid string, rec eventlog.SpendRecord) {
+	b := p.bucket(store, true)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.items) >= maxFacadePendingSpendRecords {
+		dropped := b.items[0]
+		b.items = b.items[1:]
+		slog.Warn("agent: pending facade spend buffer full; dropping oldest record",
+			"session", dropped.sid, "cost_usd", dropped.rec.CostUSD, "limit", maxFacadePendingSpendRecords)
+	}
+	b.nextID++
+	b.items = append(b.items, facadePendingSpend{
+		id:   b.nextID,
+		app:  app,
+		user: user,
+		sid:  sid,
+		rec:  rec,
+	})
+	b.pendingCount.Store(int64(len(b.items)))
+}
+
+func (p *facadePendingSpendStore) flush(ctx context.Context, store *eventlog.SpendStore) {
+	if store == nil {
+		return
+	}
+	b := p.bucket(store, false)
+	if b == nil || b.pendingCount.Load() == 0 {
+		return
+	}
+	b.flushMu.Lock()
+	defer b.flushMu.Unlock()
+	b.flushLocked(ctx, store)
+}
+
+// flushLocked retries buffered writes while the caller holds b.flushMu.
+// Strict lock order is b.flushMu -> b.mu; b.mu is never held across store I/O.
+// Makes bounded non-head-of-line progress: a single failing record is retained
+// and rotated to the tail while subsequent writable records continue flushing,
+// stopping after maxFacadeConsecutiveFlushErr consecutive errors so a full DB
+// outage never hammers storage.
+func (b *facadeStorePending) flushLocked(ctx context.Context, store *eventlog.SpendStore) {
+	b.mu.Lock()
+	snap := append([]facadePendingSpend(nil), b.items...)
+	b.mu.Unlock()
+	if len(snap) == 0 {
+		return
+	}
+	limit := len(snap)
+	if limit > maxFacadePendingFlushBatch {
+		limit = maxFacadePendingFlushBatch
+	}
+	flushed := make(map[uint64]bool, limit)
+	failed := make(map[uint64]bool)
+	consecutiveErrs := 0
+	for _, item := range snap[:limit] {
+		if err := store.Append(ctx, item.app, item.user, item.sid, item.rec); err != nil {
+			failed[item.id] = true
+			consecutiveErrs++
+			if consecutiveErrs >= maxFacadeConsecutiveFlushErr {
+				break
+			}
+			continue
+		}
+		consecutiveErrs = 0
+		flushed[item.id] = true
+	}
+	if len(flushed) == 0 && len(failed) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	kept := make([]facadePendingSpend, 0, len(b.items))
+	var rotated []facadePendingSpend
+	for _, item := range b.items {
+		if flushed[item.id] {
+			continue
+		}
+		if failed[item.id] {
+			rotated = append(rotated, item)
+			continue
+		}
+		kept = append(kept, item)
+	}
+	kept = append(kept, rotated...)
+	if len(kept) == 0 {
+		b.items = nil
+	} else {
+		b.items = kept
+	}
+	b.pendingCount.Store(int64(len(b.items)))
+}
+
+// sumSince sums buffered spend for app inside [cutoff, now]. It does NOT drop
+// expired records from b.items so durable spend history is still retried by
+// flushLocked once writes recover (#1275).
+func (b *facadeStorePending) sumSince(app string, cutoff time.Time) float64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var sum float64
+	for _, item := range b.items {
+		if item.app != app {
+			continue
+		}
+		if !item.rec.At.IsZero() && item.rec.At.UTC().Before(cutoff) {
+			continue
+		}
+		sum += item.rec.CostUSD
+	}
+	return sum
+}
+
+func (p *facadePendingSpendStore) total(ctx context.Context, store *eventlog.SpendStore, app string) (float64, error) {
+	b := p.bucket(store, false)
+	// Fast path: when no failed writes are buffered for this store, query
+	// SpendStore directly without acquiring b.flushMu.
+	if b == nil || b.pendingCount.Load() == 0 {
+		cutoff := time.Now().UTC().Add(-DailyCostWindow)
+		st, err := store.FoldSince(ctx, app, cutoff)
+		if err != nil {
+			return 0, err
+		}
+		b = p.bucket(store, false)
+		if b == nil || b.pendingCount.Load() == 0 {
+			return st.Session.CostUSD, nil
+		}
+	}
+	b.flushMu.Lock()
+	defer b.flushMu.Unlock()
+	b.flushLocked(ctx, store)
+	cutoff := time.Now().UTC().Add(-DailyCostWindow)
+	st, err := store.FoldSince(ctx, app, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return st.Session.CostUSD + b.sumSince(app, cutoff), nil
+}
+
+func facadeDurableSpendTotal(ctx context.Context, store *eventlog.SpendStore, app string) (float64, error) {
+	if store == nil {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return facadePendingSpendBuf.total(ctx, store, app)
+}
+
+func wireFacadeSpendLedger(ctx context.Context, store *eventlog.SpendStore, tracker *usage.Tracker, app, user, sid string) func() {
+	if store == nil || tracker == nil {
+		return func() {}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseCtx := context.WithoutCancel(ctx)
+	return tracker.PushOnTurn(func(turn usage.Turn) {
+		writeCtx, cancel := context.WithTimeout(baseCtx, facadeSpendWriteTimeout)
+		defer cancel()
+		at := turn.At.UTC()
+		if at.IsZero() {
+			at = time.Now().UTC()
+		}
+		rec := eventlog.SpendRecord{
+			EventID:                  turn.EventID,
+			Author:                   turn.Model,
+			Model:                    turn.Model,
+			RequestedModel:           turn.RequestedModel,
+			Backend:                  turn.Backend,
+			Side:                     turn.Side,
+			Tokens:                   int64(turn.InputTokens + turn.OutputTokens + turn.ThoughtsTokens),
+			InputTokens:              int64(turn.InputTokens),
+			CachedInputTokens:        int64(turn.CachedInputTokens),
+			CacheCreationInputTokens: int64(turn.CacheCreationInputTokens),
+			OutputTokens:             int64(turn.OutputTokens),
+			ThoughtsTokens:           int64(turn.ThoughtsTokens),
+			ToolUseTokens:            int64(turn.ToolUseTokens),
+			CostUSD:                  turn.CostUSD,
+			Unpriced:                 turn.Unpriced,
+			At:                       at,
+		}
+		if rec.EventID == "" {
+			// Synthesize a deterministic per-write key before the first Append
+			// so a retry after an ambiguous write timeout deduplicates cleanly
+			// on idx_budget_spend_event (#1275).
+			rec.EventID = fmt.Sprintf("facade-spend-%d-%d-%d", os.Getpid(), at.UnixNano(), facadePendingSpendBuf.nextWriteSeq.Add(1))
+		}
+		// Persist the current charge first so a slow pending backlog cannot
+		// exhaust writeCtx before this charge reaches durable storage (#1275).
+		if err := store.Append(writeCtx, app, user, sid, rec); err != nil {
+			slog.Warn("agent: facade spend ledger append failed; buffering pending spend for retry",
+				"session", sid, "model", turn.Model, "event_id", rec.EventID, "err", err)
+			facadePendingSpendBuf.add(store, app, user, sid, rec)
+			return
+		}
+		if writeCtx.Err() == nil {
+			facadePendingSpendBuf.flush(writeCtx, store)
+		}
+	})
 }
 
 func buildFacadeCompactor(cc config.CompactionConfig) *DefaultCompactor {

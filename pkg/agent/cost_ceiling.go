@@ -12,10 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Cost-ceiling kill switch (Mechanism not yet in docs/context-management-design.md —
-// this is the v2.5 addition tracked in issue #145).
+// Cost-ceiling kill switch (#145, #1049, #1275, #1299).
 //
-// Two bounds, both optional:
+// Three bounds, all optional:
 //
 //   - Per-turn ceiling caps the spend of a single conversation turn (one
 //     operator inject → agent done). Bounds the read-file-loop class of
@@ -25,36 +24,35 @@
 //     session. Bounds slow-burn patterns where each turn is reasonable
 //     but the session adds up to more than expected (typical for long-
 //     running autonomous deploys).
+//   - Per-day ceiling caps rolling 24-hour spend across all sessions
+//     sharing the configured daily spend ledger (#1275). Bounds multi-
+//     session and cron/soak workloads where fresh sessions each stay
+//     inside their per-session bound.
 //
-// The two bounds do NOT have the same consequence (#1049), and the
-// difference is the bound's own name:
+// The bounds do NOT all have the same consequence (#1049, #1275):
 //
-//   - A per-SESSION trip halts the session. The accumulator it measures
-//     does not reset, so the next turn would trip it again anyway, and
-//     the halt is written durably (#643) so a pod roll cannot hand a
-//     runaway a fresh budget. Reset is operator-driven via
-//     Agent.ResetCostCeiling and wants AddSessionCostBudget beside it.
-//   - A per-TURN trip ends its turn and nothing more. No flag, no
-//     halt row (its own guardrail-turn-trip row is a record, not
-//     state — #1258), next turn starts from a fresh baseline. One
-//     expensive turn in an eight-hour unattended run should not end the
-//     run, and a single turn's spend should not outlive the pod that
-//     spent it.
+//   - A per-SESSION or per-DAY actual-spend trip halts the tripping
+//     session durably (#643) so a pod roll cannot hand a runaway a fresh
+//     budget. Untouched sibling sessions are refused at preflight while
+//     rolling 24h spend stays at or above MaxDailyUSD without latching a
+//     permanent halt row, so they resume once spend ages past 24 hours.
+//   - A per-TURN trip (or an estimate-only daily preflight cut where
+//     actual rolling spend is still below MaxDailyUSD) ends its turn and
+//     nothing more — no session flag, no durable halt row (its own
+//     guardrail-turn-trip row is a record, not state — #1258).
 //
-// What keeps the second of those from becoming an unbounded spend loop
-// against a driver that re-drives is maxConsecutiveTurnCeilingTrips: N
-// turns in a row each hitting the per-turn ceiling escalates to the
-// ordinary session halt, with a reason that says that is what happened.
+// What keeps turn-scoped cuts from becoming an unbounded loop against a
+// driver that re-drives is maxConsecutiveTurnCeilingTrips: N turns in a
+// row each hitting a turn-scoped cut escalates to a durable session halt.
 //
 // Either way the trip emits a `guardrail-trip` event (#891) carrying
 // the reason, and records it on costCeilingReason for /stats and
 // similar surfaces. Ceilings are a "get human attention" signal, not a
-// throttle: nothing clears a halt automatically.
+// throttle: nothing clears a latched halt automatically.
 //
-// Enforcement runs at three points — the post-turn hook (same place as
-// compactor and checkpointer), the top of the next Run once the prior
-// turn has settled (#362), and Run's event tap while the turn is still
-// spending (#720).
+// Enforcement runs at four points — pre-turn preflight (preturn.go),
+// pre-request input estimation (preflightTurnRequest), Run's in-turn
+// event tap (#720), and the post-turn / settle-time boundary (#362).
 //
 // Limitations:
 //
@@ -83,15 +81,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"math"
 	"sync"
+	"time"
+
+	"google.golang.org/adk/v2/session"
 
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
 
-// CostCeiling configures the per-turn / per-session spend caps
+// DailyCostWindow is the trailing rolling window enforced by
+// CostCeiling.MaxDailyUSD (#1275).
+const DailyCostWindow = 24 * time.Hour
+
+// CostCeiling configures the per-turn / per-session / per-day spend caps
 // enforcement checks against. Zero or negative values disable that
-// specific ceiling — both fields default to disabled when constructed
+// specific ceiling — all fields default to disabled when constructed
 // via the zero value.
 type CostCeiling struct {
 	// MaxTurnUSD is the cap on a single conversation turn's spend
@@ -108,11 +115,19 @@ type CostCeiling struct {
 	// Run refuses with an ErrCostCeilingExceeded error until the
 	// operator resets it, and the halt is durable across a restart.
 	MaxSessionUSD float64
+
+	// MaxDailyUSD is the cap on rolling 24-hour spend across all
+	// sessions sharing the configured daily spend source (#1275).
+	// Tripped → the active turn is cut, the tripping session halts,
+	// and every session sharing the ledger refuses new turns until
+	// older spend rolls out of the 24h window or an operator raises
+	// the ceiling.
+	MaxDailyUSD float64
 }
 
-// active reports whether either bound is set (enforcement runs).
+// active reports whether any bound is set (enforcement runs).
 func (c CostCeiling) active() bool {
-	return c.MaxTurnUSD > 0 || c.MaxSessionUSD > 0
+	return c.MaxTurnUSD > 0 || c.MaxSessionUSD > 0 || c.MaxDailyUSD > 0
 }
 
 // ErrCostCeilingExceeded is returned by Agent.Run when a previous
@@ -183,12 +198,22 @@ func IsCostCeilingExceeded(err error) bool {
 	return ok
 }
 
-// WithCostCeiling wires per-turn and per-session spend caps. Pass a
-// zero-value CostCeiling{} (or 0 in either field) to disable the
+// WithCostCeiling wires per-turn, per-session, and per-day spend caps.
+// Pass a zero-value CostCeiling{} (or 0 in any field) to disable the
 // corresponding bound — at least one must be > 0 for enforcement to
 // run at all. Mirrors the usual WithX option shape.
 func WithCostCeiling(c CostCeiling) Option {
 	return func(o *options) { o.costCeiling = c }
+}
+
+// WithDailySpendSource wires the rolling 24-hour spend query backing
+// CostCeiling.MaxDailyUSD (#1275). The callback returns the aggregate
+// USD spend across all sessions in the process / app within the
+// trailing 24 hours. When omitted and MaxDailyUSD > 0, the agent falls
+// back to summing turns within the trailing 24 hours from its own
+// usage.Tracker. Pass nil to clear.
+func WithDailySpendSource(fn func(context.Context) (float64, error)) Option {
+	return func(o *options) { o.dailySpendSource = fn }
 }
 
 // ResetCostCeiling clears any tripped cost-ceiling flag, allowing
@@ -217,6 +242,8 @@ func (a *Agent) ResetCostCeiling() {
 	a.costCeilingReason = ""
 	a.turnCeilingStreak = 0
 	a.turnCeilingTripped = false
+	a.dailyPreflightCut = false
+	a.dailyStreakIncremented = false
 	a.mu.Unlock()
 	// Release any wake the halt swallowed (#1040). No-op when the
 	// watchdog is also tripped. Note this fires even when the reset
@@ -299,6 +326,133 @@ func (a *Agent) WouldRetripCostCeiling() (retrip bool, spent, ceiling float64) {
 	return spent >= ceiling, spent, ceiling
 }
 
+// DailyCostUSD reports the rolling 24-hour spend as daily cost-ceiling
+// enforcement sees it (#1275). Consults the WithDailySpendSource hook
+// when wired, otherwise sums turns within the trailing 24 hours from
+// this agent's usage.Tracker. Returns (0, nil) when neither is wired.
+func (a *Agent) DailyCostUSD(ctx context.Context) (float64, error) {
+	return a.dailySpendUSD(ctx)
+}
+
+// dailySpendQueryTimeout bounds rolling 24-hour spend queries when the caller
+// supplies a context without a deadline (for example context.Background() from
+// GuardrailHalted, costCeilingReached, or AttachGuardrails), so a stalled DB
+// cannot hang hot paths indefinitely (#1275).
+const dailySpendQueryTimeout = 5 * time.Second
+
+func (a *Agent) dailySpendUSD(ctx context.Context) (float64, error) {
+	if a == nil {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if a.dailySpendSource != nil {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, dailySpendQueryTimeout)
+			defer cancel()
+		}
+		return a.dailySpendSource(ctx)
+	}
+	if a.tracker == nil {
+		return 0, nil
+	}
+	return a.rollingDailyCostFromTurns(a.tracker.All()), nil
+}
+
+func (a *Agent) rollingDailyCostFromTurns(turns []usage.Turn) float64 {
+	nowFn := a.dailyClock
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	cutoff := nowFn().Add(-DailyCostWindow)
+	var total float64
+	for _, turn := range turns {
+		if turn.At.IsZero() || !turn.At.Before(cutoff) {
+			total += turn.CostUSD
+		}
+	}
+	return total
+}
+
+// AddDailyCostBudget raises this agent's rolling 24-hour daily ceiling
+// by usd and returns the ceilings that result (#1275). Mirrors
+// AddSessionCostBudget: usd must be > 0, and raising a disabled (0)
+// daily ceiling is refused so a reset cannot silently arm a bound the
+// operator never configured.
+func (a *Agent) AddDailyCostBudget(usd float64) (CostCeiling, error) {
+	if a == nil {
+		return CostCeiling{}, errors.New("agent: nil agent")
+	}
+	if math.IsNaN(usd) || math.IsInf(usd, 0) || usd <= 0 {
+		return a.CostCeilingLimits(), fmt.Errorf("additional budget must be a finite number > 0, got %v", usd)
+	}
+	a.mu.Lock()
+	if a.costCeiling.MaxDailyUSD <= 0 {
+		lim := a.costCeiling
+		a.mu.Unlock()
+		return lim, errors.New("no daily cost ceiling is configured; nothing to raise")
+	}
+	a.costCeiling.MaxDailyUSD += usd
+	lim := a.costCeiling
+	a.mu.Unlock()
+	// Wake a loop whose inbox messages or background alerts were stranded by
+	// prior daily-cap preflight refusals on an unlatched sibling session
+	// (#1275). No-op when another halt stands or both queues are empty.
+	a.releaseFencedWake()
+	return lim, nil
+}
+
+// WouldRetripDailyCostCeiling reports whether rolling 24-hour spend is
+// currently at or above the configured daily ceiling (#1275). Returns
+// (false, 0, 0, nil) when no daily ceiling is configured. Fails closed
+// (retrip=true, err!=nil) when the daily spend source query fails.
+func (a *Agent) WouldRetripDailyCostCeiling(ctx context.Context) (retrip bool, spent, ceiling float64, err error) {
+	if a == nil {
+		return false, 0, 0, nil
+	}
+	a.mu.Lock()
+	ceiling = a.costCeiling.MaxDailyUSD
+	a.mu.Unlock()
+	if ceiling <= 0 {
+		return false, 0, 0, nil
+	}
+	spent, err = a.dailySpendUSD(ctx)
+	if err != nil {
+		return true, 0, ceiling, err
+	}
+	return spent >= ceiling, spent, ceiling, nil
+}
+
+func dailyCeilingExceededReason(dailyCost, ceilingUSD float64) string {
+	return fmt.Sprintf(
+		"daily cost ceiling exceeded: rolling 24h spend is $%.4f, daily ceiling is $%.4f. Agent will refuse new turns until older spend rolls out of the 24h window and an operator resets it, or until an operator resets it WITH additional budget (/guardrail reset +N, or POST /sessions/{id}/guardrails/reset with additional_budget_usd) — a bare reset while rolling 24h spend is still at or above the ceiling would re-trip on the next turn.",
+		dailyCost, ceilingUSD,
+	)
+}
+
+func dailySiblingCapReachedReason(dailyCost, ceilingUSD float64) string {
+	return fmt.Sprintf(
+		"daily cost ceiling reached: rolling 24h spend is $%.4f, daily ceiling is $%.4f. This session is NOT halted and will resume automatically once older spend rolls out of the 24h window — no reset is needed after age-out (an operator can also raise this session's daily ceiling immediately with /guardrail reset +N or POST /sessions/{id}/guardrails/reset with additional_budget_usd).",
+		dailyCost, ceilingUSD,
+	)
+}
+
+func dailyPreflightExceededReason(dailyCost, ceilingUSD float64) string {
+	return fmt.Sprintf(
+		"daily cost ceiling exceeded before the model call: rolling 24h spend is $%.4f, daily ceiling is $%.4f. The request was refused before it was sent. Agent will refuse new turns until older spend rolls out of the 24h window and an operator resets it, or until an operator resets it WITH additional budget (/guardrail reset +N, or POST /sessions/{id}/guardrails/reset with additional_budget_usd).",
+		dailyCost, ceilingUSD,
+	)
+}
+
+func dailyPreflightProjectedReason(effectiveDaily, pendingEstimate, reservedUSD, inputCost, projectedDaily, ceilingUSD float64) string {
+	return fmt.Sprintf(
+		"daily cost ceiling would be exceeded before the model call: rolling 24h spend $%.4f plus $%.4f in unsettled input estimates, $%.4f reserved for concurrent calls, and $%.4f estimated input cost is $%.4f, daily ceiling is $%.4f. The request was refused before it was sent; output tokens remain unknowable, so the bound is still a floor for output spend. Actual rolling spend is still below the daily ceiling, so the session is NOT halted. "+turnCutNoNextTurn,
+		effectiveDaily, pendingEstimate, reservedUSD, inputCost, projectedDaily, ceilingUSD,
+	)
+}
+
 // CostCeilingTripped reports whether the agent is currently blocking
 // new turns because a configured ceiling was exceeded. Exposed for
 // /stats and similar UI surfaces; operators surface this alongside
@@ -307,11 +461,14 @@ func (a *Agent) WouldRetripCostCeiling() (retrip bool, spent, ceiling float64) {
 //
 // Returns (true, reason) when blocked; (false, "") otherwise.
 //
-// It answers "is the session halted", which since #1049 is a narrower
+// It answers "is this session halted", which since #1049 is a narrower
 // question than "did a cost ceiling trip". A per-turn trip ends its
-// turn and leaves this false; only the per-session bound and a
-// maxConsecutiveTurnCeilingTrips escalation set it. Callers that want
-// every trip want the `guardrail-trip` event, not this.
+// turn and leaves this false; only the per-session bound, a rolling
+// 24-hour daily trip on this session (#1275), and a
+// maxConsecutiveTurnCeilingTrips escalation latch it. Untouched sibling
+// sessions whose turns are refused at preflight while another session's
+// spend exceeds MaxDailyUSD stay unlatched here (see
+// WouldRetripDailyCostCeiling / GuardrailHalted).
 func (a *Agent) CostCeilingTripped() (bool, string) {
 	if a == nil {
 		return false, ""
@@ -377,11 +534,16 @@ func (a *Agent) CostCeilingTripped() (bool, string) {
 // maxConsecutiveTurnCeilingTrips, not the per-turn halt that used to be
 // there. See its doc comment for why the streak and not the bound.
 func (a *Agent) maybeEnforceCostCeiling(haltedTurn bool) bool {
-	if a == nil || a.tracker == nil {
+	return a.maybeEnforceCostCeilingWithContext(context.Background(), haltedTurn, true)
+}
+
+func (a *Agent) maybeEnforceCostCeilingWithContext(ctx context.Context, haltedTurn, checkDaily bool) bool {
+	if a == nil || (a.tracker == nil && a.dailySpendSource == nil) {
 		return false
 	}
-	// Snapshot the ceilings under the lock: AddSessionCostBudget can
-	// raise MaxSessionUSD at any time from an operator reset (#666).
+	// Snapshot the ceilings under the lock: AddSessionCostBudget and
+	// AddDailyCostBudget can raise ceilings at any time from an operator
+	// reset (#666, #1275).
 	a.mu.Lock()
 	if a.costCeilingExceeded {
 		// Already halted — no need to re-check or re-emit.
@@ -392,13 +554,17 @@ func (a *Agent) maybeEnforceCostCeiling(haltedTurn bool) bool {
 	turnStart := a.turnStartCost
 	turnStartSet := a.turnStartCostSet
 	turnTripped := a.turnCeilingTripped
+	prevDailyTurns := a.lastDailyCheckTurns
 	a.mu.Unlock()
 	if !ceiling.active() {
 		return false
 	}
 
-	sessionCost := a.tracker.Totals().CostUSD
-	turnCost := sessionCost - turnStart
+	var sessionCost, turnCost float64
+	if a.tracker != nil {
+		sessionCost = a.tracker.Totals().CostUSD
+		turnCost = sessionCost - turnStart
+	}
 
 	switch {
 	// The per-turn check needs a baseline from a turn this process
@@ -414,23 +580,100 @@ func (a *Agent) maybeEnforceCostCeiling(haltedTurn bool) bool {
 	// used to serve, because a per-turn trip set it; now that one does
 	// not, the tap would otherwise re-trip on every remaining event of
 	// a turn whose cost is already over the bound.
-	case !turnTripped && turnStartSet && ceiling.MaxTurnUSD > 0 && turnCost >= ceiling.MaxTurnUSD:
+	case a.tracker != nil && !turnTripped && turnStartSet && ceiling.MaxTurnUSD > 0 && turnCost >= ceiling.MaxTurnUSD:
 		return a.applyTurnSignal(turnSignal{
 			kind:       signalCostCeilingTurn,
 			inTurn:     haltedTurn,
 			turnCost:   turnCost,
 			ceilingUSD: ceiling.MaxTurnUSD,
 		}).stoppedTurn()
-	case ceiling.MaxSessionUSD > 0 && sessionCost >= ceiling.MaxSessionUSD:
+	case a.tracker != nil && ceiling.MaxSessionUSD > 0 && sessionCost >= ceiling.MaxSessionUSD:
 		return a.applyTurnSignal(turnSignal{
 			kind:        signalCostCeilingSession,
 			inTurn:      haltedTurn,
 			sessionCost: sessionCost,
 			ceilingUSD:  ceiling.MaxSessionUSD,
 		}).stoppedTurn()
+	case checkDaily && ceiling.MaxDailyUSD > 0:
+		return a.enforceDailyCostCeiling(ctx, haltedTurn, prevDailyTurns, ceiling.MaxDailyUSD)
 	default:
 		return false
 	}
+}
+
+func committedTurnsUpTo(seqs []uint64, wm uint64) int {
+	n := 0
+	for _, seq := range seqs {
+		if seq > 0 && seq <= wm {
+			n++
+		}
+	}
+	return n
+}
+
+func (a *Agent) enforceDailyCostCeiling(ctx context.Context, haltedTurn bool, prevDailyTurns int, maxDaily float64) bool {
+	var (
+		wmBefore    uint64
+		turnsBefore int
+	)
+	if a.tracker != nil {
+		if a.dailySpendSource != nil {
+			wmBefore = a.tracker.OnTurnWatermark()
+		} else {
+			turnsBefore = a.tracker.Totals().Turns
+		}
+	}
+	dailyCost, err := a.dailySpendUSD(ctx)
+	if err != nil {
+		if ctx == nil || ctx.Err() == nil {
+			log.Printf("agent:%s daily cost ceiling check failed: %v", a.logSessionSuffix(), err)
+		}
+		return false
+	}
+	if dailyCost < maxDaily {
+		if a.tracker != nil {
+			committed := turnsBefore
+			if a.dailySpendSource != nil {
+				_, seqs := a.tracker.AllWithOnTurnSeq()
+				committed = committedTurnsUpTo(seqs, wmBefore)
+			}
+			a.mu.Lock()
+			a.lastDailyCheckTurns = committed
+			a.mu.Unlock()
+		}
+		return false
+	}
+	billedHere := false
+	if a.tracker != nil {
+		curTurns := a.tracker.Totals().Turns
+		billedHere = curTurns != prevDailyTurns
+		if billedHere {
+			a.mu.Lock()
+			a.lastDailyCheckTurns = curTurns
+			a.mu.Unlock()
+		}
+	}
+	if billedHere {
+		return a.applyTurnSignal(turnSignal{
+			kind:       signalCostCeilingDaily,
+			inTurn:     haltedTurn,
+			dailyCost:  dailyCost,
+			ceilingUSD: maxDaily,
+		}).stoppedTurn()
+	}
+	// Another session pushed rolling 24h spend over the cap while this session
+	// had not billed any new turn since its last clean check (#1275): cut an
+	// active turn cleanly without latching a durable halt so this sibling
+	// resumes automatically after age-out.
+	if !haltedTurn {
+		return false
+	}
+	return a.applyTurnSignal(turnSignal{
+		kind:       signalCostCeilingDailySibling,
+		inTurn:     true,
+		dailyCost:  dailyCost,
+		ceilingUSD: maxDaily,
+	}).stoppedTurn()
 }
 
 // maxConsecutiveTurnCeilingTrips is how many turns may end in a per-turn
@@ -510,17 +753,33 @@ func (a *Agent) recordTurnCeilingTrip(gen uint64) (streak int, tripped, stale bo
 // Cheap when unarmed: one uncontended lock read decides it, so a
 // session with no ceiling configured (the default) pays nothing per
 // event beyond that.
-func (a *Agent) enforceCostCeilingInTurn() {
-	if a == nil || a.tracker == nil {
+func (a *Agent) enforceCostCeilingInTurn(ctx context.Context, ev *session.Event) {
+	if a == nil || (a.tracker == nil && a.dailySpendSource == nil) {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	a.mu.Lock()
 	armed := a.costCeiling.active() && !a.costCeilingExceeded
+	hasDaily := a.costCeiling.MaxDailyUSD > 0
+	prevTurns := a.lastDailyCheckTurns
 	a.mu.Unlock()
 	if !armed {
 		return
 	}
-	a.maybeEnforceCostCeiling(true)
+	checkDaily := false
+	if hasDaily {
+		curTurns := 0
+		if a.tracker != nil {
+			curTurns = a.tracker.Totals().Turns
+		}
+		// Skip querying the rolling daily spend store on streaming text
+		// deltas where no model call or side call settled; check on every
+		// non-partial event, usage-carrying event, or tracker turn change.
+		checkDaily = ev == nil || !ev.Partial || ev.UsageMetadata != nil || curTurns != prevTurns
+	}
+	a.maybeEnforceCostCeilingWithContext(ctx, true, checkDaily)
 }
 
 // turnPreflight returns a's per-turn cost check bound to the turn that
@@ -572,10 +831,11 @@ func (a *Agent) preflightCostCeilingRequest(call preflightCall) (preflightReleas
 }
 
 // preflightTurnRequest screens call for the turn turnPreflight bound as
-// gen; a call from any other turn passes unscreened. gen 0 is no
-// binding.
+// gen; once gen's turn ends, per-turn screening stops while MaxDailyUSD
+// continues screening detached background requests without touching the ended
+// turn's books (#1275). gen 0 is no binding.
 func (a *Agent) preflightTurnRequest(call preflightCall, gen uint64) (preflightRelease, error) {
-	if a == nil || a.tracker == nil {
+	if a == nil || (a.tracker == nil && a.dailySpendSource == nil) {
 		return nil, nil
 	}
 	// live reports whether gen's turn is still the one these books
@@ -584,29 +844,27 @@ func (a *Agent) preflightTurnRequest(call preflightCall, gen uint64) (preflightR
 	req, backend := call.req, call.backend
 	a.mu.Lock()
 	if !live() {
+		maxDaily := a.costCeiling.MaxDailyUSD
 		a.mu.Unlock()
-		return nil, nil
+		return a.preflightDailyDetached(call, maxDaily)
 	}
 	ceiling := a.costCeiling
 	turnStart, turnStartSet := a.turnStartCost, a.turnStartCostSet
-	turnTripped, halted := a.turnCeilingTripped, a.costCeilingExceeded
+	turnTripped, dailyCut, halted := a.turnCeilingTripped, a.dailyPreflightCut, a.costCeilingExceeded
 	a.mu.Unlock()
 	if halted {
 		return nil, context.Canceled
 	}
-	if ceiling.MaxTurnUSD <= 0 || !turnStartSet {
+	checkTurn := a.tracker != nil && ceiling.MaxTurnUSD > 0 && turnStartSet
+	checkDaily := ceiling.MaxDailyUSD > 0
+	if !checkTurn && !checkDaily {
 		return nil, nil
 	}
-	if turnTripped {
+	if (checkTurn && turnTripped) || (checkDaily && dailyCut) {
 		return nil, context.Canceled
 	}
 
-	modelName := a.modelName
-	if req != nil && req.Model != "" {
-		modelName = req.Model
-	} else if call.model != "" {
-		modelName = call.model
-	}
+	modelName := a.preflightModelName(call)
 	// Priced on the requesting model's backend, not a's: this check also
 	// screens subagents' requests, and one on another provider bills there.
 	price := a.priceOn(backend, modelName)
@@ -624,59 +882,341 @@ func (a *Agent) preflightTurnRequest(call preflightCall, gen uint64) (preflightR
 	}
 	inputCost, err := estimateInputCost(req, modelName, history, nil, price)
 	if err != nil {
-		turnCost := a.tracker.Totals().CostUSD - turnStart
-		reason := fmt.Sprintf("per-turn cost ceiling cannot be estimated safely: %s. The request was refused before it was sent. "+turnCutNoNextTurn, err)
-		return nil, a.tripCostCeilingBeforeRequest(gen, turnCost, 0, ceiling.MaxTurnUSD, reason)
+		return nil, a.refuseUnestimablePreflight(gen, checkTurn, checkDaily, turnStart, ceiling, err)
+	}
+	refreshDaily := func() (dailyPreflightSnapshot, error) {
+		if !checkDaily || a.dailySpendSource == nil {
+			return dailyPreflightSnapshot{}, nil
+		}
+		// Snapshot the tracker's SetOnTurn completion watermark BEFORE
+		// reading the external daily spend source (#1275):
+		//   - turns with 0 < onTurnSeq <= wmBefore finished onTurn before
+		//     the external query started and are already reflected in spent;
+		//   - turns with onTurnSeq == 0 (in-flight onTurn) or
+		//     onTurnSeq > wmBefore (completed concurrently or after the
+		//     query) are added to upperBoundDaily only (never definiteDaily),
+		//     so a committed-but-unmarked turn can disambiguate via re-query
+		//     while an uncommitted seq == 0 turn stays in upperBoundDaily
+		//     across all retries and still fails closed.
+		var wmBefore uint64
+		if a.tracker != nil {
+			wmBefore = a.tracker.OnTurnWatermark()
+		}
+		spent, dailyErr := a.queryDailySpendForModelPreflight(call.ctx)
+		if dailyErr != nil {
+			return dailyPreflightSnapshot{}, dailyErr
+		}
+		return dailyPreflightSnapshot{spent: spent, wmBefore: wmBefore}, nil
+	}
+	dailySnap, err := refreshDaily()
+	if err != nil {
+		return nil, err
 	}
 	if a.testPreflightBeforeReserve != nil {
 		a.testPreflightBeforeReserve()
 	}
+	return a.reserveOrRefusePreflight(call, gen, modelName, isChild, inputCost, dailySnap, refreshDaily, live)
+}
+
+func (a *Agent) queryDailySpendForModelPreflight(ctx context.Context) (float64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	spent, err := a.dailySpendUSD(ctx)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		log.Printf("agent:%s daily cost ceiling check failed; refusing model call to fail closed: %v", a.logSessionSuffix(), err)
+		return 0, fmt.Errorf("daily cost ceiling check failed (refusing model call to fail closed): %w", err)
+	}
+	return spent, nil
+}
+
+// preflightDailyDetached enforces MaxDailyUSD for a request whose spawning
+// turn has already ended (for example, a background subagent running under
+// contextWithoutCancel after the parent's turn completed, #1275). Unlike
+// turn-scoped preflight it never touches the ended turn's reservation books,
+// streak, Interrupt, or costCeilingExceeded latch; it simply refuses the
+// request before sending when rolling 24h spend (or rolling spend plus
+// estimated input cost) meets or exceeds the live daily ceiling.
+func (a *Agent) preflightDailyDetached(call preflightCall, maxDaily float64) (preflightRelease, error) {
+	if maxDaily <= 0 {
+		return nil, nil
+	}
+	dailySpent, err := a.queryDailySpendForModelPreflight(call.ctx)
+	if err != nil {
+		return nil, err
+	}
+	liveMax := a.CostCeilingLimits().MaxDailyUSD
+	if liveMax <= 0 {
+		return nil, nil
+	}
+	if dailySpent >= liveMax {
+		return nil, &costCeilingError{reason: refusalReason(dailySiblingCapReachedReason(dailySpent, liveMax))}
+	}
+	modelName := a.preflightModelName(call)
+	price := a.priceOn(call.backend, modelName)
+	if price.Unpriced {
+		a.warnUnpricedOnce(modelName, call.backend)
+		return nil, nil
+	}
+	inputCost, err := estimateInputCost(call.req, modelName, nil, nil, price)
+	if err != nil {
+		return nil, fmt.Errorf("daily cost ceiling cannot be estimated safely (refusing model call before sending): %w", err)
+	}
+	liveMax = a.CostCeilingLimits().MaxDailyUSD
+	if liveMax > 0 && dailySpent+inputCost >= liveMax {
+		return nil, &costCeilingError{
+			reason: refusalReason(dailyPreflightProjectedReason(dailySpent, 0, 0, inputCost, dailySpent+inputCost, liveMax)),
+		}
+	}
+	return nil, nil
+}
+
+// checkDailyDetached enforces MaxDailyUSD after a turn generation expired
+// mid-preflight, when inputCost has already been estimated (#1275).
+func (a *Agent) checkDailyDetached(ctx context.Context, inputCost float64) error {
+	liveMax := a.CostCeilingLimits().MaxDailyUSD
+	if liveMax <= 0 {
+		return nil
+	}
+	dailySpent, err := a.queryDailySpendForModelPreflight(ctx)
+	if err != nil {
+		return err
+	}
+	liveMax = a.CostCeilingLimits().MaxDailyUSD
+	if liveMax <= 0 {
+		return nil
+	}
+	if dailySpent >= liveMax {
+		return &costCeilingError{reason: refusalReason(dailySiblingCapReachedReason(dailySpent, liveMax))}
+	}
+	if dailySpent+inputCost >= liveMax {
+		return &costCeilingError{
+			reason: refusalReason(dailyPreflightProjectedReason(dailySpent, 0, 0, inputCost, dailySpent+inputCost, liveMax)),
+		}
+	}
+	return nil
+}
+
+func (a *Agent) preflightModelName(call preflightCall) string {
+	if call.req != nil && call.req.Model != "" {
+		return call.req.Model
+	}
+	if call.model != "" {
+		return call.model
+	}
+	return a.modelName
+}
+
+func (a *Agent) refuseUnestimablePreflight(gen uint64, checkTurn, checkDaily bool, turnStart float64, ceiling CostCeiling, err error) error {
+	if checkTurn {
+		turnCost := a.tracker.Totals().CostUSD - turnStart
+		reason := fmt.Sprintf("per-turn cost ceiling cannot be estimated safely: %s. The request was refused before it was sent. "+turnCutNoNextTurn, err)
+		if tripErr := a.tripCostCeilingBeforeRequest(gen, turnCost, 0, ceiling.MaxTurnUSD, reason); tripErr != nil {
+			return tripErr
+		}
+		if !checkDaily {
+			return nil
+		}
+	}
+	// Under a daily ceiling (or after a turn-scoped refusal became stale while
+	// MaxDailyUSD is armed), input-estimation failure is a per-request
+	// fail-closed refusal — never latch a permanent daily cost-ceiling halt
+	// when rolling spend has not exceeded the cap (#1275).
+	return fmt.Errorf("daily cost ceiling cannot be estimated safely (refusing model call before sending): %w", err)
+}
+
+type dailyPreflightSnapshot struct {
+	spent    float64
+	wmBefore uint64
+}
+
+const maxDailyDisambiguateRetries = 3
+
+func (a *Agent) dailySpendBoundsLocked(turns []usage.Turn, seqs []uint64, snap dailyPreflightSnapshot) (actualDaily, definiteDaily, upperBoundDaily float64) {
+	if a.dailySpendSource == nil {
+		localDaily := a.rollingDailyCostFromTurns(turns)
+		return localDaily, localDaily, localDaily
+	}
+	nowFn := a.dailyClock
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	cutoff := nowFn().Add(-DailyCostWindow)
+	actualDaily = snap.spent
+	definiteDaily = snap.spent
+	upperBoundDaily = snap.spent
+	for i, tr := range turns {
+		if tr.Unpriced || tr.CostUSD <= 0 {
+			continue
+		}
+		if !tr.At.IsZero() && tr.At.Before(cutoff) {
+			continue
+		}
+		var seq uint64
+		if i < len(seqs) {
+			seq = seqs[i]
+		}
+		if seq == 0 || seq > snap.wmBefore {
+			// Either onTurn has not yet finished (seq == 0) or it completed
+			// after wmBefore was captured (> wmBefore). Include only in
+			// upperBoundDaily so already-committed turns disambiguate on
+			// re-query without double-counting, while uncommitted seq == 0
+			// turns remain in upperBoundDaily across all retries and fail
+			// closed once disambiguation retries are exhausted (#1275).
+			upperBoundDaily += tr.CostUSD
+		}
+	}
+	return actualDaily, definiteDaily, upperBoundDaily
+}
+
+func (a *Agent) reserveOrRefusePreflight(
+	call preflightCall,
+	gen uint64,
+	modelName string,
+	isChild bool,
+	inputCost float64,
+	dailySnap dailyPreflightSnapshot,
+	refreshDaily func() (dailyPreflightSnapshot, error),
+	live func() bool,
+) (preflightRelease, error) {
+	disambiguateRetries := 0
+	for {
+		release, retry, disambiguate, err := a.tryReservePreflightOnce(
+			call, gen, modelName, isChild, inputCost, dailySnap,
+			disambiguateRetries < maxDailyDisambiguateRetries, live,
+		)
+		if disambiguate {
+			disambiguateRetries++
+		}
+		if !retry {
+			return release, err
+		}
+		// Refresh external shared spend outside a.mu before retrying admission
+		// against a raised ceiling or to disambiguate concurrent local turns
+		// that settled while the prior query was in flight (#1275).
+		if refreshDaily != nil {
+			var rerr error
+			dailySnap, rerr = refreshDaily()
+			if rerr != nil {
+				return nil, rerr
+			}
+		}
+	}
+}
+
+func (a *Agent) tryReservePreflightOnce(
+	call preflightCall,
+	gen uint64,
+	modelName string,
+	isChild bool,
+	inputCost float64,
+	dailySnap dailyPreflightSnapshot,
+	allowDisambiguate bool,
+	live func() bool,
+) (preflightRelease, bool, bool, error) {
 	a.mu.Lock()
 	if !live() {
+		maxDaily := a.costCeiling.MaxDailyUSD
 		a.mu.Unlock()
-		return nil, nil
+		if maxDaily <= 0 {
+			return nil, false, false, nil
+		}
+		return nil, false, false, a.checkDailyDetached(call.ctx, inputCost)
 	}
-	if a.costCeilingExceeded || a.turnCeilingTripped {
+	if a.costCeilingExceeded {
 		a.mu.Unlock()
-		return nil, context.Canceled
+		return nil, false, false, context.Canceled
 	}
-	ceiling = a.costCeiling
-	if ceiling.MaxTurnUSD <= 0 || !a.turnStartCostSet {
+	ceiling := a.costCeiling
+	checkTurn := a.tracker != nil && ceiling.MaxTurnUSD > 0 && a.turnStartCostSet
+	checkDaily := ceiling.MaxDailyUSD > 0
+	if (checkTurn && a.turnCeilingTripped) || (checkDaily && a.dailyPreflightCut) {
 		a.mu.Unlock()
-		return nil, nil
+		return nil, false, false, context.Canceled
+	}
+	if !checkTurn && !checkDaily {
+		a.mu.Unlock()
+		return nil, false, false, nil
 	}
 	// Snapshot tracker turns inside a.mu so the spend total and
 	// turnPreflightEstimates are read as one consistent state with
 	// billSubagentTurn's atomic AppendSideUsageDeferred + settle.
 	// Lock order is strictly a.mu -> tracker.mu; tracker.All() never
 	// runs callbacks or acquires any Agent lock (#1203).
-	turns := a.tracker.All()
-	turnCost := trackerTurnCost(turns) - a.turnStartCost
-	if turnCost < 0 {
-		turnCost = 0
+	var turnCost, localDaily float64
+	actualDaily := dailySnap.spent
+	definiteDaily := dailySnap.spent
+	effectiveDaily := dailySnap.spent
+	billedHere := false
+	var (
+		turnCount  int
+		onTurnSeqs []uint64
+	)
+	if a.tracker != nil {
+		var turns []usage.Turn
+		turns, onTurnSeqs = a.tracker.AllWithOnTurnSeq()
+		turnCount = len(turns)
+		billedHere = turnCount != a.lastDailyCheckTurns
+		turnCost = trackerTurnCost(turns) - a.turnStartCost
+		if turnCost < 0 {
+			turnCost = 0
+		}
+		if checkDaily {
+			localDaily = a.rollingDailyCostFromTurns(turns)
+			actualDaily, definiteDaily, effectiveDaily = a.dailySpendBoundsLocked(turns, onTurnSeqs, dailySnap)
+		}
+		a.settlePreflightEstimates(trackerModelTurnCounts(turns))
 	}
-	modelTurns := trackerModelTurnCounts(turns)
-	a.settlePreflightEstimates(modelTurns)
 	pendingEstimate := 0.0
 	for _, estimate := range a.turnPreflightEstimates {
 		pendingEstimate += estimate.usd
 	}
 	reservedUSD := a.turnPreflightReservedUSD
-	projected := turnCost + pendingEstimate + reservedUSD + inputCost
-	if projected < ceiling.MaxTurnUSD {
-		release, settle := a.reservePreflightEstimateLocked(call, modelName, isChild, inputCost, live)
-		a.mu.Unlock()
-		if settle != nil {
-			call.registerSettler(settle)
+	if checkTurn {
+		projectedTurn := turnCost + pendingEstimate + reservedUSD + inputCost
+		if projectedTurn >= ceiling.MaxTurnUSD {
+			a.mu.Unlock()
+			reason := fmt.Sprintf(
+				"per-turn cost ceiling exceeded before the model call: current turn cost $%.4f plus $%.4f in unsettled input estimates, $%.4f reserved for concurrent calls, and $%.4f estimated input cost is $%.4f, ceiling is $%.4f. The request was refused; output tokens remain unknowable, so the bound is still a floor for output spend. "+turnCutNoNextTurn,
+				turnCost, pendingEstimate, reservedUSD, inputCost, projectedTurn, ceiling.MaxTurnUSD,
+			)
+			err := a.tripCostCeilingBeforeRequest(gen, turnCost, inputCost, ceiling.MaxTurnUSD, reason)
+			if err == nil && checkDaily {
+				return nil, false, false, a.checkDailyDetached(call.ctx, inputCost)
+			}
+			return nil, false, false, err
 		}
-		return release, nil
 	}
+	if checkDaily {
+		projectedDaily := effectiveDaily + pendingEstimate + reservedUSD + inputCost
+		definiteProjected := definiteDaily + pendingEstimate + reservedUSD + inputCost
+		ownProjectedDaily := localDaily + pendingEstimate + reservedUSD + inputCost
+		if projectedDaily >= ceiling.MaxDailyUSD {
+			if allowDisambiguate && definiteProjected < ceiling.MaxDailyUSD {
+				a.mu.Unlock()
+				return nil, true, true, nil
+			}
+			a.mu.Unlock()
+			retry, err := a.refuseDailyPreflight(call.ctx, gen, billedHere, actualDaily, effectiveDaily, pendingEstimate, reservedUSD, inputCost, projectedDaily, ownProjectedDaily, ceiling.MaxDailyUSD)
+			return nil, retry, false, err
+		}
+		if a.tracker != nil {
+			if a.dailySpendSource != nil {
+				a.lastDailyCheckTurns = committedTurnsUpTo(onTurnSeqs, dailySnap.wmBefore)
+			} else {
+				a.lastDailyCheckTurns = turnCount
+			}
+		}
+	}
+	release, settle := a.reservePreflightEstimateLocked(call, modelName, isChild, inputCost, live)
 	a.mu.Unlock()
-	reason := fmt.Sprintf(
-		"per-turn cost ceiling exceeded before the model call: current turn cost $%.4f plus $%.4f in unsettled input estimates, $%.4f reserved for concurrent calls, and $%.4f estimated input cost is $%.4f, ceiling is $%.4f. The request was refused; output tokens remain unknowable, so the bound is still a floor for output spend. "+turnCutNoNextTurn,
-		turnCost, pendingEstimate, reservedUSD, inputCost, projected, ceiling.MaxTurnUSD,
-	)
-	return nil, a.tripCostCeilingBeforeRequest(gen, turnCost, inputCost, ceiling.MaxTurnUSD, reason)
+	if settle != nil {
+		call.registerSettler(settle)
+	}
+	return release, false, false, nil
 }
 
 // reservePreflightEstimateLocked records an in-flight preflight reservation
@@ -744,8 +1284,9 @@ func (a *Agent) reservePreflightEstimateLocked(
 			}
 			// Kept only for a request whose usage is on its way to
 			// the tracker; settlement retires it when that usage
-			// lands. Anything else would never be settled.
-			if produced && !settled {
+			// lands. When a.tracker is nil nothing can retire estimates,
+			// so do not accumulate unretirable entries.
+			if produced && !settled && a.tracker != nil {
 				a.turnPreflightEstimates = append(a.turnPreflightEstimates, costPreflightEstimate{
 					id:       estID,
 					model:    modelName,
@@ -877,13 +1418,106 @@ func (a *Agent) tripCostCeilingBeforeRequest(gen uint64, turnCost, inputCost, ce
 	return context.Canceled
 }
 
+// refuseDailyPreflight rejects a model request whose projected rolling 24h
+// spend would reach ceiling. When actual settled rolling spend has already
+// reached ceiling AND this session billed a new turn since its last clean
+// daily check (billedHere), it latches the durable daily cost-ceiling halt on
+// this session. When another session pushed shared rolling spend over ceiling
+// (!billedHere), or when actual rolling spend is still below ceiling and only
+// the estimated input/reserved spend pushed projectedDaily over, it cuts only
+// the active turn without latching a permanent session halt (#1275).
+//
+// Returns retry=true when the live ceiling changed concurrently (so the caller
+// must re-check admission against the live ceiling and reserve inputCost if it
+// now fits). When the preflight turn generation expired concurrently, still
+// enforces the detached daily cap via checkDailyDetached without mutating the
+// ended turn's state.
+func (a *Agent) refuseDailyPreflight(ctx context.Context, gen uint64, billedHere bool, actualDaily, effectiveDaily, pendingEstimate, reservedUSD, inputCost, projectedDaily, ownProjectedDaily, ceiling float64) (bool, error) {
+	if actualDaily >= ceiling {
+		if billedHere {
+			return a.tripDailyCostCeilingBeforeRequest(ctx, gen, actualDaily, inputCost, ceiling)
+		}
+		return a.cutDailySiblingBeforeRequest(ctx, gen, actualDaily, inputCost, ceiling)
+	}
+	return a.cutDailyPreflightBeforeRequest(ctx, gen, effectiveDaily, pendingEstimate, reservedUSD, inputCost, projectedDaily, ownProjectedDaily, ceiling)
+}
+
+func (a *Agent) cutDailySiblingBeforeRequest(ctx context.Context, gen uint64, dailyCost, inputCost, ceiling float64) (bool, error) {
+	if a.testPreflightBeforeTrip != nil {
+		a.testPreflightBeforeTrip()
+	}
+	outcome := a.applyTurnSignal(turnSignal{
+		kind:       signalCostCeilingDailySibling,
+		inTurn:     true,
+		gen:        gen,
+		dailyCost:  dailyCost,
+		inputCost:  inputCost,
+		ceilingUSD: ceiling,
+	})
+	if outcome.ceilingChanged {
+		return true, nil
+	}
+	if outcome.stale {
+		return false, a.checkDailyDetached(ctx, inputCost)
+	}
+	return false, context.Canceled
+}
+
+func (a *Agent) tripDailyCostCeilingBeforeRequest(ctx context.Context, gen uint64, dailyCost, inputCost, ceiling float64) (bool, error) {
+	if a.testPreflightBeforeTrip != nil {
+		a.testPreflightBeforeTrip()
+	}
+	outcome := a.applyTurnSignal(turnSignal{
+		kind:               signalCostCeilingDaily,
+		inTurn:             true,
+		gen:                gen,
+		dailyCost:          dailyCost,
+		inputCost:          inputCost,
+		ceilingUSD:         ceiling,
+		preflightBeforeReq: true,
+	})
+	if outcome.ceilingChanged {
+		return true, nil
+	}
+	if outcome.stale {
+		return false, a.checkDailyDetached(ctx, inputCost)
+	}
+	return false, context.Canceled
+}
+
+func (a *Agent) cutDailyPreflightBeforeRequest(ctx context.Context, gen uint64, dailyCost, pendingEstimate, reservedUSD, inputCost, projectedDaily, ownProjectedDaily, ceiling float64) (bool, error) {
+	if a.testPreflightBeforeTrip != nil {
+		a.testPreflightBeforeTrip()
+	}
+	outcome := a.applyTurnSignal(turnSignal{
+		kind:            signalCostCeilingDailyPreflight,
+		inTurn:          true,
+		gen:             gen,
+		dailyCost:       dailyCost,
+		pendingUSD:      pendingEstimate,
+		reservedUSD:     reservedUSD,
+		inputCost:       inputCost,
+		projectedUSD:    projectedDaily,
+		ownProjectedUSD: ownProjectedDaily,
+		ceilingUSD:      ceiling,
+	})
+	if outcome.ceilingChanged {
+		return true, nil
+	}
+	if outcome.stale {
+		return false, a.checkDailyDetached(ctx, inputCost)
+	}
+	return false, context.Canceled
+}
+
 // costCeilingReached reports whether a configured ceiling is already
 // met: the session halted, this turn already tripped, or the spend at
-// or over either bound. It decides nothing and trips nothing; the
-// auto-mode approver asks it so it does not spend on a judgement once
-// the money is gone (#1175 decision 8).
+// or over any configured bound. It decides nothing and trips nothing;
+// the auto-mode approver asks it so it does not spend on a judgement
+// once the money is gone (#1175 decision 8, #1275). Fails closed if the
+// daily spend source returns an error.
 func (a *Agent) costCeilingReached() bool {
-	if a == nil || a.tracker == nil {
+	if a == nil || (a.tracker == nil && a.dailySpendSource == nil) {
 		return false
 	}
 	a.mu.Lock()
@@ -897,11 +1531,22 @@ func (a *Agent) costCeilingReached() bool {
 	if !ceiling.active() {
 		return false
 	}
-	spent := a.tracker.Totals().CostUSD
-	if ceiling.MaxSessionUSD > 0 && spent >= ceiling.MaxSessionUSD {
-		return true
+	if a.tracker != nil {
+		spent := a.tracker.Totals().CostUSD
+		if ceiling.MaxSessionUSD > 0 && spent >= ceiling.MaxSessionUSD {
+			return true
+		}
+		if ceiling.MaxTurnUSD > 0 && turnStartSet && spent-turnStart >= ceiling.MaxTurnUSD {
+			return true
+		}
 	}
-	return ceiling.MaxTurnUSD > 0 && turnStartSet && spent-turnStart >= ceiling.MaxTurnUSD
+	if ceiling.MaxDailyUSD > 0 {
+		dailySpent, err := a.dailySpendUSD(context.Background())
+		if err != nil || dailySpent >= ceiling.MaxDailyUSD {
+			return true
+		}
+	}
+	return false
 }
 
 // snapshotTurnStartCost captures the current session cost so the
@@ -919,44 +1564,108 @@ func (a *Agent) costCeilingReached() bool {
 // streak; a turn that tripped leaves it standing for this turn to add
 // to.
 func (a *Agent) snapshotTurnStartCost() {
-	if a == nil || a.tracker == nil || !a.CostCeilingLimits().active() {
+	a.snapshotTurnStartCostWithDailyChecked(false)
+}
+
+func (a *Agent) snapshotTurnStartCostWithDailyChecked(dailyPreflightChecked bool) {
+	if a == nil || (a.tracker == nil && a.dailySpendSource == nil) || !a.CostCeilingLimits().active() {
 		return
 	}
 	a.mu.Lock()
-	turns := a.tracker.All()
-	cost := trackerTurnCost(turns)
-	a.turnStartCost = cost
+	if a.tracker != nil {
+		turns, seqs := a.tracker.AllWithOnTurnSeq()
+		a.turnStartCost = trackerTurnCost(turns)
+		a.turnPreflightBaseTurns = trackerModelTurnCounts(turns)
+		if !dailyPreflightChecked {
+			if a.dailySpendSource != nil {
+				// Exclude turns whose SetOnTurn store write is still in flight
+				// (seq == 0) so a concurrent side turn appended right before
+				// turn start cannot evade durable halt latching (#1275).
+				committed := 0
+				for _, seq := range seqs {
+					if seq > 0 {
+						committed++
+					}
+				}
+				a.lastDailyCheckTurns = committed
+			} else {
+				a.lastDailyCheckTurns = len(turns)
+			}
+		}
+	} else {
+		a.turnStartCost = 0
+		a.turnPreflightBaseTurns = make(map[preflightTurnKey]int)
+		a.lastDailyCheckTurns = 0
+	}
 	a.turnStartCostSet = true
 	a.turnPreflightReservedUSD = 0
 	a.turnPreflightInFlight = make(map[preflightTurnKey]int)
 	a.turnPreflightEstimates = nil
-	a.turnPreflightBaseTurns = trackerModelTurnCounts(turns)
 	a.turnPreflightSettled = make(map[preflightTurnKey]int)
-	if !a.turnCeilingTripped {
+	if !a.turnCeilingTripped && !a.dailyStreakIncremented {
 		a.turnCeilingStreak = 0
 	}
 	a.turnCeilingTripped = false
+	a.dailyPreflightCut = false
+	a.dailyStreakIncremented = false
 	a.mu.Unlock()
 }
 
 // preflightCostCeiling returns a non-nil costCeilingError when a
 // previous turn tripped the ceiling and the operator hasn't reset
-// it. Called at the very top of Run, before any tracker writes or
-// model calls — the refusal is structural, not driven by a fresh
-// attempt that might also fail.
+// it, or when the process-wide rolling 24h daily ceiling is already
+// met or exceeded (#1275). Called at the very top of Run, before any
+// tracker writes or model calls — the refusal is structural, not driven
+// by a fresh attempt that might also fail.
 //
 // Leads with the refusal rather than repeating the trip verbatim —
 // see preflightWatchdog for why (#1040). Same defect on this arm: the
 // spend line is identical whether the ceiling just tripped or tripped
 // an hour ago, so a log cannot tell one incident from N.
 func (a *Agent) preflightCostCeiling() error {
+	_, err := a.preflightCostCeilingWithContext(context.Background())
+	return err
+}
+
+func (a *Agent) preflightCostCeilingWithContext(ctx context.Context) (bool, error) {
 	if a == nil {
-		return nil
+		return false, nil
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !a.costCeilingExceeded {
-		return nil
+	exceeded, reason := a.costCeilingExceeded, a.costCeilingReason
+	maxDaily := a.costCeiling.MaxDailyUSD
+	a.mu.Unlock()
+	if exceeded {
+		return false, &costCeilingError{reason: refusalReason(reason)}
 	}
-	return &costCeilingError{reason: refusalReason(a.costCeilingReason)}
+	if maxDaily <= 0 {
+		return false, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	var wmBefore uint64
+	if a.tracker != nil && a.dailySpendSource != nil {
+		wmBefore = a.tracker.OnTurnWatermark()
+	}
+	dailySpent, err := a.dailySpendUSD(ctx)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		log.Printf("agent:%s daily cost ceiling check failed; refusing turn to fail closed: %v", a.logSessionSuffix(), err)
+		return false, fmt.Errorf("daily cost ceiling check failed (refusing turn to fail closed): %w", err)
+	}
+	if dailySpent >= maxDaily {
+		return false, &costCeilingError{reason: refusalReason(dailySiblingCapReachedReason(dailySpent, maxDaily))}
+	}
+	if a.tracker != nil && a.dailySpendSource != nil {
+		_, seqs := a.tracker.AllWithOnTurnSeq()
+		committed := committedTurnsUpTo(seqs, wmBefore)
+		a.mu.Lock()
+		a.lastDailyCheckTurns = committed
+		a.mu.Unlock()
+		return true, nil
+	}
+	return false, nil
 }

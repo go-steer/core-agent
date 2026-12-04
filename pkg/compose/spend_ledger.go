@@ -75,21 +75,32 @@ func InstallSpendLedger(ctx context.Context, store *eventlog.SpendStore, tracker
 }
 
 func installSpendLedger(ctx context.Context, store *eventlog.SpendStore, tracker *usage.Tracker, user, sid string) {
+	installSpendLedgerForApp(ctx, store, spendLedgerApp, tracker, user, sid)
+}
+
+func installSpendLedgerForApp(ctx context.Context, store *eventlog.SpendStore, app string, tracker *usage.Tracker, user, sid string) {
 	if store == nil || tracker == nil {
 		return
+	}
+	tracker.SetOnTurn(newSpendLedgerTurnWriter(ctx, store, app, user, sid))
+}
+
+func newSpendLedgerTurnWriter(ctx context.Context, store *eventlog.SpendStore, app, user, sid string) func(usage.Turn) {
+	if app == "" {
+		app = spendLedgerApp
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	baseCtx := context.WithoutCancel(ctx)
-	tracker.SetOnTurn(func(turn usage.Turn) {
+	return func(turn usage.Turn) {
 		writeCtx, cancel := context.WithTimeout(baseCtx, spendLedgerWriteTimeout)
 		defer cancel()
-		if err := store.Append(writeCtx, spendLedgerApp, user, sid, spendRecordFromTurn(turn)); err != nil {
+		if err := store.Append(writeCtx, app, user, sid, spendRecordFromTurn(turn)); err != nil {
 			slog.Warn("compose: spend ledger append failed; the turn is billed in memory only",
 				"session", sid, "model", turn.Model, "event_id", turn.EventID, "err", err)
 		}
-	})
+	}
 }
 
 // spendRecordFromTurn is the ledger row for one Turn. Author carries
@@ -97,8 +108,10 @@ func installSpendLedger(ctx context.Context, store *eventlog.SpendStore, tracker
 // EventID is forwarded directly: event-backed turns (every TurnTap site
 // and digest savings sidecars) deduplicate on their ADK event ID, while
 // calls with no event at call time (in-turn approver billing, internal
-// compaction/side-question calls) pass "" and land with a NULL event_id
-// so two calls within one clock tick are never falsely deduplicated.
+// compaction/side-question calls) pass "". DailySpendLedger's buffered
+// writer may stamp an internal syntheticDailyEventIDPref key solely to
+// deduplicate retry writes on ambiguous timeouts, which turnFromSpendRecord
+// strips on restore so restored event-less turns keep Turn.EventID == "".
 func spendRecordFromTurn(turn usage.Turn) eventlog.SpendRecord {
 	return eventlog.SpendRecord{
 		EventID:                  turn.EventID,
@@ -139,6 +152,10 @@ func turnFromSpendRecord(rec eventlog.SpendRecord) usage.Turn {
 	if requested == model {
 		requested = ""
 	}
+	eventID := rec.EventID
+	if strings.HasPrefix(eventID, syntheticDailyEventIDPref) || strings.HasPrefix(eventID, facadeSpendEventIDPref) {
+		eventID = ""
+	}
 	return usage.Turn{
 		Model:                    model,
 		RequestedModel:           requested,
@@ -153,7 +170,7 @@ func turnFromSpendRecord(rec eventlog.SpendRecord) usage.Turn {
 		Unpriced:                 rec.Unpriced,
 		Side:                     rec.Side,
 		Backend:                  rec.Backend,
-		EventID:                  rec.EventID,
+		EventID:                  eventID,
 	}
 }
 

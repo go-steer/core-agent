@@ -69,7 +69,11 @@
 
 package agent
 
-import "log"
+import (
+	"context"
+	"fmt"
+	"log"
+)
 
 // refusalPrefix marks a turn-error produced by a PRE-FLIGHT refusal
 // rather than by the trip itself. Exported-by-convention as a constant
@@ -103,12 +107,24 @@ func (a *Agent) GuardrailHalted() (bool, string) {
 		return false, ""
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	wdTripped, wdReason := a.watchdogTripped, a.watchdogReason
+	ccTripped, ccReason := a.costCeilingExceeded, a.costCeilingReason
+	maxDaily := a.costCeiling.MaxDailyUSD
+	a.mu.Unlock()
 	switch {
-	case a.watchdogTripped:
-		return true, a.watchdogReason
-	case a.costCeilingExceeded:
-		return true, a.costCeilingReason
+	case wdTripped:
+		return true, wdReason
+	case ccTripped:
+		return true, ccReason
+	}
+	if maxDaily > 0 {
+		spent, err := a.dailySpendUSD(context.Background())
+		if err != nil {
+			return true, fmt.Sprintf("daily cost ceiling check failed (standing down to fail closed): %v", err)
+		}
+		if spent >= maxDaily {
+			return true, dailySiblingCapReachedReason(spent, maxDaily)
+		}
 	}
 	return false, ""
 }

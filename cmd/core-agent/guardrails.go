@@ -41,6 +41,8 @@ type guardrailOpts struct {
 	maxTurnCostUSD    float64
 	maxSessionCostUSD float64
 	maxSessionCostSet bool
+	maxDailyCostUSD   float64
+	maxDailyCostSet   bool
 	bashSearchGate    string
 	approvalTimeout   string
 	trust             bool
@@ -74,6 +76,10 @@ const (
 	sourceCostConfig            = compose.SessionCostSourceConfig
 	sourceCostUnattendedDefault = compose.SessionCostSourceUnattendedDefault
 	sourceCostUnset             = compose.SessionCostSourceUnset
+
+	sourceDailyCostFlag   = compose.DailyCostSourceFlag
+	sourceDailyCostConfig = compose.DailyCostSourceConfig
+	sourceDailyCostUnset  = compose.DailyCostSourceUnset
 
 	sourceApprovalTimeoutFlag              = compose.ApprovalTimeoutSourceFlag
 	sourceApprovalTimeoutConfig            = compose.ApprovalTimeoutSourceConfig

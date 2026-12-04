@@ -369,6 +369,9 @@ func (h *handlers) doGuardrailsReset(w http.ResponseWriter, r *http.Request, ent
 			Message:    err.Error(),
 		})
 		return
+	case errors.Is(err, ErrGuardrailUnavailable):
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
 	case err != nil:
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

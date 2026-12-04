@@ -202,6 +202,7 @@ type runState struct {
 	loadedSkills           skills.Skills
 	allToolsets            []adktool.Toolset
 	eventlogHandle         *eventlog.Handle
+	dailySpend             *compose.DailySpendLedger
 	builtinTools           []adktool.Tool
 	undigestedBuiltinTools []adktool.Tool
 	peerReg                *attach.PeerRegistry
@@ -727,6 +728,9 @@ func stepBuildPermissionGate(s *runState) int {
 		SessionCostFlag:       s.opts.guardrails.maxSessionCostUSD,
 		SessionCostFlagSet:    s.opts.guardrails.maxSessionCostSet,
 		SessionCostConfig:     s.cfg.Agent.MaxSessionCostUSD,
+		DailyCostFlag:         s.opts.guardrails.maxDailyCostUSD,
+		DailyCostFlagSet:      s.opts.guardrails.maxDailyCostSet,
+		DailyCostConfig:       s.cfg.Agent.MaxDailyCostUSD,
 		Unattended:            s.unattended,
 		ApprovalTimeoutFlag:   s.opts.guardrails.approvalTimeout,
 		ApprovalTimeoutConfig: s.cfg.Permissions.ApprovalTimeout,
@@ -1324,12 +1328,18 @@ func (s *runState) appendGuardrailCheckpointerAndHookOpts(opts []agent.Option) (
 		s.cfg.Agent.MaxTurnCostUSD = &s.opts.guardrails.maxTurnCostUSD
 	}
 	s.cfg.Agent.MaxSessionCostUSD = &s.guard.SessionCostUSD
+	if s.guard.DailyCostSource != sourceDailyCostUnset {
+		s.cfg.Agent.MaxDailyCostUSD = &s.guard.DailyCostUSD
+	}
 	if s.guard.ApprovalTimeout > 0 {
 		s.send(fmt.Sprintf("approval timeout: %s [%s] (unanswered permission prompts are denied after this bound)", s.guard.ApprovalTimeout, s.guard.ApprovalTimeoutSource))
 	} else if s.guard.ApprovalTimeoutSource != sourceApprovalTimeoutUnset {
 		s.send(fmt.Sprintf("approval timeout: disabled [%s] (permission prompts wait indefinitely)", s.guard.ApprovalTimeoutSource))
 	}
-	ceiling := agent.CostCeiling{MaxSessionUSD: s.guard.SessionCostUSD}
+	ceiling := agent.CostCeiling{
+		MaxSessionUSD: s.guard.SessionCostUSD,
+		MaxDailyUSD:   s.guard.DailyCostUSD,
+	}
 	if s.cfg.Agent.MaxTurnCostUSD != nil {
 		ceiling.MaxTurnUSD = *s.cfg.Agent.MaxTurnCostUSD
 	}
@@ -1415,7 +1425,7 @@ func (s *runState) onPrimaryAgentPostConstruct(a *agent.Agent) {
 }
 
 func (s *runState) openSessionEventlogAndAutoContinue(opts []agent.Option) int {
-	handle, _, _, updatedOpts, err := openCLISessionAndEventlog(
+	handle, sessionID, _, updatedOpts, err := openCLISessionAndEventlog(
 		s.ctx, s.cfg, s.projectRoot, s.opts.session, s.opts.attach, s.opts.driver.prompt, s.opts.model.scriptPath,
 		s.tracker, s.cfg.Model.Name, s.pricingRate, opts, s.stop, s.send,
 	)
@@ -1428,6 +1438,7 @@ func (s *runState) openSessionEventlogAndAutoContinue(opts []agent.Option) int {
 		s.addCleanup(func() { _ = handle.Close() })
 		s.eventlogHandle = handle
 	}
+	s.wireDailySpendLedger(sessionID)
 	if code := s.appendDurableGateOpts(); code != runner.ExitOK {
 		return code
 	}
@@ -1451,6 +1462,20 @@ func (s *runState) openSessionEventlogAndAutoContinue(opts []agent.Option) int {
 	})
 	s.sessionEventlogResolved = true
 	return runner.ExitOK
+}
+
+func (s *runState) wireDailySpendLedger(sessionID string) {
+	var store *eventlog.SpendStore
+	if s.eventlogHandle != nil {
+		store = s.eventlogHandle.Spend
+	}
+	s.dailySpend = compose.NewDailySpendLedger(store, agent.DefaultAppName)
+	// Always wire s.tracker to s.dailySpend — including in multi-session
+	// attach mode where openCLISessionAndEventlog skipped InstallSpendLedger
+	// on the primary "default" tracker — so primary-session spend is always
+	// recorded toward the rolling 24h cap (#1275).
+	s.dailySpend.InstallOnTracker(s.ctx, s.tracker, cliSessionUserID, sessionID)
+	s.agentOpts = append(s.agentOpts, agent.WithDailySpendSource(s.dailySpend.Total))
 }
 
 func (s *runState) appendDurableGateOpts() int {
@@ -1843,6 +1868,7 @@ func (s *runState) wireMultiSessionFactory(attachReg *attach.SessionRegistry, ac
 		MemoryRouter:           s.memRouter,
 		MemorySettings:         s.memSettings,
 		EventlogHandle:         s.eventlogHandle,
+		DailySpend:             s.dailySpend,
 		ProjectRoot:            s.projectRoot,
 		UserRoot:               s.coreHome,
 		HomeAgentsDir:          s.homeAgDir,

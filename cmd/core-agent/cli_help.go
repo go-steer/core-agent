@@ -216,6 +216,7 @@ var cliFlagGroups = []cliFlagGroup{
 			{Names: []string{"watchdog"}, Spec: "--watchdog <mode>", Summary: "Behavioral loop watchdog mode: off|warn|feedback|enforce"},
 			{Names: []string{"max-turn-cost-usd"}, Spec: "--max-turn-cost-usd <usd>", Summary: "Per-turn spend ceiling in USD (0 = disabled)"},
 			{Names: []string{"max-session-cost-usd"}, Spec: "--max-session-cost-usd <usd>", Summary: "Session-wide spend ceiling in USD (default $10 unattended, 0 = disabled)"},
+			{Names: []string{"max-daily-cost-usd"}, Spec: "--max-daily-cost-usd <usd>", Summary: "Process-wide rolling 24h spend ceiling in USD across all sessions (0 = disabled)"},
 			{Names: []string{"small-tier-parent"}, Spec: "--small-tier-parent <mode>", Summary: "Action when interactive parent uses a small-tier model: warn|refuse|allow"},
 			{Names: []string{"bash-search-gate"}, Spec: "--bash-search-gate <mode>", Summary: "Gate grep/find shell commands when native tools exist: enforce|warn|allow"},
 		},

@@ -137,6 +137,11 @@ type TurnUsage struct {
 	// stored Turn whenever it matches the billed model. Not priced, not
 	// clamped.
 	RequestedModel string
+	// At, when non-zero, preserves the historical timestamp of a
+	// replayed event (RebuildTrackerFromEvents*, #1275) instead of
+	// stamping wall-clock time.Now(). Zero uses time.Now(). Ignored
+	// by arithmetic methods.
+	At time.Time
 }
 
 // Clamped returns u with the two cache buckets forced inside
@@ -267,7 +272,15 @@ type Tracker struct {
 	// stored Turn, under no lock. Unlike onAppend it is a spend
 	// observer, not a conversation-progress one: it sees side calls
 	// and it does not fire for RestoreTurns (#1433).
-	onTurn func(Turn)
+	onTurn       func(Turn)
+	extraOnTurns []onTurnObserver
+	nextOnTurnID uint64
+
+	// onTurnSeq parallels turns: 0 while Append*Deferred's onTurn observer has
+	// not yet finished; stamped with ++nextOnTurnSeq once onTurn returns (or
+	// with restoredOnTurnSeq by RestoreTurns for already-persisted spend).
+	onTurnSeq     []uint64
+	nextOnTurnSeq uint64
 
 	// Digest-savings counters (#223 Phase 4). Cumulative across the
 	// session; rendered by /context. Populated via
@@ -425,6 +438,90 @@ func (t *Tracker) SetOnTurn(f func(Turn)) {
 	t.mu.Unlock()
 }
 
+type onTurnObserver struct {
+	id uint64
+	fn func(Turn)
+}
+
+// PushOnTurn appends an additional spend observer without overwriting any
+// callback installed via SetOnTurn, returning an idempotent unregister func.
+// Used by facades such as agent.RunOneShot so wiring daily spend tracking onto
+// a caller-supplied tracker never clobbers the embedder's own spend ledger
+// observer (#1275).
+func (t *Tracker) PushOnTurn(f func(Turn)) func() {
+	if t == nil || f == nil {
+		return func() {}
+	}
+	t.mu.Lock()
+	t.nextOnTurnID++
+	id := t.nextOnTurnID
+	t.extraOnTurns = append(t.extraOnTurns, onTurnObserver{id: id, fn: f})
+	t.mu.Unlock()
+	return func() {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		for i, obs := range t.extraOnTurns {
+			if obs.id == id {
+				t.extraOnTurns = append(t.extraOnTurns[:i], t.extraOnTurns[i+1:]...)
+				return
+			}
+		}
+	}
+}
+
+func (t *Tracker) snapshotExtraOnTurnsLocked() []func(Turn) {
+	if len(t.extraOnTurns) == 0 {
+		return nil
+	}
+	out := make([]func(Turn), len(t.extraOnTurns))
+	for i, obs := range t.extraOnTurns {
+		out[i] = obs.fn
+	}
+	return out
+}
+
+func (t *Tracker) runOnTurnObservers(idx int, turn Turn, primary func(Turn), extra []func(Turn)) {
+	defer t.markOnTurnDone(idx)
+	if primary != nil {
+		primary(turn)
+	}
+	for _, fn := range extra {
+		fn(turn)
+	}
+}
+
+const restoredOnTurnSeq uint64 = 1
+
+func (t *Tracker) markOnTurnDone(idx int) {
+	t.mu.Lock()
+	if t.nextOnTurnSeq < restoredOnTurnSeq {
+		t.nextOnTurnSeq = restoredOnTurnSeq
+	}
+	t.nextOnTurnSeq++
+	if idx >= 0 && idx < len(t.onTurnSeq) {
+		t.onTurnSeq[idx] = t.nextOnTurnSeq
+	}
+	t.mu.Unlock()
+}
+
+// OnTurnWatermark returns the monotonic sequence number of the most recently
+// completed SetOnTurn observer. Comparing per-turn sequences from
+// AllWithOnTurnSeq against watermarks captured before and after an external
+// spend-store read distinguishes already-committed turns (<= before),
+// concurrently finishing turns (before < seq <= after), and in-flight or
+// post-read turns (seq == 0 or seq > after) (#1275).
+func (t *Tracker) OnTurnWatermark() uint64 {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.nextOnTurnSeq < restoredOnTurnSeq {
+		return restoredOnTurnSeq
+	}
+	return t.nextOnTurnSeq
+}
+
 // RestoreTurns appends turns that were already billed — read back
 // from the durable spend ledger on session resume (#1433) — exactly as
 // stored: CostUSD, At, Side, EventID and the rest are kept, nothing is
@@ -437,6 +534,9 @@ func (t *Tracker) RestoreTurns(turns ...Turn) {
 	}
 	t.mu.Lock()
 	t.turns = append(t.turns, turns...)
+	for range turns {
+		t.onTurnSeq = append(t.onTurnSeq, restoredOnTurnSeq)
+	}
 	for _, turn := range turns {
 		if !turn.Side {
 			t.pendingContextBytes = 0
@@ -457,6 +557,10 @@ func newTurn(model string, u TurnUsage, p Pricing, side bool) Turn {
 	if requested == model {
 		requested = ""
 	}
+	at := u.At
+	if at.IsZero() {
+		at = time.Now()
+	}
 	return Turn{
 		Model:                    model,
 		RequestedModel:           requested,
@@ -467,7 +571,7 @@ func newTurn(model string, u TurnUsage, p Pricing, side bool) Turn {
 		ThoughtsTokens:           u.ThoughtsTokens,
 		ToolUseTokens:            u.ToolUseTokens,
 		CostUSD:                  p.CostUSDForTurn(u),
-		At:                       time.Now(),
+		At:                       at,
 		Unpriced:                 p.Unpriced,
 		Backend:                  p.Backend,
 		Side:                     side,
@@ -513,7 +617,9 @@ func (t *Tracker) AppendUsage(model string, u TurnUsage, p Pricing) Turn {
 func (t *Tracker) AppendUsageDeferred(model string, u TurnUsage, p Pricing) (Turn, func()) {
 	turn := newTurn(model, u, p, false)
 	t.mu.Lock()
+	idx := len(t.turns)
 	t.turns = append(t.turns, turn)
+	t.onTurnSeq = append(t.onTurnSeq, 0)
 	// This call's InputTokens is a measurement of the whole conversation
 	// as sent, so whatever was appended since the last one is now counted
 	// for real and the estimate standing in for it is spent (#975).
@@ -523,11 +629,10 @@ func (t *Tracker) AppendUsageDeferred(model string, u TurnUsage, p Pricing) (Tur
 	t.pendingContextBytes = 0
 	t.contextFillReset = false
 	cb, onTurn := t.onAppend, t.onTurn
+	extra := t.snapshotExtraOnTurnsLocked()
 	t.mu.Unlock()
 	return turn, func() {
-		if onTurn != nil {
-			onTurn(turn)
-		}
+		t.runOnTurnObservers(idx, turn, onTurn, extra)
 		if cb != nil {
 			cb()
 		}
@@ -578,13 +683,14 @@ func (t *Tracker) AppendSideUsage(model string, u TurnUsage, p Pricing) Turn {
 func (t *Tracker) AppendSideUsageDeferred(model string, u TurnUsage, p Pricing) (Turn, func()) {
 	turn := newTurn(model, u, p, true)
 	t.mu.Lock()
+	idx := len(t.turns)
 	t.turns = append(t.turns, turn)
+	t.onTurnSeq = append(t.onTurnSeq, 0)
 	onTurn, onSideAppend := t.onTurn, t.onSideAppend
+	extra := t.snapshotExtraOnTurnsLocked()
 	t.mu.Unlock()
 	return turn, func() {
-		if onTurn != nil {
-			onTurn(turn)
-		}
+		t.runOnTurnObservers(idx, turn, onTurn, extra)
 		if onSideAppend != nil {
 			onSideAppend()
 		}
@@ -649,6 +755,19 @@ func (t *Tracker) All() []Turn {
 	out := make([]Turn, len(t.turns))
 	copy(out, t.turns)
 	return out
+}
+
+// AllWithOnTurnSeq returns a consistent copy of every recorded turn alongside
+// each turn's SetOnTurn completion sequence (0 while onTurn has not yet
+// completed, > 0 once onTurn has returned or for RestoreTurns, #1275).
+func (t *Tracker) AllWithOnTurnSeq() ([]Turn, []uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	turns := make([]Turn, len(t.turns))
+	copy(turns, t.turns)
+	seqs := make([]uint64, len(t.turns))
+	copy(seqs, t.onTurnSeq)
+	return turns, seqs
 }
 
 // Duration reports wall-clock time since NewTracker was called.

@@ -62,6 +62,7 @@ live in [`archive/`](archive/).
 
 ### Shipped designs & milestone plans (`Status: shipped`)
 
+- [`archive/daily-cost-cap-design.md`](archive/daily-cost-cap-design.md) — **shipped**: process-wide rolling 24-hour cost cap (`agent.max_daily_cost_usd` / `--max-daily-cost-usd`) backed by `eventlog.SpendStore.FoldSince` with an in-memory rolling-24h fallback ([#1275](https://github.com/go-steer/core-agent/issues/1275))
 - [`archive/changelog-fragments-design.md`](archive/changelog-fragments-design.md) — **shipped**: replace direct PR edits to `CHANGELOG.md` with per-PR fragments under `changelog.d/`, folded at tag time by `cut-dev-tag.sh` and `cut-ga-tag.sh` ([#1619](https://github.com/go-steer/core-agent/issues/1619))
 - [`archive/progress-guardrail-design.md`](archive/progress-guardrail-design.md) — **shipped**: progress-based watchdog guardrails (`near-duplicate-tool-call`, `spend-without-progress`), `watchdog-alert` SSE event, and `safety.progress_guard` config ([#713](https://github.com/go-steer/core-agent/issues/713))
 - [`archive/thinking-level-design.md`](archive/thinking-level-design.md) — **shipped**: `model.thinking_level`, one thinking setting across providers via core-models' `ThinkingLevel`, applied to the agent's own turns ([#1605](https://github.com/go-steer/core-agent/issues/1605))

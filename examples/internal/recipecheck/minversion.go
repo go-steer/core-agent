@@ -414,6 +414,11 @@ var GatedFeatures = []GatedFeature{
 		Min:  "2.4.0",
 		Why:  "the per-session spend cap; an older daemon runs uncapped",
 	},
+	{
+		Path: "agent.max_daily_cost_usd",
+		Min:  "3.3.0-dev.2",
+		Why:  "the process-wide rolling 24h spend cap (#1275); an older daemon drops the key and runs without a daily budget limit",
+	},
 }
 
 // Reason is one version-gated feature a config actually uses.

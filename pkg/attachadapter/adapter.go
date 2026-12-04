@@ -354,13 +354,14 @@ func (ad *Adapter) AttachCapabilities() attach.CapabilityReport {
 // the corresponding attach endpoint silently degrades to
 // "capability not registered" in production — keep the full list.
 var (
-	_ attach.Registrant          = (*Adapter)(nil)
-	_ attach.ContextInjector     = (*Adapter)(nil)
-	_ attach.DeferredInjector    = (*Adapter)(nil)
-	_ attach.DescriptionProvider = (*Adapter)(nil)
-	_ attach.OperatorEventTarget = (*Adapter)(nil)
-	_ attach.EmitTarget          = (*Adapter)(nil) //nolint:staticcheck // deprecation-cycle conformance
-	_ attach.CapabilityReporter  = (*Adapter)(nil)
+	_ attach.Registrant               = (*Adapter)(nil)
+	_ attach.ContextInjector          = (*Adapter)(nil)
+	_ attach.DeferredInjector         = (*Adapter)(nil)
+	_ attach.DescriptionProvider      = (*Adapter)(nil)
+	_ attach.OperatorEventTarget      = (*Adapter)(nil)
+	_ attach.EmitTarget               = (*Adapter)(nil) //nolint:staticcheck // deprecation-cycle conformance
+	_ attach.CapabilityReporter       = (*Adapter)(nil)
+	_ attach.CostCeilingArmedProvider = (*Adapter)(nil)
 
 	_ attach.IdentifyingInjector         = (*Adapter)(nil)
 	_ attach.IdentifyingDeferredInjector = (*Adapter)(nil)

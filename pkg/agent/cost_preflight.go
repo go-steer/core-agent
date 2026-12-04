@@ -39,6 +39,7 @@ type preflightOwner struct{ _ byte }
 // requests through the context chain, so the requester is not always the
 // agent that installed the check.
 type preflightCall struct {
+	ctx context.Context
 	req *adkmodel.LLMRequest
 	// model is the requesting LLM's Name(), consulted when req.Model is
 	// empty so a parent's check still prices and settles a child request

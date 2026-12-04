@@ -68,6 +68,10 @@ const (
 	SessionCostSourceUnattendedDefault = "unattended default"
 	SessionCostSourceUnset             = "unset"
 
+	DailyCostSourceFlag   = "--max-daily-cost-usd flag"
+	DailyCostSourceConfig = "agent.max_daily_cost_usd config"
+	DailyCostSourceUnset  = "unset"
+
 	ApprovalTimeoutSourceFlag              = "--approval-timeout flag"
 	ApprovalTimeoutSourceConfig            = "permissions.approval_timeout config"
 	ApprovalTimeoutSourceUnattendedDefault = "unattended default"
@@ -90,6 +94,13 @@ type GuardrailInputs struct {
 	SessionCostFlagSet bool
 	// SessionCostConfig is agent.max_session_cost_usd; nil == unset.
 	SessionCostConfig *float64
+
+	// DailyCostFlag is --max-daily-cost-usd, and DailyCostFlagSet reports
+	// whether the operator passed it. 0 explicitly disables the cap.
+	DailyCostFlag    float64
+	DailyCostFlagSet bool
+	// DailyCostConfig is agent.max_daily_cost_usd; nil == unset.
+	DailyCostConfig *float64
 
 	// Unattended reports that no operator is watching this run's
 	// output: -p one-shot, a --no-repl daemon, or a non-TTY stdin.
@@ -127,6 +138,11 @@ type GuardrailResolution struct {
 	// SessionCostUSD is the resolved session ceiling; 0 == disabled.
 	SessionCostUSD    float64
 	SessionCostSource string
+
+	// DailyCostUSD is the resolved process-wide rolling 24h ceiling;
+	// 0 == disabled (#1275).
+	DailyCostUSD    float64
+	DailyCostSource string
 
 	// ApprovalTimeout is the resolved permission-prompt deadline; 0 ==
 	// wait indefinitely.
@@ -191,6 +207,7 @@ func ResolveGuardrailsFromConfig(cfg *config.Config, unattended, hasPromptSurfac
 	if cfg != nil {
 		in.WatchdogConfig = cfg.Safety.Watchdog
 		in.SessionCostConfig = cfg.Agent.MaxSessionCostUSD
+		in.DailyCostConfig = cfg.Agent.MaxDailyCostUSD
 		in.ApprovalTimeoutConfig = cfg.Permissions.ApprovalTimeout
 		in.PermMode = cfg.Permissions.Mode
 		in.ProgressGuard = cfg.Safety.ProgressGuard
@@ -255,6 +272,21 @@ func ResolveGuardrails(in GuardrailInputs) (GuardrailResolution, error) {
 		res.SessionCostUSD = 0
 	}
 
+	switch {
+	case in.DailyCostFlagSet:
+		if math.IsNaN(in.DailyCostFlag) || math.IsInf(in.DailyCostFlag, 0) || in.DailyCostFlag < 0 {
+			return res, fmt.Errorf("invalid --max-daily-cost-usd %v: must be >= 0 (use 0 to disable)", in.DailyCostFlag)
+		}
+		res.DailyCostUSD, res.DailyCostSource = in.DailyCostFlag, DailyCostSourceFlag
+	case in.DailyCostConfig != nil:
+		if math.IsNaN(*in.DailyCostConfig) || math.IsInf(*in.DailyCostConfig, 0) || *in.DailyCostConfig < 0 {
+			return res, fmt.Errorf("invalid agent.max_daily_cost_usd %v: must be >= 0 (use 0 to disable)", *in.DailyCostConfig)
+		}
+		res.DailyCostUSD, res.DailyCostSource = *in.DailyCostConfig, DailyCostSourceConfig
+	default:
+		res.DailyCostUSD, res.DailyCostSource = 0, DailyCostSourceUnset
+	}
+
 	mode := strings.TrimSpace(in.PermMode)
 	if mode == "" {
 		mode = config.PermissionModeAsk
@@ -309,13 +341,17 @@ func AppendCostAndWallclockOpts(opts []agent.Option, cfg *config.Config, ceiling
 	if send == nil {
 		send = func(string) {}
 	}
-	if ceiling.MaxTurnUSD > 0 || ceiling.MaxSessionUSD > 0 {
+	if ceiling.MaxTurnUSD > 0 || ceiling.MaxSessionUSD > 0 || ceiling.MaxDailyUSD > 0 {
 		opts = append(opts, agent.WithCostCeiling(ceiling))
 		sessionCeiling := "disabled"
 		if ceiling.MaxSessionUSD > 0 {
 			sessionCeiling = fmt.Sprintf("$%.4f", ceiling.MaxSessionUSD)
 		}
-		send(fmt.Sprintf("cost ceiling: per-turn=$%.4f per-session=%s [session ceiling from %s] (refuses new turns when exceeded; clear with /guardrail reset, or POST /sessions/{id}/guardrails/reset — a per-session trip needs +budget)", ceiling.MaxTurnUSD, sessionCeiling, sessionCostSource))
+		dailyPart := ""
+		if ceiling.MaxDailyUSD > 0 {
+			dailyPart = fmt.Sprintf(" per-day=$%.4f (rolling 24h)", ceiling.MaxDailyUSD)
+		}
+		send(fmt.Sprintf("cost ceiling: per-turn=$%.4f per-session=%s%s [session ceiling from %s] (refuses new turns when exceeded; clear with /guardrail reset, or POST /sessions/{id}/guardrails/reset — a per-session or per-day trip needs +budget)", ceiling.MaxTurnUSD, sessionCeiling, dailyPart, sessionCostSource))
 	}
 	if cfg != nil && cfg.Agent.MaxWallclockSeconds > 0 {
 		opts = append(opts, agent.WithMaxWallclock(time.Duration(cfg.Agent.MaxWallclockSeconds)*time.Second))
@@ -376,7 +412,9 @@ type CeilingPricing struct {
 // OperatorSet reports whether any active ceiling is one the operator
 // asked for, as opposed to only the unattended default.
 func (p CeilingPricing) OperatorSet() bool {
-	return p.Ceiling.MaxTurnUSD > 0 || (p.Ceiling.MaxSessionUSD > 0 && p.SessionSource != SessionCostSourceUnattendedDefault)
+	return p.Ceiling.MaxTurnUSD > 0 ||
+		p.Ceiling.MaxDailyUSD > 0 ||
+		(p.Ceiling.MaxSessionUSD > 0 && p.SessionSource != SessionCostSourceUnattendedDefault)
 }
 
 // Check vets one model. who names it in the message ("model",
@@ -390,7 +428,7 @@ func (p CeilingPricing) Check(who, model, backend string, budget float64) (warn 
 	if budget > 0 {
 		return "", fmt.Errorf("%s budgets.max_cost_usd ($%.2f) cannot hold: %s; or drop the budget", who, budget, why)
 	}
-	if p.Ceiling.MaxTurnUSD <= 0 && p.Ceiling.MaxSessionUSD <= 0 {
+	if p.Ceiling.MaxTurnUSD <= 0 && p.Ceiling.MaxSessionUSD <= 0 && p.Ceiling.MaxDailyUSD <= 0 {
 		return "", nil
 	}
 	if p.OperatorSet() {

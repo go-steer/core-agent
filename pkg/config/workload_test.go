@@ -960,3 +960,55 @@ tool_catalog:
 		t.Errorf("inherit-reader root mcp.json servers = %v, want lookout", inheritParsed.Servers)
 	}
 }
+
+func TestLoadAndImportWorkload_RejectsInvalidSoftBudgetThreshold(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"negative", "-0.2"},
+		{"one", "1.0"},
+		{"above_one", "1.5"},
+		{"nan", ".nan"},
+		{"inf", ".inf"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srcDir := writeSyntheticGKETriageF(t)
+			wlPath := filepath.Join(srcDir, "workload.yaml")
+			raw, err := os.ReadFile(wlPath)
+			if err != nil {
+				t.Fatalf("read workload.yaml: %v", err)
+			}
+			updated := strings.Replace(
+				string(raw),
+				"  final_report: true\n",
+				"  final_report: true\n  soft_budget_threshold: "+tc.value+"\n",
+				1,
+			)
+			if updated == string(raw) {
+				t.Fatal("failed to inject soft_budget_threshold into fixture workload.yaml")
+			}
+			if err := os.WriteFile(wlPath, []byte(updated), 0o644); err != nil {
+				t.Fatalf("write workload.yaml: %v", err)
+			}
+
+			if _, err := LoadWorkload(srcDir); err == nil || !strings.Contains(err.Error(), "budget.soft_budget_threshold") {
+				t.Errorf("LoadWorkload(%s) err = %v, want budget.soft_budget_threshold validation error", tc.value, err)
+			}
+
+			outDir := t.TempDir()
+			if _, err := ImportWorkload(srcDir, outDir); err == nil || !strings.Contains(err.Error(), "budget.soft_budget_threshold") {
+				t.Errorf("ImportWorkload(%s) err = %v, want budget.soft_budget_threshold validation error", tc.value, err)
+			}
+			entries, err := os.ReadDir(outDir)
+			if err != nil {
+				t.Fatalf("ReadDir(outDir): %v", err)
+			}
+			if len(entries) != 0 {
+				t.Errorf("ImportWorkload left %d partial entries in outDir on validation failure: %v", len(entries), entries)
+			}
+		})
+	}
+}

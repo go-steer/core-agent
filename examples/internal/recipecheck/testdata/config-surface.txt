@@ -34,6 +34,7 @@ agent.max_steps
 agent.max_turn_cost_usd
 agent.max_wallclock_seconds
 agent.session_title
+agent.soft_budget_threshold
 agent.system_prompt_file
 agent_engine.id
 agent_engine.id_env
@@ -255,9 +256,11 @@ session.task_class
 state.transcript.agentengine.reasoning_engine
 state.transcript.agentengine.session_ttl
 state.transcript.backend
+subagents[].budgets.final_report
 subagents[].budgets.max_cost_usd
 subagents[].budgets.max_turns
 subagents[].budgets.max_wallclock_seconds
+subagents[].budgets.soft_budget_threshold
 subagents[].capability
 subagents[].description
 subagents[].inherit

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -443,90 +444,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		defer handle.finishDone()
 		defer cancel()
 
-		// A subagent's completion report is a deliverable handed to
-		// another agent, not a status line for a human scanning a log.
-		// The driver's default prose used to ask for "a one-sentence
-		// detail", which is what produced the content-free "successfully
-		// diagnosed the issue" reports the parent then had to re-derive
-		// (#641; the default was fixed in #909, the override predates it).
-		//
-		// A bounded delegation adds the other termination rule on top
-		// (#730): it also ends when the model stops calling tools, so
-		// forgetting the return tool cannot hang the run.
-		//
-		// It gets the return tool all the same (#745). #730 dropped it
-		// from bounded runs on the argument that one exit is simpler
-		// than two, which took the aliases with it — and bounded is the
-		// default for declarative-subagent spawns, so the #728 alias net
-		// covered only the path models rarely take. In the 2026-08-14
-		// GKE UAT a bounded `cluster` called mark_task_done with a
-		// finished RCA and was told it had hallucinated the tool. The
-		// two rules are ordered, not competing: a call returns a curated
-		// result, silence still ends the run.
-		opts := []autonomous.Option{
-			autonomous.WithoutCheckpoints(),
-			autonomous.WithReturnTool(autonomous.ReturnToolConfig{
-				Aliases:     subagentReturnToolAliases,
-				Description: subagentDoneToolDescription,
-			}),
-		}
-		if bounded {
-			opts = append(opts, autonomous.WithStopOnNaturalEnd())
-		}
-		if budgets.MaxTurns > 0 {
-			opts = append(opts, autonomous.WithMaxTurns(budgets.MaxTurns))
-		}
-		if budgets.MaxCost > 0 {
-			opts = append(opts, autonomous.WithMaxCost(budgets.MaxCost))
-		}
-		if budgets.MaxWallclock > 0 {
-			opts = append(opts, autonomous.WithMaxWallclock(budgets.MaxWallclock))
-		}
-		if budgets.PerTurnTimeout > 0 {
-			opts = append(opts, autonomous.WithPerTurnTimeout(budgets.PerTurnTimeout))
-		}
-		if m.gate != nil {
-			opts = append(opts, autonomous.WithPermissionsGate(m.gate))
-			if parentHasWriteGate(parent) {
-				opts = append(opts, autonomous.WithDurableWriteGate())
-			}
-		}
-		if sched != nil {
-			opts = append(opts, autonomous.WithScheduler(sched), autonomous.WithScheduleHook(handle.setWake))
-		}
-		// Feeds Handle.LastReport while the run is live, so the roster
-		// row an operator sees has progress text before the subagent
-		// finishes (#1283), and re-anchors the parent's no-progress spend
-		// window whenever the background subagent completes a real
-		// progress tool call (#713).
-		opts = append(opts, autonomous.WithProgress(func(_ int, ev *session.Event) {
-			handle.noteModelEvent(ev)
-			parent.ObserveDelegatedEvent(ev)
-		}))
-		// Roll background subagent turns into the parent agent's usage
-		// tracker as side usage (WithSideTracker -> AppendSideUsage,
-		// #1203) so /usage, /stats, cost ceilings, and live totals-only
-		// usage-update frames reflect the actual session cost without
-		// overwriting the parent's Tracker.Last(), context window,
-		// compaction tier, or pending #975 estimate. Pricing is looked
-		// up per the subagent's own model ID (may differ from parent
-		// when the manager was constructed with a cheaper flash-tier
-		// model) and on its own backend (a declared template may run on
-		// another provider), so the per-model attribution in /usage
-		// stays accurate.
-		//
-		// Pricing goes on whether or not the parent has a tracker
-		// (#729). The driver computes the run's cost from it, and
-		// budgets.MaxCost is checked against that number — so a
-		// tracker-less parent used to hand its subagents a MaxCost the
-		// driver could never evaluate, because every turn priced out
-		// at exactly $0. A budget that silently doesn't apply is worse
-		// than no budget: the caller believes the delegation is bounded.
-		price := usage.PriceOn(priceBackend, priceModelID)
-		opts = append(opts, autonomous.WithTracker(ownTracker, price))
-		if parent.Tracker() != nil {
-			opts = append(opts, autonomous.WithSideTracker(parent.Tracker(), price))
-		}
+		opts := m.buildAutonomousOptions(parent, ownTracker, handle, bounded, budgets, sched, priceBackend, priceModelID)
 
 		var (
 			result autonomous.RunResult
@@ -590,6 +508,73 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 	return handle, nil
 }
 
+// buildAutonomousOptions assembles the autonomous.Run option slice for a
+// spawned background subagent.
+//
+// A subagent's completion report is a deliverable handed to another agent,
+// not a status line for a human scanning a log (#641, #909). A bounded
+// delegation adds natural-end termination (#730) while keeping the return
+// tool and its aliases (#745) so a call returns a curated result and
+// silence still ends the run.
+func (m *Manager) buildAutonomousOptions(parent *agent.Agent, ownTracker *usage.Tracker, handle *Handle, bounded bool, budgets Budgets, sched coretools.Scheduler, priceBackend, priceModelID string) []autonomous.Option {
+	opts := []autonomous.Option{
+		autonomous.WithoutCheckpoints(),
+		autonomous.WithReturnTool(autonomous.ReturnToolConfig{
+			Aliases:     subagentReturnToolAliases,
+			Description: subagentDoneToolDescription,
+		}),
+	}
+	if bounded {
+		opts = append(opts, autonomous.WithStopOnNaturalEnd())
+	}
+	if budgets.MaxTurns > 0 {
+		opts = append(opts, autonomous.WithMaxTurns(budgets.MaxTurns))
+	}
+	if budgets.MaxCost > 0 {
+		opts = append(opts, autonomous.WithMaxCost(budgets.MaxCost))
+	}
+	if budgets.MaxWallclock > 0 {
+		opts = append(opts, autonomous.WithMaxWallclock(budgets.MaxWallclock))
+	}
+	if budgets.PerTurnTimeout > 0 {
+		opts = append(opts, autonomous.WithPerTurnTimeout(budgets.PerTurnTimeout))
+	}
+	if budgets.FinalReport {
+		opts = append(opts, autonomous.WithFinalReport(true))
+	}
+	if budgets.SoftBudgetThreshold > 0 && budgets.SoftBudgetThreshold < 1 {
+		opts = append(opts, autonomous.WithSoftBudgetNotice(budgets.SoftBudgetThreshold))
+	}
+	if m.gate != nil {
+		opts = append(opts, autonomous.WithPermissionsGate(m.gate))
+		if parentHasWriteGate(parent) {
+			opts = append(opts, autonomous.WithDurableWriteGate())
+		}
+	}
+	if sched != nil {
+		opts = append(opts, autonomous.WithScheduler(sched), autonomous.WithScheduleHook(handle.setWake))
+	}
+	// Feeds Handle.LastReport while the run is live, so the roster row an
+	// operator sees has progress text before the subagent finishes (#1283),
+	// and re-anchors the parent's no-progress spend window whenever the
+	// background subagent completes a real progress tool call (#713).
+	opts = append(opts, autonomous.WithProgress(func(_ int, ev *session.Event) {
+		handle.noteModelEvent(ev)
+		parent.ObserveDelegatedEvent(ev)
+	}))
+	// Roll background subagent turns into the parent agent's usage tracker as
+	// side usage (#1203) while keeping ownTracker on the subagent for its
+	// own compaction/context-window accounting (#1298). Pricing goes on
+	// whether or not the parent has a tracker so budgets.MaxCost is always
+	// evaluated (#729).
+	price := usage.PriceOn(priceBackend, priceModelID)
+	opts = append(opts, autonomous.WithTracker(ownTracker, price))
+	if parent.Tracker() != nil {
+		opts = append(opts, autonomous.WithSideTracker(parent.Tracker(), price))
+	}
+	return opts
+}
+
 // terminalAlertText renders a finished subagent's outcome as the
 // (kind, text) pair its terminal [Background reports] alert carries.
 //
@@ -644,10 +629,13 @@ func terminalAlertOutcome(status Status, result autonomous.RunResult, runErr err
 		}
 	}
 	// Whatever the outcome line says, the work itself still has to
-	// reach the parent. A budget-capped or failed subagent never calls
-	// return_result, so its last assistant text is the ONLY record of
-	// what it found — which is why subagentReturnContract tells it so
-	// in the instruction rather than only in that tool's description.
+	// reach the parent. When FinalReport is off (or synthesis emits
+	// prose instead of calling return_result), a budget-capped or
+	// failed subagent's last assistant text is the ONLY record of what
+	// it found — which is why subagentReturnContract tells it so in
+	// the instruction rather than only in that tool's description.
+	// When FinalReport banks a return_result call, DoneDetail carries
+	// it alongside the budget stop reason (#1304).
 	if status != StatusCompleted && result.DoneDetail != "" && !strings.Contains(text, result.DoneDetail) {
 		text += "\n\n" + result.DoneDetail
 	}
@@ -1150,7 +1138,17 @@ func mergeBudgets(defaults, spec Budgets) Budgets {
 	if spec.PerTurnTimeout > 0 {
 		out.PerTurnTimeout = spec.PerTurnTimeout
 	}
+	if spec.FinalReport {
+		out.FinalReport = true
+	}
+	if isValidSoftThreshold(spec.SoftBudgetThreshold) {
+		out.SoftBudgetThreshold = spec.SoftBudgetThreshold
+	}
 	return out
+}
+
+func isValidSoftThreshold(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 && v < 1
 }
 
 // contextWithoutCancel returns a context that carries ctx's values

@@ -688,9 +688,15 @@ func runSubagentInvocation(
 	}
 	var finalGate *subagentFinalReportGate
 	if skipFinishTask && (opts.Budgets.MaxTurns > 0 || opts.Budgets.MaxCostUSD > 0) {
+		targetName := opts.Inner.AgentName()
+		if targetName == "" {
+			targetName = name
+		}
 		finalGate = &subagentFinalReportGate{
-			parent:     CallGateFrom(runCtx),
-			allowFinal: opts.Budgets.FinalReport,
+			parent:          CallGateFrom(runCtx),
+			targetName:      targetName,
+			targetSessionID: subagentSessionID,
+			allowFinal:      opts.Budgets.FinalReport,
 		}
 		runCtx = WithCallGate(runCtx, finalGate)
 	}
@@ -1325,23 +1331,59 @@ func hasRefusedText(ev *session.Event) bool {
 }
 
 type subagentFinalReportGate struct {
-	parent     CallGate
-	allowFinal bool
-	mu         sync.Mutex
-	reason     string
-	granted    bool
-	active     bool
-	forbidDone bool
+	parent              CallGate
+	targetName          string
+	targetSessionID     string
+	allowFinal          bool
+	mu                  sync.Mutex
+	reason              string
+	granted             bool
+	active              bool
+	forbidDone          bool
+	lastRefusedByParent bool
+}
+
+var _ ContextCallGate = (*subagentFinalReportGate)(nil)
+
+func (g *subagentFinalReportGate) matches(ctx adkagent.Context, agentName string) bool {
+	if ctx != nil && g.targetSessionID != "" && ctx.SessionID() != "" && ctx.SessionID() != g.targetSessionID {
+		return false
+	}
+	if g.targetName != "" && agentName != "" && agentName != g.targetName {
+		return false
+	}
+	return true
 }
 
 func (g *subagentFinalReportGate) Allow(agentName string) error {
+	return g.allow(nil, agentName)
+}
+
+func (g *subagentFinalReportGate) AllowContext(ctx adkagent.Context) error {
+	name := ""
+	if ctx != nil {
+		name = ctx.AgentName()
+	}
+	return g.allow(ctx, name)
+}
+
+func (g *subagentFinalReportGate) allow(ctx adkagent.Context, agentName string) error {
 	if g.parent != nil {
-		if err := g.parent.Allow(agentName); err != nil {
+		if err := callGateAllow(g.parent, ctx, agentName); err != nil {
+			if g.matches(ctx, agentName) {
+				g.mu.Lock()
+				g.lastRefusedByParent = true
+				g.mu.Unlock()
+			}
 			return err
 		}
 	}
+	if !g.matches(ctx, agentName) {
+		return nil
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.lastRefusedByParent = false
 	if g.reason != "" {
 		return errors.New(g.reason)
 	}
@@ -1349,7 +1391,26 @@ func (g *subagentFinalReportGate) Allow(agentName string) error {
 }
 
 func (g *subagentFinalReportGate) AllowFinalReport(agentName string) bool {
+	return g.allowFinalReport(nil, agentName)
+}
+
+func (g *subagentFinalReportGate) AllowFinalReportContext(ctx adkagent.Context) bool {
+	name := ""
+	if ctx != nil {
+		name = ctx.AgentName()
+	}
+	return g.allowFinalReport(ctx, name)
+}
+
+func (g *subagentFinalReportGate) allowFinalReport(ctx adkagent.Context, agentName string) bool {
+	if !g.matches(ctx, agentName) {
+		return callGateAllowFinalReport(g.parent, ctx, agentName)
+	}
 	g.mu.Lock()
+	if g.lastRefusedByParent {
+		g.mu.Unlock()
+		return callGateAllowFinalReport(g.parent, ctx, agentName)
+	}
 	if g.reason != "" {
 		if g.allowFinal && !g.granted {
 			g.granted = true
@@ -1361,10 +1422,29 @@ func (g *subagentFinalReportGate) AllowFinalReport(agentName string) bool {
 		return false
 	}
 	g.mu.Unlock()
-	if frg, ok := g.parent.(FinalReportGate); ok {
-		return frg.AllowFinalReport(agentName)
+	return callGateAllowFinalReport(g.parent, ctx, agentName)
+}
+
+func (g *subagentFinalReportGate) PrepareFinalReportContext(ctx adkagent.Context, taskMode bool, req *adkmodel.LLMRequest, reason string) {
+	name := ""
+	if ctx != nil {
+		name = ctx.AgentName()
 	}
-	return false
+	delegate := !g.matches(ctx, name)
+	if !delegate {
+		g.mu.Lock()
+		delegate = g.lastRefusedByParent || g.reason == ""
+		g.mu.Unlock()
+	}
+	if delegate {
+		callGatePrepareFinalReport(g.parent, ctx, name, taskMode, req, reason)
+		return
+	}
+	if taskMode {
+		stripToFinalReport(req, reason)
+		return
+	}
+	stripToChatFinalReport(req, reason)
 }
 
 func (g *subagentFinalReportGate) trip(reason string) bool {

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"google.golang.org/adk/v2/tool"
@@ -72,6 +73,7 @@ type turnLoop struct {
 	turnBaseCtx            context.Context
 	a                      *agent.Agent
 	cfg                    *autoConfig
+	bc                     *budgetController
 	goal                   string
 	initialPrompt          string
 	doneCh                 chan string
@@ -80,9 +82,20 @@ type turnLoop struct {
 	result                 RunResult
 	deferredPrompt         string
 	haveSubstantive        bool
+	hadWork                bool
+	finalReportUsed        bool
+	softNoticeEmitted      bool
 	lock                   *eventlog.SessionLock
 	consecutiveContextCuts int
 }
+
+var (
+	// Wrap context.DeadlineExceeded so callers and ADK paths that surface
+	// context.Cause(ctx) preserve errors.Is(err, context.DeadlineExceeded)
+	// while still distinguishing max-wallclock from per-turn timeouts.
+	errWallclockExpired = fmt.Errorf("autonomous: max wallclock exceeded: %w", context.DeadlineExceeded)
+	errPerTurnTimeout   = fmt.Errorf("autonomous: per-turn timeout exceeded: %w", context.DeadlineExceeded)
+)
 
 func (l *turnLoop) run() (RunResult, error) {
 	prompt := l.initialPrompt
@@ -92,6 +105,9 @@ func (l *turnLoop) run() (RunResult, error) {
 		}
 		// Pre-turn budget checks (applied to cumulative totals on Resume).
 		if reason := budgetStop(l.cfg, &l.result, time.Since(l.startedAt)); reason != "" {
+			if err := l.maybeRunFinalReport(reason); err != nil {
+				return l.result, err
+			}
 			l.result.Reason = reason
 			break
 		}
@@ -114,7 +130,9 @@ func (l *turnLoop) run() (RunResult, error) {
 			}
 		}
 
-		turnRes, turnErr := l.executeTurn(prompt)
+		turnPrompt := l.withBetweenTurnSoftNotice(prompt)
+
+		turnRes, turnErr := l.executeTurn(turnPrompt)
 		if leaseLost(l.lock) {
 			bankReturn(&l.result, turnRes)
 			return l.loseLease()
@@ -157,7 +175,11 @@ func (l *turnLoop) run() (RunResult, error) {
 			continue
 		}
 
-		if l.checkStopAfterTurn(turnRes) {
+		stop, err := l.finishOrContinueAfterTurn(turnRes)
+		if err != nil {
+			return l.result, err
+		}
+		if stop {
 			break
 		}
 
@@ -195,9 +217,17 @@ func (l *turnLoop) run() (RunResult, error) {
 
 func (l *turnLoop) executeTurn(prompt string) (turnResult, error) {
 	turnCtx := l.turnBaseCtx
-	var cancel context.CancelFunc
+	var (
+		wallCancel context.CancelFunc
+		turnCancel context.CancelFunc
+	)
+	if l.cfg.maxWallclock > 0 {
+		turnCtx, wallCancel = context.WithDeadlineCause(turnCtx, l.startedAt.Add(l.cfg.maxWallclock), errWallclockExpired)
+		defer wallCancel()
+	}
 	if l.cfg.perTurnTimeout > 0 {
-		turnCtx, cancel = context.WithTimeout(l.turnBaseCtx, l.cfg.perTurnTimeout)
+		turnCtx, turnCancel = context.WithTimeoutCause(turnCtx, l.cfg.perTurnTimeout, errPerTurnTimeout)
+		defer turnCancel()
 	}
 	// A goal a person wrote governs every turn of the run, so every turn
 	// hands it to the auto-mode approver as the task (#1175). The
@@ -205,25 +235,208 @@ func (l *turnLoop) executeTurn(prompt string) (turnResult, error) {
 	if l.cfg.operatorGoal && l.goal != "" {
 		turnCtx = agent.WithOperatorTask(turnCtx, l.goal)
 	}
-	turnRes, turnErr := runOneTurn(turnCtx, l.a, prompt, l.doneCh, l.scheduleCh, l.cfg, l.result.Turns+1, l.result.CostUSD)
-	if cancel != nil {
-		cancel()
+	if l.bc != nil {
+		turnCtx = agent.WithCallGate(turnCtx, l.bc)
 	}
+	turnNo := l.result.Turns + 1
+	turnRes, turnErr := runOneTurn(turnCtx, l.a, prompt, l.doneCh, l.scheduleCh, l.cfg, turnNo, l.result.CostUSD, l.bc, l.startedAt)
+	if turnErr == nil && turnRes.softNoticeBreak && !turnRes.contextBudgetCut && !turnRes.doneSignaled && !turnRes.scheduleSignaled && !turnRes.awaitingApproval {
+		// Pass 1 stopped right after the crossing investigative tool batch's
+		// FunctionResponses committed to the session. Roll up pass 1 without
+		// advancing Turns, then persist the soft wrap-up notice as a durable
+		// user event in the same outer turn so session history and signed
+		// thinking-block prefixes stay intact across Resume and FinalReport (#1304).
+		pass1UsedTools := turnRes.usedTools
+		pass1Text := turnRes.text
+		pass1Consolidated := turnRes.sawConsolidatedText
+		l.rollUpTurn(turnRes, false, false, true)
+		if leaseLost(l.lock) {
+			l.result.Turns++
+			return turnResult{}, nil
+		}
+		if err := l.turnBaseCtx.Err(); err != nil {
+			l.result.Turns++
+			return turnResult{}, err
+		}
+		if errors.Is(context.Cause(turnCtx), errWallclockExpired) {
+			turnRes.wallclockCapped = true
+			l.result.Turns++
+			return turnRes, nil
+		}
+		if err := turnCtx.Err(); err != nil {
+			l.result.Turns++
+			return turnRes, err
+		}
+		notice := l.bc.takeMidTurnCostNotice(l.result.CostUSD, agentPrimaryReturnTool(l.a, l.cfg))
+		if notice == "" {
+			l.result.Turns++
+			return turnRes, nil
+		}
+		turnRes, turnErr = runOneTurn(turnCtx, l.a, notice, l.doneCh, l.scheduleCh, l.cfg, turnNo, l.result.CostUSD, l.bc, l.startedAt)
+		turnRes.usedTools = turnRes.usedTools || pass1UsedTools
+		turnRes.text, turnRes.sawConsolidatedText, turnRes.emptyStall = mergeSplitTurnText(
+			pass1Text, pass1Consolidated, turnRes.text, turnRes.sawConsolidatedText, turnRes.emptyStall,
+		)
+	}
+	if turnErr != nil && isDeadlineError(turnErr) && errors.Is(context.Cause(turnCtx), errWallclockExpired) && l.turnBaseCtx.Err() == nil && !leaseLost(l.lock) {
+		if l.hasFinishedNaturalAnswer(turnRes) {
+			// The final no-tool model response already completed and committed
+			// before the wall-clock timer fired on trailing turn teardown;
+			// preserve the natural completion rather than hijacking it into
+			// wallclock_exceeded + a redundant FinalReport (#1304).
+			turnErr = nil
+		} else {
+			// MaxWallclock fired while this turn was in flight (#1304). Convert
+			// the deadline error into a budget cap so finishOrContinueAfterTurn
+			// can grant the bounded FinalReport synthesis window (when enabled)
+			// and exit cleanly with StopReasonWallclockExceeded instead of
+			// StopReasonRetryAborted.
+			turnRes.wallclockCapped = true
+			turnErr = nil
+		}
+	}
+	allowFinalText := turnErr == nil || turnRes.sawConsolidatedText || l.result.FinalText == ""
+	l.rollUpTurn(turnRes, false, true, allowFinalText)
+	return turnRes, turnErr
+}
 
+// mergeSplitTurnText combines visible text from the two passes of a mid-turn
+// soft-notice split so findings from pass 1 are never discarded when pass 2
+// only emits a brief acknowledgment, matching turnTextCollector's multi-step
+// concatenation while preferring consolidated responses over streaming partials.
+func mergeSplitTurnText(pass1Text string, pass1Consolidated bool, pass2Text string, pass2Consolidated, pass2EmptyStall bool) (string, bool, bool) {
+	if pass1Text == "" {
+		return pass2Text, pass2Consolidated, pass2EmptyStall
+	}
+	if pass2Text == "" || pass2EmptyStall || agent.Refused(pass2Text) {
+		return pass1Text, pass1Consolidated, false
+	}
+	if pass1Consolidated && !pass2Consolidated {
+		return pass1Text, true, false
+	}
+	if !pass1Consolidated && pass2Consolidated {
+		return pass2Text, true, false
+	}
+	return pass1Text + "\n" + pass2Text, pass1Consolidated || pass2Consolidated, false
+}
+
+// hasFinishedNaturalAnswer reports whether turnRes ended on a completed
+// visible (non-thought, non-refused) no-tool model response under
+// WithStopOnNaturalEnd (non-Task), as opposed to earlier narration followed by
+// an empty or thought-only final step (#1304).
+func (l *turnLoop) hasFinishedNaturalAnswer(turnRes turnResult) bool {
+	return l.cfg.stopOnNaturalEnd && l.a.SubagentMode() != agent.SubagentModeTask &&
+		turnRes.completedModelCalls > 0 && !turnRes.requestedTools &&
+		!turnRes.scheduleSignaled && !turnRes.awaitingApproval &&
+		turnRes.sawConsolidatedText &&
+		strings.TrimSpace(turnRes.lastModelText) != "" && !agent.Refused(turnRes.lastModelText)
+}
+
+// isDeadlineError reports whether err is context.DeadlineExceeded, including
+// ADK workflowagent dynamic-scheduler errors that format emitUp failures with
+// %v instead of %w.
+func isDeadlineError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), context.DeadlineExceeded.Error())
+}
+
+func (l *turnLoop) rollUpTurn(turnRes turnResult, isFinalReport, countTurn, allowFinalText bool) {
 	// Roll up usage and provenance from this turn into the overall result
 	// before any early error/lease return so callers see what ran.
 	l.result.InputTokens += turnRes.inputTokens
 	l.result.OutputTokens += turnRes.outputTokens
 	l.result.CostUSD += turnRes.costUSD
-	l.result.Turns++
+	if countTurn {
+		l.result.Turns++
+	}
+	if !isFinalReport && turnRes.completedModelCalls > 0 {
+		l.hadWork = true
+		if l.finalReportUsed {
+			l.finalReportUsed = false
+			l.result.DoneDetail = ""
+			l.result.Returned = false
+			l.bc.resetFinalReportForNewWork()
+		}
+	}
+	if isFinalReport || turnRes.finalReportUsed {
+		l.finalReportUsed = true
+	}
 	var dropped int
 	l.result.Calls, dropped = toolcalls.Append(l.result.Calls, turnRes.calls, toolcalls.DefaultMaxCalls)
 	l.result.CallsDropped += turnRes.callsDropped + dropped
+	if !allowFinalText {
+		return
+	}
+	if (isFinalReport || turnRes.finalReportUsed) && turnRes.text != "" && !agent.Refused(turnRes.text) && (!turnRes.emptyStall || l.result.FinalText == "") {
+		l.result.FinalText = turnRes.text
+		return
+	}
 	if keepFinalText(turnRes.text, turnRes.usedTools, l.haveSubstantive) {
 		l.result.FinalText = turnRes.text
 		l.haveSubstantive = l.haveSubstantive || turnRes.usedTools
 	}
-	return turnRes, turnErr
+}
+
+func (l *turnLoop) canRunFinalReport() bool {
+	return l.bc != nil && l.cfg.finalReport && l.hadWork && !l.finalReportUsed && l.turnBaseCtx.Err() == nil && !leaseLost(l.lock)
+}
+
+func (l *turnLoop) maybeRunFinalReport(reason StopReason) error {
+	if !l.canRunFinalReport() {
+		return nil
+	}
+	reasonDesc := formatBudgetStopReason(reason, l.cfg, l.result)
+	if !l.bc.armFinalReportTurn(reasonDesc) {
+		return nil
+	}
+	timeout := finalReportSynthesisTimeout
+	if l.cfg.perTurnTimeout > 0 && l.cfg.perTurnTimeout < timeout {
+		timeout = l.cfg.perTurnTimeout
+	}
+	finalCtx, cancel := context.WithTimeout(l.turnBaseCtx, timeout)
+	defer cancel()
+	if l.cfg.operatorGoal && l.goal != "" {
+		finalCtx = agent.WithOperatorTask(finalCtx, l.goal)
+	}
+	finalCtx = agent.WithCallGate(finalCtx, l.bc)
+
+	prompt := formatBetweenTurnFinalPrompt(l.a, l.cfg, reasonDesc)
+	turnRes, turnErr := runOneTurn(finalCtx, l.a, prompt, l.doneCh, nil, l.cfg, l.result.Turns+1, l.result.CostUSD, l.bc, time.Time{})
+	l.bc.forbidFurtherCalls()
+	l.rollUpTurn(turnRes, true, false, turnErr == nil)
+	bankReturn(&l.result, turnRes)
+	if leaseLost(l.lock) {
+		_, err := l.loseLease()
+		return err
+	}
+	if callerErr := l.ctx.Err(); callerErr != nil {
+		err := turnErr
+		if err == nil {
+			err = callerErr
+		}
+		_, ferr := l.finishWithError(StopReasonContextCancelled, err)
+		return ferr
+	}
+	if turnErr != nil {
+		log.Printf("%s: final-report synthesis after %s failed (falling back to partial findings): %v", l.callerPrefix, reason, turnErr)
+	}
+	return nil
+}
+
+func (l *turnLoop) withBetweenTurnSoftNotice(basePrompt string) string {
+	if l.bc == nil {
+		return basePrompt
+	}
+	notice := l.bc.takeBetweenTurnNotice(l.result.CostUSD, l.result.Turns, agentPrimaryReturnTool(l.a, l.cfg))
+	if notice == "" {
+		return basePrompt
+	}
+	if strings.TrimSpace(basePrompt) == "" {
+		return notice
+	}
+	return basePrompt + "\n\n" + notice
 }
 
 func (l *turnLoop) handleTurnError(turnRes turnResult, turnErr error, prompt *string) (bool, error) {
@@ -250,32 +463,66 @@ func (l *turnLoop) handleTurnError(turnRes turnResult, turnErr error, prompt *st
 	}
 }
 
-func (l *turnLoop) checkStopAfterTurn(turnRes turnResult) bool {
+func (l *turnLoop) finishOrContinueAfterTurn(turnRes turnResult) (bool, error) {
 	if turnRes.awaitingApproval {
 		l.result.Reason = StopReasonDeferred
 		l.result.AwaitingApproval = true
 		bankReturn(&l.result, turnRes)
-		return true
+		return true, nil
+	}
+	if turnRes.doneSignaled && !turnRes.finalReportUsed {
+		l.result.Reason = StopReasonCompleted
+		bankReturn(&l.result, turnRes)
+		return true, nil
+	}
+	if turnRes.costCapped {
+		bankReturn(&l.result, turnRes)
+		// On WithStopOnNaturalEnd (non-Task), if the over-budget model
+		// response itself delivered a finished visible no-tool answer (not
+		// merely earlier narration followed by an empty/thought-only final
+		// response), preserve honest StopReasonMaxCost (#729) without
+		// spending a redundant FinalReport call. When FinalReport is enabled
+		// and skipped for this reason, retain this turn's full merged text in
+		// FinalText even if the turn used no tools after an earlier
+		// substantive turn (#731), preserving pass-1 findings on a split turn.
+		naturalAnswerReady := l.hasFinishedNaturalAnswer(turnRes)
+		if l.cfg.finalReport && naturalAnswerReady && !turnRes.doneSignaled && !turnRes.finalReportUsed &&
+			strings.TrimSpace(turnRes.text) != "" && !agent.Refused(turnRes.text) {
+			l.result.FinalText = turnRes.text
+		}
+		if !turnRes.doneSignaled && !turnRes.finalReportUsed && !naturalAnswerReady {
+			if err := l.maybeRunFinalReport(StopReasonMaxCost); err != nil {
+				return true, err
+			}
+		}
+		l.result.Reason = StopReasonMaxCost
+		return true, nil
+	}
+	if turnRes.wallclockCapped {
+		bankReturn(&l.result, turnRes)
+		if !turnRes.doneSignaled && !turnRes.finalReportUsed {
+			if err := l.maybeRunFinalReport(StopReasonWallclockExceeded); err != nil {
+				return true, err
+			}
+		}
+		l.result.Reason = StopReasonWallclockExceeded
+		return true, nil
 	}
 	if turnRes.doneSignaled {
 		l.result.Reason = StopReasonCompleted
 		bankReturn(&l.result, turnRes)
-		return true
-	}
-	if turnRes.costCapped {
-		l.result.Reason = StopReasonMaxCost
-		return true
+		return true, nil
 	}
 	if l.cfg.stopOnNaturalEnd && !turnRes.requestedTools && !turnRes.scheduleSignaled && !turnRes.contextBudgetCut {
 		l.result.Reason = StopReasonCompleted
 		bankNaturalEnd(&l.result, turnRes)
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 func (l *turnLoop) hasTerminalOrDeferSignal(turnRes turnResult) bool {
-	return turnRes.awaitingApproval || turnRes.doneSignaled || turnRes.costCapped || (turnRes.scheduleSignaled && l.cfg.scheduler != nil)
+	return turnRes.awaitingApproval || turnRes.doneSignaled || turnRes.costCapped || turnRes.wallclockCapped || (turnRes.scheduleSignaled && l.cfg.scheduler != nil)
 }
 
 func (l *turnLoop) shouldContinueAfterContextCut(turnRes turnResult, turnErr error) bool {
@@ -344,6 +591,10 @@ func (l *turnLoop) finishWithError(reason StopReason, err error) (RunResult, err
 	return l.result, err
 }
 
+func (l *turnLoop) noticeEmitted() bool {
+	return l.softNoticeEmitted || l.bc.noticeWasEmitted()
+}
+
 // emitTurn writes a per-turn or schedule checkpoint unless the session lease
 // has been lost.
 func (l *turnLoop) emitTurn(payload checkpointPayload) {
@@ -351,6 +602,9 @@ func (l *turnLoop) emitTurn(payload checkpointPayload) {
 		return
 	}
 	payload.ConsecutiveContextCuts = l.consecutiveContextCuts
+	payload.SoftNoticeEmitted = l.noticeEmitted()
+	payload.HadModelWork = l.hadWork
+	payload.FinalReportUsed = l.finalReportUsed
 	_ = emitCheckpoint(l.turnBaseCtx, l.a, payload)
 }
 
@@ -381,6 +635,9 @@ func (l *turnLoop) writeFinal(reason StopReason) {
 		AwaitingApproval:       l.result.AwaitingApproval,
 		Returned:               l.result.Returned,
 		ConsecutiveContextCuts: l.consecutiveContextCuts,
+		SoftNoticeEmitted:      l.noticeEmitted(),
+		HadModelWork:           l.hadWork,
+		FinalReportUsed:        l.finalReportUsed,
 	})
 }
 

@@ -312,6 +312,9 @@ func mergeComposeConfig(base, override *config.Config) *config.Config {
 	if override.Agent.FinalReport {
 		cp.Agent.FinalReport = true
 	}
+	if override.Agent.SoftBudgetThreshold != 0 {
+		cp.Agent.SoftBudgetThreshold = override.Agent.SoftBudgetThreshold
+	}
 	if override.ContentRoots != nil {
 		cp.ContentRoots = override.ContentRoots
 	}

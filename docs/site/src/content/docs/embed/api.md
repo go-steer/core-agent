@@ -470,10 +470,12 @@ On its own it registers no done tool at all. Combined with `WithReturnTool` the 
 | `WithMaxTurns(n)` | Number of `agent.Run` invocations. Default 50. |
 | `WithMaxTokens(in, out)` | Cumulative input / output token totals across all turns. |
 | `WithMaxCost(usd)` | Cumulative dollar cost (requires `WithPricing`, `WithTracker`, or `WithSideTracker`). |
-| `WithMaxWallclock(d)` | Total wall-clock duration of the run. |
+| `WithMaxWallclock(d)` | Total wall-clock duration of the run (enforced both between turns and mid-turn). |
 | `WithPerTurnTimeout(d)` | Per-turn `context.WithTimeout`; one rogue turn can't stall the run. |
+| `WithFinalReport(enabled)` | Grants one tool-withdrawn synthesis call (keeping only `return_result` / `report_done` / `finish_task` callable) when a budget cap fires after work has started. |
+| `WithSoftBudgetNotice(threshold)` | Injects one soft wrap-up notice at `threshold` (in `(0, 1)`, e.g. `DefaultSoftBudgetThreshold` = `0.80`) of `WithMaxCost` or within the final 2 turns of `WithMaxTurns`; hard ceilings remain intact. |
 
-Budgets are checked between turns, except `WithMaxCost`, which is *also* checked inside a turn after each model call — a tool loop never reaches a turn boundary, so a between-turn-only spend cap can't bound one. A mid-turn trip ends the run with `max_cost_exceeded` and keeps the text the model produced before it. For the other caps, a turn already in flight when the cap fires runs to completion (or to per-turn timeout) before the driver stops.
+Budgets are checked between turns, and `WithMaxCost` and `WithMaxWallclock` are *also* checked inside a turn — a single tool loop never reaches a turn boundary, so between-turn-only caps can't bound one. Without `WithFinalReport(true)`, a mid-turn trip ends the run immediately with `max_cost_exceeded` or `wallclock_exceeded` and keeps the text produced so far. With `WithFinalReport(true)`, hitting any budget cap after at least one completed model call grants one tool-withdrawn synthesis call (on a bounded detached window for `WithMaxWallclock`, still honoring parent cancellation) while preserving the honest budget `StopReason`.
 
 ### Failure policy
 

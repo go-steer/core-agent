@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -544,6 +545,17 @@ type Budgets struct {
 	MaxCost        float64
 	MaxWallclock   time.Duration
 	PerTurnTimeout time.Duration
+	// FinalReport, when true, grants ONE tool-withdrawn synthesis call
+	// (keeping only return/done or finish_task callable) when a budget
+	// ceiling (MaxTurns, MaxCost, or MaxWallclock) is reached after work
+	// has started (#1304).
+	FinalReport bool
+	// SoftBudgetThreshold, when in (0, 1) (for example
+	// autonomous.DefaultSoftBudgetThreshold, 0.80), enables a single
+	// wrap-up notice once spend reaches SoftBudgetThreshold*MaxCost or
+	// within the final autonomous.DefaultSoftTurnsRemaining turns of
+	// MaxTurns (#1304). Zero disables the notice.
+	SoftBudgetThreshold float64
 }
 
 // Alert is one report message a spawned subagent (or the manager
@@ -661,25 +673,29 @@ const (
 type ManagerOption func(*bgMgrConfig)
 
 type bgMgrConfig struct {
-	provider         models.Provider
-	modelID          string
-	gate             *permissions.Gate
-	compactor        agent.Compactor
-	catalog          []tool.Tool
-	maxDepth         int
-	maxConcurrent    int
-	maxTerminal      int
-	defaultBudgets   Budgets
-	defaultScheduler coretools.Scheduler
-	alertBuffer      int
-	predefined       []Spec
-	templates        []SubagentTemplate
-	allowAdhoc       bool
-	smallModelID     string
-	spawnPricing     func(SpawnPricing) error
-	syncWaitTimeout  time.Duration
-	parallelWrites   string
-	worktreeBaseDir  string
+	provider            models.Provider
+	modelID             string
+	gate                *permissions.Gate
+	compactor           agent.Compactor
+	catalog             []tool.Tool
+	maxDepth            int
+	maxConcurrent       int
+	maxTerminal         int
+	defaultBudgets      Budgets
+	finalReportSet      bool
+	finalReport         bool
+	softBudgetSet       bool
+	softBudgetThreshold float64
+	defaultScheduler    coretools.Scheduler
+	alertBuffer         int
+	predefined          []Spec
+	templates           []SubagentTemplate
+	allowAdhoc          bool
+	smallModelID        string
+	spawnPricing        func(SpawnPricing) error
+	syncWaitTimeout     time.Duration
+	parallelWrites      string
+	worktreeBaseDir     string
 }
 
 // WithProvider wires the model provider + model ID used to
@@ -758,6 +774,33 @@ func WithWorktreeBaseDir(dir string) ManagerOption {
 // 50 turns / $1.00 / 10 minutes, no per-turn timeout.
 func WithDefaultBudgets(b Budgets) ManagerOption {
 	return func(c *bgMgrConfig) { c.defaultBudgets = b }
+}
+
+// WithFinalReport sets the default FinalReport behavior inherited by spawned
+// subagents when their own Spec.Budgets or SubagentTemplate.Budgets leaves
+// FinalReport false (#1304). Unlike WithDefaultBudgets, this preserves the
+// default turn/cost/wall-clock caps regardless of option order.
+func WithFinalReport(enabled bool) ManagerOption {
+	return func(c *bgMgrConfig) {
+		c.finalReportSet = true
+		c.finalReport = enabled
+	}
+}
+
+// WithSoftBudgetNotice sets the default soft budget wrap-up threshold
+// inherited by spawned subagents (see autonomous.WithSoftBudgetNotice, #1304).
+// Values in (0, 1) enable the notice; values <= 0, >= 1, or NaN disable it.
+// Unlike WithDefaultBudgets, this preserves the default turn/cost/wall-clock
+// caps regardless of option order.
+func WithSoftBudgetNotice(threshold float64) ManagerOption {
+	return func(c *bgMgrConfig) {
+		c.softBudgetSet = true
+		if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold <= 0 || threshold >= 1 {
+			c.softBudgetThreshold = 0
+			return
+		}
+		c.softBudgetThreshold = threshold
+	}
 }
 
 // WithDefaultScheduler sets the tools.Scheduler that spawned
@@ -875,6 +918,12 @@ func NewManager(opts ...ManagerOption) (*Manager, error) {
 	}
 	for _, opt := range opts {
 		opt(&cfg)
+	}
+	if cfg.finalReportSet {
+		cfg.defaultBudgets.FinalReport = cfg.finalReport
+	}
+	if cfg.softBudgetSet {
+		cfg.defaultBudgets.SoftBudgetThreshold = cfg.softBudgetThreshold
 	}
 	if cfg.provider == nil {
 		return nil, errors.New("background: WithProvider is required")

@@ -1,0 +1,1 @@
+- **Async `FinalReport` and soft budget notice (`pkg/agent/autonomous`, `pkg/agent/background`).** Grant one tool-withdrawn synthesis call on budget caps and add optional `soft_budget_threshold` wrap-up notices. ([#1304](https://github.com/go-steer/core-agent/issues/1304))

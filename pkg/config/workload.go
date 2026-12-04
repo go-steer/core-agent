@@ -118,6 +118,7 @@ type WorkloadBudget struct {
 	MaxWallclockSeconds  int     `yaml:"max_wallclock_seconds,omitempty"`
 	MaxCostUSD           float64 `yaml:"max_cost_usd,omitempty"`
 	FinalReport          bool    `yaml:"final_report,omitempty"`
+	SoftBudgetThreshold  float64 `yaml:"soft_budget_threshold,omitempty"`
 	MaxModelCallsPerTurn int     `yaml:"max_model_calls_per_turn,omitempty"`
 }
 
@@ -394,6 +395,9 @@ func (b *WorkloadBundle) validate() error {
 	case "", PromptCacheTTL5m, PromptCacheTTL1h:
 	default:
 		return fmt.Errorf("unknown prompt_cache.ttl %q (want %q or %q)", b.PromptCache.TTL, PromptCacheTTL5m, PromptCacheTTL1h)
+	}
+	if err := validateSoftBudgetThreshold("budget.soft_budget_threshold", b.Budget.SoftBudgetThreshold); err != nil {
+		return err
 	}
 	if err := validateWorkloadHITL(b.HITL); err != nil {
 		return err
@@ -878,6 +882,9 @@ func buildConfigFromWorkload(b *WorkloadBundle) (*Config, error) {
 	}
 	if b.Budget.FinalReport {
 		cfg.Agent.FinalReport = true
+	}
+	if b.Budget.SoftBudgetThreshold != 0 {
+		cfg.Agent.SoftBudgetThreshold = b.Budget.SoftBudgetThreshold
 	}
 	if b.Safety.Watchdog != "" {
 		cfg.Safety.Watchdog = b.Safety.Watchdog

@@ -2093,7 +2093,7 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 	runCtx = models.WithPriorSuccess(runCtx, a.priorSuccess)
 	preflight, endPreflight := a.turnPreflight()
 	runCtx = withCostPreflight(runCtx, preflight)
-	runCtx = withTurnStepGate(runCtx, a.agentName, a.maxSteps, a.finalReport)
+	runCtx = withTurnStepGate(runCtx, a.agentName, a.sessionID, a.maxSteps, a.finalReport)
 	// And the auto-mode approver's view of this turn (#1175): the
 	// operator's task, the turn's earlier calls, the bill and the
 	// audit. Only with an approver wired; without it the gate never
@@ -2120,6 +2120,8 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 		runCtx = withParentProgressHook(runCtx, a.rebaselineWatchdogSpend)
 	}
 	runCtx, endTurnSpan := startTurnSpan(runCtx, a.sessionID, a.agentName, drained)
+	var turnStopped atomic.Bool
+	runCtx = withTurnStopped(runCtx, &turnStopped)
 	cancelGen := a.setCancelInFlight(cancel)
 	inner := a.runner.Run(runCtx, a.userID, a.sessionID, msg, adkagent.RunConfig{
 		StreamingMode: a.streaming,
@@ -2261,6 +2263,7 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 			cont := yield(ev, err)
 			inYield = false
 			if !cont {
+				turnStopped.Store(true)
 				cancel()
 				return
 			}

@@ -1974,21 +1974,41 @@ func TestEnforceDailyCostCeiling_DoesNotAdvancePastUncommittedOnTurn(t *testing.
 	// (onTurnSeq == 0, store still at $0).
 	_, notify := tr.AppendSideUsageDeferred(pricedModel, usage.TurnUsage{InputTokens: 1_000_000}, usage.Pricing{InputPerMTok: 12.0})
 	// In-turn check, pre-turn preflight, and snapshotTurnStartCost see $0 < $10;
-	// none of them may advance lastDailyCheckTurns past the uncommitted seq == 0 turn.
+	// none of them may advance lastDailyCheckTurns past the uncommitted seq == 0 turn,
+	// even when notify() commits between preflight and snapshotTurnStartCost.
 	if a.maybeEnforceCostCeiling(true) {
 		t.Fatal("unexpected trip while storeSpend=0")
 	}
-	if err := a.preflightCostCeiling(); err != nil {
-		t.Fatalf("preflightCostCeiling while storeSpend=0: %v", err)
+	checked, err := a.preflightCostCeilingWithContext(context.Background())
+	if err != nil || !checked {
+		t.Fatalf("preflightCostCeilingWithContext while storeSpend=0 = (%v, %v), want (true, nil)", checked, err)
 	}
-	a.snapshotTurnStartCost()
-	// Now the subagent's onTurn commits $12 to the external store.
+	// Commit $12 right between preflight-cost-ceiling and snapshot-turn-start-cost.
 	notify()
+	a.snapshotTurnStartCostWithDailyChecked(checked)
 	// Post-turn check sees $12 >= $10 and billedHere=true -> must latch halt!
 	if !a.maybeEnforceCostCeiling(false) {
 		t.Fatal("post-turn enforceDailyCostCeiling failed to trip after deferred onTurn committed $12")
 	}
 	if tripped, _ := a.CostCeilingTripped(); !tripped {
 		t.Fatal("CostCeilingTripped = false after post-turn daily over-cap commit, want true")
+	}
+
+	// Verify an aborted preflight (where snapshotTurnStartCost never runs)
+	// leaves NO sticky state on Agent: a later direct snapshotTurnStartCost()
+	// (e.g. RunWithContents) re-seeds lastDailyCheckTurns from committed turns.
+	a.ResetCostCeiling()
+	storeSpend.Store(0)
+	if _, err := a.preflightCostCeilingWithContext(context.Background()); err != nil {
+		t.Fatalf("preflight before abort: %v", err)
+	}
+	// Another already-committed turn lands before a direct snapshotTurnStartCost().
+	tr.AppendUsage(pricedModel, usage.TurnUsage{InputTokens: 1_000_000}, usage.Pricing{InputPerMTok: 1.0})
+	a.snapshotTurnStartCost()
+	a.mu.Lock()
+	gotTurns := a.lastDailyCheckTurns
+	a.mu.Unlock()
+	if gotTurns != 2 {
+		t.Fatalf("direct snapshotTurnStartCost after aborted preflight set lastDailyCheckTurns = %d, want 2", gotTurns)
 	}
 }

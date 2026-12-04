@@ -1564,6 +1564,10 @@ func (a *Agent) costCeilingReached() bool {
 // streak; a turn that tripped leaves it standing for this turn to add
 // to.
 func (a *Agent) snapshotTurnStartCost() {
+	a.snapshotTurnStartCostWithDailyChecked(false)
+}
+
+func (a *Agent) snapshotTurnStartCostWithDailyChecked(dailyPreflightChecked bool) {
 	if a == nil || (a.tracker == nil && a.dailySpendSource == nil) || !a.CostCeilingLimits().active() {
 		return
 	}
@@ -1572,7 +1576,7 @@ func (a *Agent) snapshotTurnStartCost() {
 		turns, seqs := a.tracker.AllWithOnTurnSeq()
 		a.turnStartCost = trackerTurnCost(turns)
 		a.turnPreflightBaseTurns = trackerModelTurnCounts(turns)
-		if !a.dailyPreflightChecked {
+		if !dailyPreflightChecked {
 			if a.dailySpendSource != nil {
 				// Exclude turns whose SetOnTurn store write is still in flight
 				// (seq == 0) so a concurrent side turn appended right before
@@ -1593,7 +1597,6 @@ func (a *Agent) snapshotTurnStartCost() {
 		a.turnPreflightBaseTurns = make(map[preflightTurnKey]int)
 		a.lastDailyCheckTurns = 0
 	}
-	a.dailyPreflightChecked = false
 	a.turnStartCostSet = true
 	a.turnPreflightReservedUSD = 0
 	a.turnPreflightInFlight = make(map[preflightTurnKey]int)
@@ -1620,25 +1623,26 @@ func (a *Agent) snapshotTurnStartCost() {
 // spend line is identical whether the ceiling just tripped or tripped
 // an hour ago, so a log cannot tell one incident from N.
 func (a *Agent) preflightCostCeiling() error {
-	return a.preflightCostCeilingWithContext(context.Background())
+	_, err := a.preflightCostCeilingWithContext(context.Background())
+	return err
 }
 
-func (a *Agent) preflightCostCeilingWithContext(ctx context.Context) error {
+func (a *Agent) preflightCostCeilingWithContext(ctx context.Context) (bool, error) {
 	if a == nil {
-		return nil
+		return false, nil
 	}
 	a.mu.Lock()
 	exceeded, reason := a.costCeilingExceeded, a.costCeilingReason
 	maxDaily := a.costCeiling.MaxDailyUSD
 	a.mu.Unlock()
 	if exceeded {
-		return &costCeilingError{reason: refusalReason(reason)}
+		return false, &costCeilingError{reason: refusalReason(reason)}
 	}
 	if maxDaily <= 0 {
-		return nil
+		return false, nil
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+		return false, ctx.Err()
 	}
 	var wmBefore uint64
 	if a.tracker != nil && a.dailySpendSource != nil {
@@ -1647,21 +1651,21 @@ func (a *Agent) preflightCostCeilingWithContext(ctx context.Context) error {
 	dailySpent, err := a.dailySpendUSD(ctx)
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
+			return false, ctx.Err()
 		}
 		log.Printf("agent:%s daily cost ceiling check failed; refusing turn to fail closed: %v", a.logSessionSuffix(), err)
-		return fmt.Errorf("daily cost ceiling check failed (refusing turn to fail closed): %w", err)
+		return false, fmt.Errorf("daily cost ceiling check failed (refusing turn to fail closed): %w", err)
 	}
 	if dailySpent >= maxDaily {
-		return &costCeilingError{reason: refusalReason(dailySiblingCapReachedReason(dailySpent, maxDaily))}
+		return false, &costCeilingError{reason: refusalReason(dailySiblingCapReachedReason(dailySpent, maxDaily))}
 	}
 	if a.tracker != nil && a.dailySpendSource != nil {
 		_, seqs := a.tracker.AllWithOnTurnSeq()
 		committed := committedTurnsUpTo(seqs, wmBefore)
 		a.mu.Lock()
 		a.lastDailyCheckTurns = committed
-		a.dailyPreflightChecked = true
 		a.mu.Unlock()
+		return true, nil
 	}
-	return nil
+	return false, nil
 }

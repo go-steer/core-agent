@@ -88,6 +88,12 @@ type turnPrep struct {
 	// turns so a newly appended boundary never slices away the parked
 	// FunctionCall before ADK processes the confirmation response (#1298).
 	hasFunctionResponse bool
+
+	// dailyPreflightChecked is set by preflight-cost-ceiling when it completed
+	// a clean external daily-spend check and anchored lastDailyCheckTurns to
+	// its pre-query watermark. Scoped strictly to this turnPrep so an aborted
+	// pre-turn pipeline can never leave sticky state on Agent (#1275).
+	dailyPreflightChecked bool
 }
 
 // preTurnStep is one ordered stage of the pipeline.
@@ -175,7 +181,14 @@ var preTurnSteps = []preTurnStep{
 		enforces: "#145: refuses the turn before any tracker write, model call or " +
 			"pending-cleanup work. Position is the enforcement — a ceiling checked after " +
 			"the work has been done is a report, not a cap.",
-		run: func(a *Agent, tp *turnPrep) error { return a.preflightCostCeilingWithContext(tp.ctx) },
+		run: func(a *Agent, tp *turnPrep) error {
+			checked, err := a.preflightCostCeilingWithContext(tp.ctx)
+			if err != nil {
+				return err
+			}
+			tp.dailyPreflightChecked = checked
+			return nil
+		},
 	},
 	{
 		name: "preflight-watchdog",
@@ -242,7 +255,10 @@ var preTurnSteps = []preTurnStep{
 		enforces: "The other half of #362's constraint: records the baseline the post-turn " +
 			"hook diffs against, so it must come AFTER settle-cost-ceiling has finished " +
 			"reading the previous one.",
-		run: func(a *Agent, tp *turnPrep) error { a.snapshotTurnStartCost(); return nil },
+		run: func(a *Agent, tp *turnPrep) error {
+			a.snapshotTurnStartCostWithDailyChecked(tp.dailyPreflightChecked)
+			return nil
+		},
 	},
 	{
 		name: "capture-raw-prompt",

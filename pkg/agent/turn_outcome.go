@@ -69,7 +69,6 @@ type guardrailState struct {
 	turnCeilingTripped         bool
 	dailyPreflightCut          bool
 	dailyStreakIncremented     bool
-	dailyPreflightChecked      bool
 	turnCeilingStreak          int
 	lastDailyCheckTurns        int
 	turnPreflightReservedUSD   float64

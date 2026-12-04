@@ -93,6 +93,11 @@ type Manager struct {
 	// construction. Inherited by every spawned subagent.
 	gate *permissions.Gate
 
+	// compactor, when non-nil, overrides the parent agent's Compactor
+	// for every spawned subagent (#1298). When nil, each spawn inherits
+	// parent.Compactor().
+	compactor agent.Compactor
+
 	// Catalog of tools the model may list in spawn_agent.tools /
 	// spawn_agent.extras. Lookup is by Name(). The manager always
 	// adds report_alert + report_completed regardless of what the
@@ -659,6 +664,7 @@ type bgMgrConfig struct {
 	provider         models.Provider
 	modelID          string
 	gate             *permissions.Gate
+	compactor        agent.Compactor
 	catalog          []tool.Tool
 	maxDepth         int
 	maxConcurrent    int
@@ -689,6 +695,13 @@ func WithProvider(p models.Provider, modelID string) ManagerOption {
 // RunAutonomous).
 func WithGate(g *permissions.Gate) ManagerOption {
 	return func(c *bgMgrConfig) { c.gate = g }
+}
+
+// WithCompactor wires an explicit Compactor for every spawned
+// background subagent (#1298). When omitted (or nil), each spawned
+// subagent inherits the parent agent's Compactor (parent.Compactor()).
+func WithCompactor(comp agent.Compactor) ManagerOption {
+	return func(c *bgMgrConfig) { c.compactor = comp }
 }
 
 // WithCatalog registers the tool instances spawn_agent
@@ -893,6 +906,7 @@ func NewManager(opts ...ManagerOption) (*Manager, error) {
 		provider:         cfg.provider,
 		modelID:          cfg.modelID,
 		gate:             cfg.gate,
+		compactor:        cfg.compactor,
 		catalog:          catalog,
 		maxDepth:         cfg.maxDepth,
 		maxConcurrent:    cfg.maxConcurrent,

@@ -33,6 +33,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/approval"
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/config"
+	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 	"github.com/go-steer/core-agent/v3/pkg/memory"
 	"github.com/go-steer/core-agent/v3/pkg/models"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
@@ -155,6 +156,7 @@ type resolvedSpawn struct {
 	capability     string
 	adHoc          bool
 	worktreeDir    string
+	ownTracker     *usage.Tracker
 }
 
 // Spawn launches a new background subagent under spec. parentBranch
@@ -429,6 +431,12 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 	// Resolved here rather than in the two callers so ModeAuto's rule
 	// has exactly one implementation (#730).
 	bounded := resolveMode(rs.mode, rs.scheduler) != ModeStanding
+	// Each background subagent tracks its own context-window fill on its
+	// own usage.Tracker (for compaction and the in-turn context bound,
+	// #1298) while still billing spend onto the parent tracker as side
+	// usage via autonomous.WithSideTracker (#1203).
+	ownTracker := usage.NewTracker()
+	rs.ownTracker = ownTracker
 	build := m.newSpawnAgentBuilder(parent, subModel, wrappedSvc, subSessionID, rs, handle)
 
 	go func() {
@@ -455,10 +463,13 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		// finished RCA and was told it had hallucinated the tool. The
 		// two rules are ordered, not competing: a call returns a curated
 		// result, silence still ends the run.
-		opts := []autonomous.Option{autonomous.WithReturnTool(autonomous.ReturnToolConfig{
-			Aliases:     subagentReturnToolAliases,
-			Description: subagentDoneToolDescription,
-		})}
+		opts := []autonomous.Option{
+			autonomous.WithoutCheckpoints(),
+			autonomous.WithReturnTool(autonomous.ReturnToolConfig{
+				Aliases:     subagentReturnToolAliases,
+				Description: subagentDoneToolDescription,
+			}),
+		}
 		if bounded {
 			opts = append(opts, autonomous.WithStopOnNaturalEnd())
 		}
@@ -512,10 +523,9 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		// at exactly $0. A budget that silently doesn't apply is worse
 		// than no budget: the caller believes the delegation is bounded.
 		price := usage.PriceOn(priceBackend, priceModelID)
+		opts = append(opts, autonomous.WithTracker(ownTracker, price))
 		if parent.Tracker() != nil {
 			opts = append(opts, autonomous.WithSideTracker(parent.Tracker(), price))
-		} else {
-			opts = append(opts, autonomous.WithPricing(price))
 		}
 
 		var (
@@ -874,8 +884,33 @@ func (m *Manager) newSpawnAgentBuilder(parent *agent.Agent, subModel adkmodel.LL
 		if err != nil {
 			return nil, fmt.Errorf("background: derive subagent memory: %w", err)
 		}
+		ownTracker := rs.ownTracker
+		if ownTracker == nil {
+			ownTracker = usage.NewTracker()
+		}
+		compactor := m.compactor
+		if compactor == nil {
+			compactor = parent.Compactor()
+		}
 		all := buildSpawnTools(subagentMode, baseTools, extraTools, newReportAlertTool(m, name, handle.noteAlert))
-		opts := make([]agent.Option, 0, len(instrOpts)+11)
+		opts := make([]agent.Option, 0, len(instrOpts)+18)
+		// Wire a minimal eventlog handle (Stream + wrappedSvc only, matching
+		// synchronous subagents in resolveSubagentEventLog) so durable
+		// out-of-band rows (context-reduction-degraded turn-cut, compaction
+		// failures, turn errors) traverse custom forwarding SessionService
+		// wrappers with the subagent's Branch label without attaching the
+		// parent's Guardrail/Spend/Decisions stores to ephemeral child
+		// sessions (#1298).
+		if el := parent.EventLog(); el != nil && el.Service != nil {
+			svc := el.Service
+			if wrappedSvc != nil {
+				svc = wrappedSvc
+			}
+			opts = append(opts, agent.WithEventLog(&eventlog.Handle{
+				Stream:  el.Stream,
+				Service: svc,
+			}))
+		}
 		opts = append(opts,
 			agent.WithAppName(parent.AppName()),
 			agent.WithName(name),
@@ -891,7 +926,20 @@ func (m *Manager) newSpawnAgentBuilder(parent *agent.Agent, subModel adkmodel.LL
 			agent.WithTools(all),
 			agent.WithSessionService(wrappedSvc),
 			agent.WithGate(m.gate),
+			agent.WithUsageTracker(ownTracker),
 		)
+		if rs.priceBackend != "" {
+			opts = append(opts, agent.WithBillingBackend(rs.priceBackend))
+		}
+		if cat := parent.PricingCatalog(); cat != nil {
+			opts = append(opts, agent.WithPricingCatalog(cat))
+		}
+		if pt := parent.Tracker(); pt != nil {
+			opts = append(opts, agent.WithSideUsageTracker(pt))
+		}
+		if compactor != nil {
+			opts = append(opts, agent.WithCompactor(compactor))
+		}
 		if memRouter != nil {
 			opts = append(opts, agent.WithMemory(memRouter, memSettings))
 		}

@@ -394,7 +394,7 @@ func TestMechanicalCompact_EmptyWindowIsNotReportedAsAFailure(t *testing.T) {
 	if !errors.Is(err, errNothingToTruncate) {
 		t.Fatalf("mechanicalCompact on an empty session = %v, want errNothingToTruncate", err)
 	}
-	a.fallBackToMechanicalCompaction(context.Background(), errors.New("summarizer down"))
+	a.fallBackToMechanicalCompaction(context.Background(), errors.New("summarizer down"), false)
 	if got := countContextReductionDegradedRows(t, a); got != 0 {
 		t.Errorf("degraded rows for an empty window = %d, want 0", got)
 	}
@@ -1166,6 +1166,72 @@ func TestCancelledDuringMechanicalFallback_RestoresStateAndRearmsPending(t *test
 		if op, reason, ok := wire.ContextReductionFailure(ev); ok && op == wire.ContextReductionCompaction && strings.Contains(reason, "mechanicalCompact") {
 			t.Errorf("cancelled fallback wrote spurious fallback failure row: %q", reason)
 		}
+	}
+}
+
+// TestCancelledDuringUrgentMechanicalFallback_RestoresUrgentFlag proves
+// that if the caller cancels ctx while an urgent post-cut mechanical
+// fallback is running, compactionAfterCut is restored alongside
+// compactionPending so the next turn still escalates immediately on a
+// transient summarizer error instead of backing off (#1298).
+func TestCancelledDuringUrgentMechanicalFallback_RestoresUrgentFlag(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, "core-agent", "u", "s-1298-cancel-urgent-mech")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	svc := &cancelOnAppendService{Service: h.Service, cancel: cancel}
+	llm := &captureLLM{
+		response: "unused",
+		err:      errors.New("503 service unavailable"),
+	}
+	a, err := New(llm,
+		WithEventLog(h),
+		WithSessionService(svc),
+		WithSession("u", "s-1298-cancel-urgent-mech"),
+		WithCompactor(NewDefaultCompactor()),
+	)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	plantEvent(t, a, genai.RoleUser, "history to compact urgently")
+
+	svc.mu.Lock()
+	svc.armed = true
+	svc.mu.Unlock()
+
+	a.mu.Lock()
+	a.compactionPending = true
+	a.compactionAfterCut = true
+	a.mu.Unlock()
+	a.runPendingCompaction(ctx)
+
+	if b := latestBoundaryEvent(t, a); b != nil {
+		t.Fatalf("cancelled urgent fallback wrote boundary: %v", b)
+	}
+	a.mu.Lock()
+	pending, urgent, failures, cooldown := a.compactionPending, a.compactionAfterCut, a.compactionFailures, a.compactionCooldown
+	a.mu.Unlock()
+	if !pending || !urgent {
+		t.Fatalf("after cancelled urgent fallback: pending=%v urgent=%v, want true, true", pending, urgent)
+	}
+	if failures != 0 || cooldown != 0 {
+		t.Errorf("after cancelled urgent fallback: failures=%d cooldown=%d, want 0, 0", failures, cooldown)
+	}
+
+	// Next uncancelled attempt with the same transient 503 error must
+	// still escalate immediately to mechanical truncation.
+	svc.mu.Lock()
+	svc.armed = false
+	svc.mu.Unlock()
+	a.runPendingCompaction(context.Background())
+	if b := latestBoundaryEvent(t, a); b == nil {
+		t.Fatalf("next runPendingCompaction did not write urgent mechanical boundary")
+	} else if b.CustomMetadata[MechanicalCompactionKey] != true {
+		t.Errorf("boundary CustomMetadata[compaction_mechanical] = %v, want true", b.CustomMetadata[MechanicalCompactionKey])
 	}
 }
 

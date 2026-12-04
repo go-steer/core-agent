@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 
+	"github.com/go-steer/core-agent/v3/pkg/agent/internal/subsession"
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/models"
 	"github.com/go-steer/core-agent/v3/pkg/modeltier"
@@ -122,6 +124,15 @@ type DefaultCompactor struct {
 	// tests for deterministic cliff resolution independent of the
 	// pricing catalog.
 	LongContextThresholdFor func(modelID string) int
+
+	// InTurnBoundMultiplier scales the resolved compaction trigger to
+	// derive the in-turn context cut ceiling (#1298):
+	// min(multiplier * TriggerTokens, ContextBudgetHardCeiling * window).
+	// Zero uses DefaultInTurnContextBoundMultiplier (2.0); values in
+	// (0, 1) are clamped to 1.0 so the cut ceiling never sits below the
+	// compaction trigger; a negative value disables the trigger-derived
+	// bound so only ContextBudgetHardCeiling (0.95 * window) applies.
+	InTurnBoundMultiplier float64
 }
 
 // DefaultCompactionThreshold is the fallback for
@@ -130,6 +141,19 @@ type DefaultCompactor struct {
 // context wall, and matches the historical universal default so
 // frontier sessions see no behavior change.
 const DefaultCompactionThreshold = 0.85
+
+// DefaultInTurnContextBoundMultiplier is the multiple of the active
+// compaction trigger past which an in-flight turn is cut (#1298),
+// capped at ContextBudgetHardCeiling * window.
+//
+// 2.0 leaves one full trigger-worth of headroom inside a single turn
+// after the ordinary compaction threshold is crossed, so ordinary
+// multi-tool turns finish cleanly and compact at the turn boundary,
+// while a runaway multi-tool turn under a low operator threshold (for
+// example, a 22K trigger on a 1M window, a small-tier 0.35 trigger, or
+// a 168K long-context pricing cliff trigger) is stopped near 2x the
+// trigger instead of ballooning to 95% of the full model window.
+const DefaultInTurnContextBoundMultiplier = 2.0
 
 // DefaultLongContextMarginTokens is the default token headroom
 // subtracted from a model's long-context pricing cliff (#1376).
@@ -222,6 +246,51 @@ func (c *DefaultCompactor) ShouldCompact(_ context.Context, a *Agent) bool {
 // exact trigger ShouldCompact acts on.
 func (c *DefaultCompactor) TriggerFor(model string, window int) CompactionTrigger {
 	return c.resolveTrigger(model, window, nil)
+}
+
+// InTurnCeilingFor returns the effective in-turn context cut ceiling
+// (in tokens) for model and window (#1298):
+// min(multiplier * TriggerTokens, int(ContextBudgetHardCeiling * window)).
+// Returns 0 when window <= 0.
+func (c *DefaultCompactor) InTurnCeilingFor(model string, window int) int {
+	limit, _ := c.resolveInTurnCeiling(model, window, nil)
+	return limit
+}
+
+func (c *DefaultCompactor) inTurnCeilingForAgent(a *Agent, window int) (limit, trigger int) {
+	model := ""
+	if a != nil && a.tracker != nil {
+		if last, ok := a.tracker.Last(); ok {
+			model = last.Model
+		}
+	}
+	return c.resolveInTurnCeiling(model, window, a)
+}
+
+func (c *DefaultCompactor) resolveInTurnCeiling(model string, window int, a *Agent) (limit, trigger int) {
+	if window <= 0 {
+		return 0, 0
+	}
+	hardLimit := int(ContextBudgetHardCeiling * float64(window))
+	if c == nil || c.InTurnBoundMultiplier < 0 {
+		return hardLimit, 0
+	}
+	trig := c.resolveTrigger(model, window, a)
+	if trig.TriggerTokens <= 0 {
+		return hardLimit, 0
+	}
+	mult := c.InTurnBoundMultiplier
+	if mult == 0 || math.IsNaN(mult) {
+		mult = DefaultInTurnContextBoundMultiplier
+	}
+	if mult < 1 {
+		mult = 1
+	}
+	boundF := mult * float64(trig.TriggerTokens)
+	if boundF > 0 && boundF < float64(hardLimit) {
+		return int(boundF), trig.TriggerTokens
+	}
+	return hardLimit, 0
 }
 
 func (c *DefaultCompactor) triggerForAgent(a *Agent, window int) CompactionTrigger {
@@ -431,6 +500,7 @@ func (a *Agent) Compact(ctx context.Context, focus string) (CompactionResult, er
 	}
 	a.mu.Lock()
 	a.compactionPending = false
+	a.compactionAfterCut = false
 	a.mu.Unlock()
 	// In-memory metrics counter (#338) — deliberately NOT the
 	// eventlog-derived ContextStats count: that resumes across
@@ -624,10 +694,14 @@ func (a *Agent) runPendingCompaction(ctx context.Context) {
 	}
 	a.mu.Lock()
 	pending := a.compactionPending
+	urgent := a.compactionAfterCut
 	a.compactionPending = false
+	a.compactionAfterCut = false
 	// Backoff: skip this attempt while cooling down from a prior
 	// failure so we don't retry a doomed summarizer call every turn.
-	if a.compactionCooldown > 0 {
+	// An urgent post-cut attempt bypasses cooldown so the session does
+	// not re-enter the model uncompacted after an in-turn context cut.
+	if a.compactionCooldown > 0 && !urgent {
 		a.compactionCooldown--
 		a.mu.Unlock()
 		return
@@ -654,6 +728,9 @@ func (a *Agent) runPendingCompaction(ctx context.Context) {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			a.mu.Lock()
 			a.compactionPending = true
+			if urgent {
+				a.compactionAfterCut = true
+			}
 			a.mu.Unlock()
 			return
 		}
@@ -667,7 +744,11 @@ func (a *Agent) runPendingCompaction(ctx context.Context) {
 		failures := a.compactionFailures
 		cooldown := a.compactionCooldown
 		a.mu.Unlock()
-		willFallback := errors.Is(err, ErrEmptySummary) || failures >= MechanicalCompactionAfterFailures
+		// When the preceding turn was cut in flight by the in-turn
+		// context budget (#1298), fall back to mechanical truncation
+		// immediately rather than re-entering the model with the
+		// already-cut uncompacted history.
+		willFallback := urgent || errors.Is(err, ErrEmptySummary) || failures >= MechanicalCompactionAfterFailures
 		action := fmt.Sprintf("backing off %d turns", cooldown)
 		rowCooldown := cooldown
 		if willFallback {
@@ -693,7 +774,7 @@ func (a *Agent) runPendingCompaction(ctx context.Context) {
 		// summarizer that has failed MechanicalCompactionAfterFailures
 		// times in a row (#974).
 		if willFallback {
-			a.fallBackToMechanicalCompaction(ctx, err)
+			a.fallBackToMechanicalCompaction(ctx, err, urgent)
 		}
 		return
 	}
@@ -775,6 +856,13 @@ func (a *Agent) appendBoundaryEvent(ctx context.Context, summary string, spec su
 	// fallback — is written by this one function. A turn's own
 	// operator text is captured after this in the pre-turn pipeline.
 	a.clearApproverTask()
+	// Everything before this boundary — including the pre-boundary
+	// measured prompt size and any unmeasured tool results from a turn
+	// cut in flight by the in-turn context budget — has now been sliced
+	// off (#1298). Reset context fill here while keeping Last() and
+	// ContextWindowSize() intact so neither ShouldCompact nor the
+	// in-turn bound can immediately re-fire on stale pre-compaction fill.
+	a.tracker.ResetContextWindowFill()
 	return ev.ID, nil
 }
 
@@ -908,9 +996,13 @@ func (a *Agent) summarizerHistory(ctx context.Context) ([]*genai.Content, error)
 	if idx, _, _ := findLatestBoundary(all); idx >= 0 {
 		all = all[idx:]
 	}
+	ownBranch := a.sessionBranch()
 	var out []*genai.Content
 	for _, ev := range all {
-		if ev == nil || ev.Branch != "" || ev.Partial {
+		if ev == nil || ev.Partial {
+			continue
+		}
+		if ev.Branch != "" && ev.Branch != ownBranch {
 			continue
 		}
 		if ev.Content == nil || len(ev.Content.Parts) == 0 {
@@ -922,6 +1014,27 @@ func (a *Agent) summarizerHistory(ctx context.Context) ([]*genai.Content, error)
 	// invariants (crash tails, #537 repair events at a distance from
 	// their call) — normalize before handing to the summarizer (#541).
 	return normalizeToolPairs(out), nil
+}
+
+// sessionBranch returns the Branch label stamped on this agent's own
+// events when its sessionService is wrapped in a
+// subsession.BranchInjectingService (as delegated and background
+// subagents are), or "" for a root agent (#1298).
+func (a *Agent) sessionBranch() string {
+	if a == nil {
+		return ""
+	}
+	for cur := a.sessionService; cur != nil; {
+		switch s := cur.(type) {
+		case *subsession.BranchInjectingService:
+			return s.Branch
+		case *compactingService:
+			cur = s.inner
+		default:
+			return ""
+		}
+	}
+	return ""
 }
 
 // sliceFromBoundary returns events from the latest boundary

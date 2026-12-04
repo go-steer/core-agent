@@ -283,6 +283,20 @@ type Tracker struct {
 	// ContextWindowUsed as an estimate and reset by AppendUsage, whose
 	// InputTokens counts it for real. See context_window.go.
 	pendingContextBytes int
+	// contextFillReset is set by ResetContextWindowFill when a compaction
+	// or checkpoint boundary slices off history before the next measured
+	// model turn lands (#1298). While true, ContextWindowUsedEstimated
+	// starts from 0 instead of the stale pre-boundary Last().InputTokens,
+	// while Last() and ContextWindowSize() remain intact. Cleared by the
+	// next AppendUsage (or non-side RestoreTurns).
+	contextFillReset bool
+	// contextBaseline records the InputTokens of the first conversation
+	// turn that lands after ResetContextWindowFill (#1298) — the measured
+	// irreducible baseline (system prompt + tool declarations + compact
+	// summary) after compaction. Used by the in-turn context budget so a
+	// static prompt overhead above the trigger-derived ceiling does not
+	// cut every subsequent tool-using turn.
+	contextBaseline int
 }
 
 // DigestSavingsRecord is one per-call sample of the MCP digest wrap's
@@ -426,6 +440,7 @@ func (t *Tracker) RestoreTurns(turns ...Turn) {
 	for _, turn := range turns {
 		if !turn.Side {
 			t.pendingContextBytes = 0
+			t.contextFillReset = false
 			break
 		}
 	}
@@ -502,7 +517,11 @@ func (t *Tracker) AppendUsageDeferred(model string, u TurnUsage, p Pricing) (Tur
 	// This call's InputTokens is a measurement of the whole conversation
 	// as sent, so whatever was appended since the last one is now counted
 	// for real and the estimate standing in for it is spent (#975).
+	if t.contextFillReset {
+		t.contextBaseline = turn.InputTokens
+	}
 	t.pendingContextBytes = 0
+	t.contextFillReset = false
 	cb, onTurn := t.onAppend, t.onTurn
 	t.mu.Unlock()
 	return turn, func() {

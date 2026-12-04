@@ -17,6 +17,7 @@ package agent
 import (
 	"context"
 	"log/slog"
+	"reflect"
 	"sync"
 	"time"
 
@@ -116,7 +117,7 @@ func EnqueueOrAppendSessionEvent(
 	}
 	if a := currentTurnAgentFrom(ctx); a != nil && a.matchesSession(appName, userID, sessionID) {
 		target := a.resolveServiceEventTarget(svc)
-		if target == svc && a.eventLog != nil && a.eventLog.Service == svc {
+		if sameSessionService(target, svc) && a.eventLog != nil && sameSessionService(a.eventLog.Service, svc) {
 			a.queueOutOfBandEventWithContext(writeCtx, ev)
 			return nil
 		}
@@ -130,23 +131,75 @@ func (a *Agent) matchesSession(appName, userID, sessionID string) bool {
 	return a != nil && a.appName == appName && a.userID == userID && a.sessionID == sessionID
 }
 
+// sameSessionService compares two session.Service values safely without
+// panicking when a caller supplies a non-comparable dynamic type (such as
+// a struct value containing a slice or map field, or a struct embedding
+// an interface holding a non-comparable dynamic value).
+func sameSessionService(a, b session.Service) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if va.Type() != vb.Type() || !va.Comparable() || !vb.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+func unwrapSessionService(svc session.Service) (session.Service, bool) {
+	switch w := svc.(type) {
+	case *subsession.BranchInjectingService:
+		return w.Inner, true
+	case *compactingService:
+		return w.inner, true
+	case interface{ Unwrap() session.Service }:
+		return w.Unwrap(), true
+	default:
+		return nil, false
+	}
+}
+
+// sessionServiceWraps reports whether outer is target or unwraps to target
+// through BranchInjectingService, compactingService, or custom wrappers
+// implementing Unwrap() session.Service.
+func sessionServiceWraps(outer, target session.Service) bool {
+	if outer == nil || target == nil {
+		return false
+	}
+	if sameSessionService(outer, target) {
+		return true
+	}
+	const maxUnwrapDepth = 32
+	cur := outer
+	for range maxUnwrapDepth {
+		next, ok := unwrapSessionService(cur)
+		if !ok || next == nil {
+			return false
+		}
+		if sameSessionService(next, target) {
+			return true
+		}
+		if sameSessionService(next, cur) {
+			return false
+		}
+		cur = next
+	}
+	return false
+}
+
 // resolveServiceEventTarget routes out-of-band events through a.sessionService
 // when it wraps svc via subsession.BranchInjectingService (as background
 // subagents do in pkg/agent/background), so deferred audit events pick up the
 // subagent's Branch label on flush.
 func (a *Agent) resolveServiceEventTarget(svc session.Service) session.Service {
-	if a == nil || svc == nil || a.sessionService == nil || a.sessionService == svc {
+	if a == nil || svc == nil || a.sessionService == nil || sameSessionService(a.sessionService, svc) {
 		return svc
 	}
-	for cur := a.sessionService; cur != nil; {
-		bis, ok := cur.(*subsession.BranchInjectingService)
-		if !ok {
-			return svc
-		}
-		if bis.Inner == svc {
-			return a.sessionService
-		}
-		cur = bis.Inner
+	if _, isBranch := a.sessionService.(*subsession.BranchInjectingService); !isBranch {
+		return svc
+	}
+	if sessionServiceWraps(a.sessionService, svc) {
+		return a.sessionService
 	}
 	return svc
 }

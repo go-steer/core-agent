@@ -112,6 +112,9 @@ func (t *Tracker) ContextWindowUsedEstimated() (used int, estimated bool) {
 		return 0, false
 	}
 	measured := last.InputTokens
+	if t.contextFillReset {
+		measured = 0
+	}
 	if t.pendingContextBytes <= 0 {
 		return measured, false
 	}
@@ -142,6 +145,57 @@ func (t *Tracker) PendingContextBytes() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.pendingContextBytes
+}
+
+// ResetContextWindowFill clears the unmeasured byte counter and resets
+// the measured context-fill baseline to zero until the next conversation
+// AppendUsage records a post-boundary prompt token count (#1298).
+//
+// Last() and ContextWindowSize() remain intact so model identity and
+// window resolution continue to work immediately after a compaction or
+// checkpoint boundary without re-triggering compaction or the in-turn
+// context bound on pre-boundary Last().InputTokens.
+func (t *Tracker) ResetContextWindowFill() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.pendingContextBytes = 0
+	t.contextFillReset = true
+	t.contextBaseline = 0
+	t.mu.Unlock()
+}
+
+// ContextWindowBaseline returns the measured InputTokens of the first
+// conversation turn after the most recent ResetContextWindowFill (#1298),
+// representing the irreducible post-compaction prompt baseline (system
+// instruction + tool declarations + compact summary). Returns 0 when no
+// compaction boundary has run yet or before the first post-compaction
+// turn commits.
+func (t *Tracker) ContextWindowBaseline() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.contextFillReset {
+		return 0
+	}
+	return t.contextBaseline
+}
+
+// ContextWindowFillReset reports whether ResetContextWindowFill has
+// cleared the measured context-fill baseline since the last
+// conversation AppendUsage (for example, right after compaction or a
+// checkpoint sliced history and invalidated the prior prompt-cache
+// prefix, #1298).
+func (t *Tracker) ContextWindowFillReset() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.contextFillReset
 }
 
 // BytesPerTokenEstimate converts appended bytes to tokens for the

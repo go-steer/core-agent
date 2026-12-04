@@ -81,16 +81,29 @@ const ContextBudgetHardCeiling = 0.95
 // the budget. Called from Run's in-turn tap for every event, alongside
 // the cost-ceiling and watchdog arms that already enforce there.
 //
-// Cheap when it cannot matter: an event carrying no function response
-// adds nothing, and the check short-circuits on an empty tail.
+// Cheap when it cannot matter: only FunctionResponse events introduce a
+// tool result between model calls (and risk starting another model call
+// inside the same turn), so model text deltas and non-tool events return
+// immediately without touching the budget check or acting on stale tail
+// bytes from a preceding turn (#1298).
 func (a *Agent) observeContextGrowth(ev *session.Event) {
-	if a == nil || a.tracker == nil || ev == nil {
+	if a == nil || a.tracker == nil || ev == nil || !hasToolResult(ev) {
 		return
 	}
 	if n := contextGrowthBytes(ev); n > 0 {
 		a.tracker.AddPendingContextBytes(n)
 	}
-	a.enforceContextBudgetInTurn()
+	// A FunctionResponse carrying RequestedToolConfirmations is followed
+	// immediately by ADK's adk_request_confirmation park event, which
+	// terminates the turn without another model call. Neither cut the turn
+	// nor arm compactionPending here: cutting would abort before ADK
+	// persists/yields the park event, and arming compaction over an open
+	// confirmation park would risk slicing past adk_request_confirmation
+	// before approval resumes (#1298).
+	if len(ev.Actions.RequestedToolConfirmations) > 0 {
+		return
+	}
+	a.enforceContextBudget(true)
 }
 
 // contextGrowthBytes measures what an event adds to the conversation
@@ -140,6 +153,24 @@ func functionResponseBytes(resp map[string]any) int {
 	return total
 }
 
+// inTurnCeilingProvider is implemented by Compactors (such as
+// DefaultCompactor) that can derive a lower in-turn cut ceiling from
+// their configured compaction trigger (#1298). Custom Compactors that do
+// not implement it fall back to ContextBudgetHardCeiling * window.
+type inTurnCeilingProvider interface {
+	inTurnCeilingForAgent(a *Agent, window int) (limit, trigger int)
+}
+
+func (a *Agent) inTurnContextCeiling(window int) (limit, trigger int) {
+	hardLimit := int(ContextBudgetHardCeiling * float64(window))
+	if a != nil && a.compactor != nil {
+		if p, ok := a.compactor.(inTurnCeilingProvider); ok {
+			return p.inTurnCeilingForAgent(a, window)
+		}
+	}
+	return hardLimit, 0
+}
+
 // enforceContextBudgetInTurn is the in-turn half of the context check.
 //
 // Returns without touching anything when the tail is empty: that is the
@@ -147,11 +178,25 @@ func functionResponseBytes(resp map[string]any) int {
 // would mean a turn with no tool calls paying for a threshold evaluation
 // on every streamed text delta.
 func (a *Agent) enforceContextBudgetInTurn() {
+	a.enforceContextBudget(false)
+}
+
+// enforceContextBudget evaluates Arm 1 (mark compaction pending) and
+// Arm 2 (cut the turn before context balloons past the effective
+// ceiling: min(multiplier * triggerTokens, ContextBudgetHardCeiling *
+// window), #1298).
+//
+// When allowMeasuredOnly is true (called right after a FunctionResponse
+// arrived mid-turn), the check still runs even if that tool response
+// added 0 bytes — a sequence of small tool calls can push the measured
+// PromptTokenCount itself past the in-turn bound before the next tool
+// returns an empty payload.
+func (a *Agent) enforceContextBudget(allowMeasuredOnly bool) {
 	if a == nil || a.tracker == nil {
 		return
 	}
 	used, estimated := a.tracker.ContextWindowUsedEstimated()
-	if !estimated {
+	if !estimated && !allowMeasuredOnly {
 		return
 	}
 	size, _ := a.compactionWindowSize()
@@ -169,15 +214,33 @@ func (a *Agent) enforceContextBudgetInTurn() {
 		a.mu.Unlock()
 	}
 
-	// Arm 2: the backstop.
-	if float64(used)/float64(size) < ContextBudgetHardCeiling {
+	// Arm 2: the in-turn cut ceiling — the lower of the compactor's
+	// trigger-derived bound (#1298) and ContextBudgetHardCeiling (#975).
+	//
+	// If the irreducible post-compaction baseline (system instruction +
+	// tool declarations + compact summary measured on the first turn
+	// after a compaction boundary) already meets or exceeds the
+	// compaction trigger, floor the trigger-derived ceiling at
+	// min(hardLimit, max(limit, baseline+trigger)) so a large static
+	// tool surface cannot wedge every tool-using turn into an immediate
+	// cut loop while preserving ContextBudgetHardCeiling as the hard wall.
+	limit, trigger := a.inTurnContextCeiling(size)
+	if trigger > 0 {
+		hardLimit := int(ContextBudgetHardCeiling * float64(size))
+		if baseline := a.tracker.ContextWindowBaseline(); baseline >= trigger && limit < hardLimit {
+			limit = min(hardLimit, max(limit, baseline+trigger))
+		}
+		if used < limit {
+			return
+		}
+	} else if float64(used)/float64(size) < ContextBudgetHardCeiling {
 		return
 	}
-	a.cutTurnForContextBudget(used, size)
+	a.cutTurnForContextBudgetAt(used, size, limit, trigger)
 }
 
-// cutTurnForContextBudget stops the turn in flight, leaving compaction
-// pending so the next one starts by reducing context.
+// cutTurnForContextBudget stops the turn in flight at the hard window
+// ceiling, leaving compaction pending so the next turn reduces context.
 //
 // Latched per turn, not per process. A cut describes an attempt, not a
 // state, and #974's rule is that states announce once while attempts
@@ -185,15 +248,36 @@ func (a *Agent) enforceContextBudgetInTurn() {
 // different report from a session that cut one, and collapsing the two
 // would hide the worse of them.
 func (a *Agent) cutTurnForContextBudget(used, size int) {
+	a.cutTurnForContextBudgetAt(used, size, 0, 0)
+}
+
+func (a *Agent) cutTurnForContextBudgetAt(used, size, limit, trigger int) {
 	if a == nil {
 		return
 	}
 	a.applyTurnSignal(turnSignal{
-		kind:        signalContextBudget,
-		inTurn:      true,
-		contextUsed: used,
-		contextSize: size,
+		kind:           signalContextBudget,
+		inTurn:         true,
+		contextUsed:    used,
+		contextSize:    size,
+		contextLimit:   limit,
+		contextTrigger: trigger,
 	})
+}
+
+// ContextBudgetCut reports whether the in-turn context budget (#975,
+// #1298) cut the most recent (or currently ending) turn in flight.
+// Cleared at the start of the next Run. Multi-turn drivers such as
+// pkg/agent/autonomous use this to distinguish a deliberate in-turn
+// context cut (where the next turn compacts and resumes) from an
+// external cancellation or provider failure.
+func (a *Agent) ContextBudgetCut() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.contextBudgetCut
 }
 
 // clearContextBudgetCut resets the per-turn latch at turn start, the

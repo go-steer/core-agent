@@ -236,6 +236,7 @@ func (a *Agent) mechanicalCompact(ctx context.Context) (CompactionResult, error)
 	}
 	a.mu.Lock()
 	a.compactionPending = false
+	a.compactionAfterCut = false
 	a.mu.Unlock()
 	a.compactionsDone.Add(1)
 	return CompactionResult{SummaryEventID: id, SummaryText: summary}, nil
@@ -269,7 +270,7 @@ const mechanicalFallbackTimeout = 5 * time.Second
 // Every outcome is swallowed. This runs on the operator's turn and is
 // already the fallback path; a fallback that can fail the turn it was
 // added to protect is not a fallback.
-func (a *Agent) fallBackToMechanicalCompaction(ctx context.Context, summarizerErr error) {
+func (a *Agent) fallBackToMechanicalCompaction(ctx context.Context, summarizerErr error, urgent bool) {
 	// Guarantee at least mechanicalFallbackTimeout for local fallback
 	// persistence when the caller's turn deadline has already expired or
 	// has less than mechanicalFallbackTimeout left, while preserving any
@@ -316,6 +317,9 @@ func (a *Agent) fallBackToMechanicalCompaction(ctx context.Context, summarizerEr
 		}
 		a.compactionCooldown = 0
 		a.compactionPending = true
+		if urgent {
+			a.compactionAfterCut = true
+		}
 		a.mu.Unlock()
 		return
 	case err != nil:

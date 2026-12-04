@@ -184,6 +184,24 @@ type SubagentOptions struct {
 	// Held behind a pointer so SubagentOptions remains comparable. When nil
 	// or unset, falls back to Inner.Plugins() and Inner.SubRunWrapper().
 	PluginConfig *SubagentPluginConfig
+
+	// Compactor, when non-nil, drives automatic context-window compaction
+	// and trigger-derived in-turn context bounding (#1298) during
+	// synchronous subagent delegations. When nil, falls back to
+	// Inner.Compactor(), and then to any active ancestor delegation's
+	// compactor propagated through the tool context (so nested subagents
+	// inherit the root's compactor even when intermediate templates set
+	// none). agent.WithSubagents fills this in from the subagent's own
+	// Compactor, or inherits the parent's Compactor when the subagent has
+	// none.
+	Compactor Compactor
+
+	// ParentEventLog, when non-nil, records durable out-of-band rows
+	// (such as context-reduction-degraded turn-cut and compaction-failure
+	// rows) against the subagent's derived session row with its branch
+	// label (#1298). When nil, falls back to Inner.EventLog().
+	// agent.WithSubagents fills this in from the parent's WithEventLog.
+	ParentEventLog *eventlog.Handle
 }
 
 // SubagentPluginConfig configures ADK runner plugins and a sub-run wrapper
@@ -593,14 +611,20 @@ func runSubagentInvocation(
 	// Build a fresh runner per invocation so concurrent
 	// subagent calls (ADK dispatches function calls in
 	// parallel goroutines) don't share mutable runner state.
-	// The runner reads from the wrapped service, which
-	// transparently writes to the parent's storage with our
-	// Branch tag.
+	// The runner reads from the wrapped service (wrapped in
+	// compactingService when a compactor is wired so post-compaction
+	// passes slice at the latest summary boundary, #1298), which
+	// transparently writes to the parent's storage with our Branch tag.
+	compactor := resolveSubagentCompactor(toolCtx, opts)
+	runnerSvc := session.Service(wrapped)
+	if compactor != nil {
+		runnerSvc = &compactingService{inner: wrapped}
+	}
 	plugins := resolveSubagentPlugins(opts)
 	r, err := runner.New(runner.Config{
 		AppName:           innerAppName,
 		Agent:             innerAgent,
-		SessionService:    wrapped,
+		SessionService:    runnerSvc,
 		PluginConfig:      runner.PluginConfig{Plugins: plugins},
 		MemoryService:     opts.Inner.memoryRunnerService(),
 		AutoCreateSession: true,
@@ -610,6 +634,7 @@ func runSubagentInvocation(
 	}
 
 	childCtx, served := buildSubagentChildContext(toolCtx, name, args.Request)
+	childCtx = withDelegatedCompactor(childCtx, compactor)
 	childCtx, reqText, finishTurn := opts.Inner.prepareSubagentTurn(childCtx, wrapped, fullBranch, innerAppName, innerUserID, subagentSessionID, args.Request, opts.Gate)
 
 	msg, staleRefusal, msgErr := buildSubagentTurnMessage(childCtx, toolCtx, parentService, innerAppName, innerUserID, parentSessionID, subagentSessionID, name, reqText)
@@ -639,13 +664,6 @@ func runSubagentInvocation(
 		finishTurn(turnErr)
 		opts.Inner.recordInvocation(time.Since(started).Seconds(), turnErr)
 	}()
-	// Bill the delegated turns to the parent (see
-	// SubagentOptions.ParentTracker). TurnTap is the shared
-	// discipline for this: Gemini's UsageMetadata is cumulative
-	// across the chunks of one model turn, so appending per event
-	// would both double-count tokens and inflate the turn count
-	// (#353). Observe every event, commit once on TurnComplete.
-	var tap usage.TurnTap
 
 	// Budget enforcement (SubagentOptions.Budgets). ADK's
 	// runner.RunConfig has no turn or cost cap — only StreamingMode
@@ -678,10 +696,10 @@ func runSubagentInvocation(
 	}
 
 	var (
-		turns    int
-		budget   = subagentCostBook{price: opts.Inner.price(innerModelName)}
-		history  requestUsageHistory
-		settlers *SideUsageSettler
+		budget     = subagentCostBook{price: opts.Inner.price(innerModelName)}
+		history    requestUsageHistory
+		settlers   *SideUsageSettler
+		ownTracker = usage.NewTracker()
 	)
 	if opts.Budgets.MaxCostUSD > 0 {
 		runCtx = attachSubagentCostPreflight(runCtx, opts, innerModelName, &budget, &history, finalGate)
@@ -694,99 +712,34 @@ func runSubagentInvocation(
 		runCtx, settlers = opts.Inner.AttachSideUsageSettler(runCtx, billTracker)
 		defer settlers.DiscardUnbilled()
 	}
-	var childPark *childConfirmationPark
-	for ev, err := range runFn(runCtx, innerUserID, subagentSessionID, msg, adkagent.RunConfig{
-		StreamingMode: opts.Inner.streaming,
-	}) {
-		if err != nil {
-			// Our own wall-clock cap, not a failure: the deadline is
-			// on runCtx, and childCtx being live is what separates it
-			// from the parent's turn being cancelled out from under
-			// the delegation.
-			if opts.Budgets.MaxWallclock > 0 && errors.Is(runCtx.Err(), context.DeadlineExceeded) && childCtx.Err() == nil {
-				stopReason = fmt.Sprintf("wall-clock budget of %s", opts.Budgets.MaxWallclock)
-				break
-			}
-			if isCostPreflightError(err) {
-				stopReason = err.Error()
-				break
-			}
-			turnErr = fmt.Errorf("subagent %q: run: %w", name, err)
-			return "", nil, "", calls, "", turnErr
-		}
-		if cp := extractChildConfirmationPark(ev); cp != nil {
-			childPark = cp
-		}
-		if ev != nil && ev.Output != nil {
-			lastOutput = ev.Output
-		}
-		history.addPendingContextBytes(contextGrowthBytes(ev))
-		if finalGate == nil || !finalGate.tripped() || !hasRefusedText(ev) {
-			collectFinalText(&sb, ev)
-		}
-		markIfServed(served, ev, err)
-		calls.Observe(ev)
-		delegatedProgress := eventHasDelegatedProgress(ev)
-		tap.Observe(ev)
-		u, ok := tap.Commit(ev)
-		if !ok {
-			if delegatedProgress {
-				notifyParentProgress(runCtx)
-			}
-			continue
-		}
-		history.record(innerModelName, u)
-		turns++
-		billedModel, turnPrice := opts.Inner.resolvePrice(u.ModelVersion, innerModelName)
-		u.RequestedModel = innerModelName
-		billSubagentTurn(opts.ParentTracker, opts.Inner.Tracker(), settlers, billedModel, u, turnPrice)
-		if delegatedProgress {
-			notifyParentProgress(runCtx)
-		}
-		// Priced whether or not there is a tracker: a cost cap is a
-		// safety limit, and it has to hold for a host that wired no
-		// ledger just as much as for one that did.
-		spent := budget.addSpent(turnPrice.CostUSDForTurn(u))
-
-		// Turn-count caps are checked after the turn is billed. The
-		// cost cap also has a request preflight above; this settled
-		// check catches output spend the preflight cannot know.
-		if opts.Budgets.MaxTurns > 0 && turns >= opts.Budgets.MaxTurns {
-			reason := fmt.Sprintf("turn budget of %d", opts.Budgets.MaxTurns)
-			if finalGate != nil && lastOutput == nil && !hasFinishTaskCall(ev) && finalGate.trip(reason) {
-				stopReason = reason
-				continue
-			}
-			if finalGate != nil && hasFinishTaskCall(ev) && !finalGate.forbidOccurred() {
-				finalGate.forbidFurtherCalls(reason)
-				stopReason = reason
-				continue
-			}
-			stopReason = reason
-			break
-		}
-		if opts.Budgets.MaxCostUSD > 0 && spent >= opts.Budgets.MaxCostUSD {
-			reason := fmt.Sprintf("cost budget of $%.4f (spent $%.4f)", opts.Budgets.MaxCostUSD, spent)
-			if finalGate != nil && lastOutput == nil && !hasFinishTaskCall(ev) && finalGate.trip(reason) {
-				stopReason = reason
-				continue
-			}
-			if finalGate != nil && hasFinishTaskCall(ev) && !finalGate.forbidOccurred() {
-				finalGate.forbidFurtherCalls(reason)
-				stopReason = reason
-				continue
-			}
-			stopReason = reason
-			break
-		}
-		if finalGate != nil && finalGate.tripped() {
-			if hasFinishTaskCall(ev) && !finalGate.forbidOccurred() {
-				finalGate.forbidFurtherCalls(finalGate.tripReason())
-				continue
-			}
-			break
-		}
+	invAgent := newSubagentInvocationAgent(opts, parentService, wrapped, compactor, ownTracker, innerAppName, innerUserID, subagentSessionID, innerModelName)
+	state := &subagentInvocationState{
+		opts:           opts,
+		name:           name,
+		innerUserID:    innerUserID,
+		innerModelName: innerModelName,
+		subSessionID:   subagentSessionID,
+		skipFinishTask: skipFinishTask,
+		childCtx:       childCtx,
+		runCtx:         runCtx,
+		runFn:          runFn,
+		served:         served,
+		invAgent:       invAgent,
+		ownTracker:     ownTracker,
+		finalGate:      finalGate,
+		budget:         &budget,
+		history:        &history,
+		settlers:       settlers,
+		calls:          &calls,
+		sb:             &sb,
 	}
+	if err := state.runSubagentPasses(msg); err != nil {
+		turnErr = err
+		return "", nil, "", calls, "", turnErr
+	}
+	lastOutput = state.lastOutput
+	stopReason = state.stopReason
+	childPark := state.childPark
 	if finalGate != nil && finalGate.tripped() {
 		if isSyntheticSubagentOutput(lastOutput) {
 			lastOutput = nil
@@ -1457,4 +1410,10 @@ func (g *subagentFinalReportGate) inFinalReport() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.active
+}
+
+func (g *subagentFinalReportGate) pendingFinalReport() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.reason != "" && g.allowFinal && !g.granted && !g.forbidDone
 }

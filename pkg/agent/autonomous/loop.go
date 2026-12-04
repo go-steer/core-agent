@@ -53,26 +53,35 @@ func buildLifecycleTools(cfg *autoConfig, callerPrefix string, doneCh chan strin
 	return extras, scheduleCh, nil
 }
 
+// maxConsecutiveContextCuts caps how many turns in a row may be cut in
+// flight by the in-turn context budget (#1298) without a single turn
+// completing cleanly in between. Reset only on a clean non-cut turn so
+// an autonomous or background run whose tool repeatedly returns an
+// oversized payload stops cleanly instead of burning summarizer calls
+// all the way to MaxTurns.
+const maxConsecutiveContextCuts = 3
+
 // turnLoop holds the state and dependencies shared by Run and Resume while
 // driving the multi-turn autonomous loop (#1370). When lock is nil (Run),
 // lease checks are no-ops and turnBaseCtx is ctx; when lock is non-nil
 // (Resume), turnBaseCtx is the lease-bound context and checkpoint writes are
 // gated on the session lease.
 type turnLoop struct {
-	callerPrefix    string
-	ctx             context.Context
-	turnBaseCtx     context.Context
-	a               *agent.Agent
-	cfg             *autoConfig
-	goal            string
-	initialPrompt   string
-	doneCh          chan string
-	scheduleCh      <-chan coretools.ScheduleEvent
-	startedAt       time.Time
-	result          RunResult
-	deferredPrompt  string
-	haveSubstantive bool
-	lock            *eventlog.SessionLock
+	callerPrefix           string
+	ctx                    context.Context
+	turnBaseCtx            context.Context
+	a                      *agent.Agent
+	cfg                    *autoConfig
+	goal                   string
+	initialPrompt          string
+	doneCh                 chan string
+	scheduleCh             <-chan coretools.ScheduleEvent
+	startedAt              time.Time
+	result                 RunResult
+	deferredPrompt         string
+	haveSubstantive        bool
+	lock                   *eventlog.SessionLock
+	consecutiveContextCuts int
 }
 
 func (l *turnLoop) run() (RunResult, error) {
@@ -111,6 +120,35 @@ func (l *turnLoop) run() (RunResult, error) {
 			return l.loseLease()
 		}
 
+		// When the in-turn context budget (#975, #1298) cut this turn,
+		// either honor a terminal/defer signal that already landed on the
+		// same turn, advance to the next turn so pre-turn compaction
+		// reduces context, or stop cleanly if compaction is absent or
+		// consecutive turns keep cutting without completing a clean turn.
+		if turnRes.contextBudgetCut {
+			if l.hasTerminalOrDeferSignal(turnRes) {
+				if turnErr != nil && l.ctx.Err() == nil && errors.Is(turnErr, context.Canceled) {
+					turnErr = nil
+				}
+				// Count cut turns that also scheduled a wake so repeated
+				// cut+schedule turns cannot wake indefinitely past
+				// maxConsecutiveContextCuts; terminal signals (done,
+				// awaitingApproval, costCapped) exit in checkStopAfterTurn
+				// below, and ExitOnDefer exits with StopReasonDeferred.
+				if turnRes.scheduleSignaled && l.cfg.scheduler != nil && turnErr == nil {
+					l.consecutiveContextCuts++
+				}
+			} else if l.shouldContinueAfterContextCut(turnRes, turnErr) {
+				l.emitTurn(perTurnCheckpoint(l.result, l.goal, l.cfg.continuationPrompt, l.haveSubstantive))
+				prompt = l.cfg.continuationPrompt
+				continue
+			} else if l.ctx.Err() == nil && (turnErr == nil || errors.Is(turnErr, context.Canceled)) {
+				return l.finishWithError(StopReasonRetryAborted, l.contextCutStopError())
+			}
+		} else if turnErr == nil {
+			l.consecutiveContextCuts = 0
+		}
+
 		if turnErr != nil {
 			cont, err := l.handleTurnError(turnRes, turnErr, &prompt)
 			if !cont {
@@ -124,6 +162,14 @@ func (l *turnLoop) run() (RunResult, error) {
 		}
 
 		if turnRes.scheduleSignaled && l.cfg.scheduler != nil {
+			// Enforce the consecutive context-cut limit (and compactor
+			// presence) BEFORE waiting on or deferring to the scheduler so
+			// a run that is certain to abort neither sleeps out a wake
+			// interval nor defers past maxConsecutiveContextCuts across
+			// Resume boundaries (#1298).
+			if turnRes.contextBudgetCut && (!l.a.HasCompactor() || l.consecutiveContextCuts >= maxConsecutiveContextCuts) {
+				return l.finishWithError(StopReasonRetryAborted, l.contextCutStopError())
+			}
 			cont, err := l.handleSchedule(turnRes.scheduleEvent, &prompt)
 			if err != nil {
 				return l.result, err
@@ -220,12 +266,37 @@ func (l *turnLoop) checkStopAfterTurn(turnRes turnResult) bool {
 		l.result.Reason = StopReasonMaxCost
 		return true
 	}
-	if l.cfg.stopOnNaturalEnd && !turnRes.requestedTools && !turnRes.scheduleSignaled {
+	if l.cfg.stopOnNaturalEnd && !turnRes.requestedTools && !turnRes.scheduleSignaled && !turnRes.contextBudgetCut {
 		l.result.Reason = StopReasonCompleted
 		bankNaturalEnd(&l.result, turnRes)
 		return true
 	}
 	return false
+}
+
+func (l *turnLoop) hasTerminalOrDeferSignal(turnRes turnResult) bool {
+	return turnRes.awaitingApproval || turnRes.doneSignaled || turnRes.costCapped || (turnRes.scheduleSignaled && l.cfg.scheduler != nil)
+}
+
+func (l *turnLoop) shouldContinueAfterContextCut(turnRes turnResult, turnErr error) bool {
+	if !turnRes.contextBudgetCut || !l.a.HasCompactor() || l.ctx.Err() != nil {
+		return false
+	}
+	if turnErr != nil && !errors.Is(turnErr, context.Canceled) {
+		return false
+	}
+	if l.hasTerminalOrDeferSignal(turnRes) {
+		return false
+	}
+	l.consecutiveContextCuts++
+	return l.consecutiveContextCuts < maxConsecutiveContextCuts
+}
+
+func (l *turnLoop) contextCutStopError() error {
+	if !l.a.HasCompactor() {
+		return errors.New("autonomous: turn cut by in-turn context budget with no compactor configured")
+	}
+	return fmt.Errorf("autonomous: %d consecutive turns cut by in-turn context budget without completing a clean turn", l.consecutiveContextCuts)
 }
 
 func (l *turnLoop) handleSchedule(ev coretools.ScheduleEvent, prompt *string) (bool, error) {
@@ -276,15 +347,19 @@ func (l *turnLoop) finishWithError(reason StopReason, err error) (RunResult, err
 // emitTurn writes a per-turn or schedule checkpoint unless the session lease
 // has been lost.
 func (l *turnLoop) emitTurn(payload checkpointPayload) {
-	if leaseLost(l.lock) {
+	if l.cfg.disableCheckpoints || leaseLost(l.lock) {
 		return
 	}
+	payload.ConsecutiveContextCuts = l.consecutiveContextCuts
 	_ = emitCheckpoint(l.turnBaseCtx, l.a, payload)
 }
 
 // writeFinal is the unguarded detached final checkpoint write; emitFinal and
 // loseLease decide whether it may run.
 func (l *turnLoop) writeFinal(reason StopReason) {
+	if l.cfg.disableCheckpoints {
+		return
+	}
 	// Detached write: the final checkpoint is the crash-resume anchor and is
 	// emitted even when the loop exits because ctx was cancelled (#365).
 	contPrompt := l.cfg.continuationPrompt
@@ -292,19 +367,20 @@ func (l *turnLoop) writeFinal(reason StopReason) {
 		contPrompt = l.deferredPrompt
 	}
 	emitFinalCheckpointDetached(l.ctx, l.a, checkpointPayload{
-		Turn:                 l.result.Turns,
-		InputTokens:          l.result.InputTokens,
-		OutputTokens:         l.result.OutputTokens,
-		CostUSD:              l.result.CostUSD,
-		Goal:                 l.goal,
-		ContinuationPrompt:   contPrompt,
-		StopReason:           string(reason),
-		DoneDetail:           l.result.DoneDetail,
-		FinalText:            l.result.FinalText,
-		FinalTextSubstantive: l.haveSubstantive,
-		NextWakeAt:           l.result.NextWakeAt,
-		AwaitingApproval:     l.result.AwaitingApproval,
-		Returned:             l.result.Returned,
+		Turn:                   l.result.Turns,
+		InputTokens:            l.result.InputTokens,
+		OutputTokens:           l.result.OutputTokens,
+		CostUSD:                l.result.CostUSD,
+		Goal:                   l.goal,
+		ContinuationPrompt:     contPrompt,
+		StopReason:             string(reason),
+		DoneDetail:             l.result.DoneDetail,
+		FinalText:              l.result.FinalText,
+		FinalTextSubstantive:   l.haveSubstantive,
+		NextWakeAt:             l.result.NextWakeAt,
+		AwaitingApproval:       l.result.AwaitingApproval,
+		Returned:               l.result.Returned,
+		ConsecutiveContextCuts: l.consecutiveContextCuts,
 	})
 }
 

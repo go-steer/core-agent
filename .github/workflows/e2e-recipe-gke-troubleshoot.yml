@@ -90,7 +90,7 @@ jobs:
       # kubectl comes with kind's install path but pin it explicitly
       # for reproducibility; version matches what recent GKE clusters
       # commonly serve.
-      - uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
           version: v1.30.0
 

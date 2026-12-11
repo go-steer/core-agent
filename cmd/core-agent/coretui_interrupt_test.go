@@ -57,6 +57,8 @@ func (l *blockingLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMReques
 	}
 }
 
+func (*blockingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func interruptAdapter(t *testing.T, llm adkmodel.LLM) *coreAgentAdapter {
 	t.Helper()
 	// Session ID is per-test so parallel tests can't share one.

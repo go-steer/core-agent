@@ -29,7 +29,7 @@ needs four things a recipe cannot express:
 | A **jail** for model-authored shell (`bwrap` + `sudo -u agent-runner`) | ✗ core-agent's built-in `bash` runs as the daemon's own uid | ✓ don't register `bash`; register the jail as the only shell |
 | **Structured output** from the checker (`output_schema=CheckerResult`) | ✗ no such knob | ✓ invert it: the terminal *action* is a typed tool |
 | An **agent calling an agent synchronously** and reading its typed result | ~ `spawn_agent` returns prose | ✓ a plain Go function call |
-| A **model decorator** (the upstream `BaseApiClient.async_request` monkeypatch) | ✗ | ✓ `adkmodel.LLM` is a two-method interface |
+| A **model decorator** (the upstream `BaseApiClient.async_request` monkeypatch) | ✗ | ✓ `adkmodel.LLM` is a three-method interface |
 
 The whole port is ~1,000 lines of Go against `pkg/` only — no `internal/`
 imports, so the surface it exercises is the real external API.
@@ -125,7 +125,7 @@ translation:
    broken" — a distinction the stdout grep could not make.
 
 3. **`BaseApiClient.async_request` monkeypatch → an `adkmodel.LLM` decorator**
-   (`retry.go`). ADK's model interface is two methods, so retry is an ordinary
+   (`retry.go`). ADK's model interface is three methods, so retry is an ordinary
    wrapper: 10 attempts, 60s backoff, retryable-only (429/503/RESOURCE_EXHAUSTED/
    UNAVAILABLE/DEADLINE_EXCEEDED/connection reset/EOF), with a per-attempt
    deadline the Python version doesn't have. One deliberate semantic difference:

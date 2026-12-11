@@ -50,6 +50,8 @@ func (s scheduleStubLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReque
 	}
 }
 
+func (scheduleStubLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestStartDaemonSchedule_SeedsAndRunsBehindLease(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())

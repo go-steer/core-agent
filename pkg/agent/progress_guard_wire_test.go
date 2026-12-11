@@ -118,6 +118,8 @@ func (l *spendSpinLLM) GenerateContent(_ context.Context, req *adkmodel.LLMReque
 	}
 }
 
+func (*spendSpinLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func makeListPodsStub(t *testing.T) adktool.Tool {
 	t.Helper()
 	type in struct {
@@ -1353,6 +1355,8 @@ func (l *subagentPricedSpinLLM) GenerateContent(_ context.Context, _ *adkmodel.L
 		}, nil)
 	}
 }
+
+func (*subagentPricedSpinLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestSpendWithoutProgress_DelegatingSubagentProgressPropagation proves that:
 //  1. A delegating orchestrator whose synchronous subagent runs 10 turns ($0.60

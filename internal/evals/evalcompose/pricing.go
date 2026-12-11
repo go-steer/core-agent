@@ -306,6 +306,8 @@ type evalEchoModel struct {
 
 func (m *evalEchoModel) Name() string { return m.name }
 
+func (m *evalEchoModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *evalEchoModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		last := lastEchoUserText(req)

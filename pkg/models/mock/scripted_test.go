@@ -222,3 +222,5 @@ func (r *recordingInnerLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRe
 		}
 	}
 }
+
+func (*recordingInnerLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }

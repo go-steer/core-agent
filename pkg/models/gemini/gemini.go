@@ -318,6 +318,8 @@ func newRetrying(m adkmodel.LLM) adkmodel.LLM {
 
 func (r retrying) Name() string { return r.inner.Name() }
 
+func (r retrying) Capabilities() adkmodel.Capabilities { return r.inner.Capabilities() }
+
 func (r retrying) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return transientRetry.Wrap(ctx, func() iter.Seq2[*adkmodel.LLMResponse, error] {
 		return func(yield func(*adkmodel.LLMResponse, error) bool) {

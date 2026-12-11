@@ -103,6 +103,8 @@ func (m *memoryInspectLLM) GenerateContent(_ context.Context, req *adkmodel.LLMR
 	}
 }
 
+func (*memoryInspectLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 type consolidateRecordingBackend struct {
 	*memory.InMemory
 	mu     sync.Mutex

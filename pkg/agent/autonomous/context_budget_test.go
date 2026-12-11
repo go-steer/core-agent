@@ -124,6 +124,8 @@ func (l *autoCompactionLLM) GenerateContent(_ context.Context, req *adkmodel.LLM
 	}
 }
 
+func (*autoCompactionLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func autoReqHasFunctionResponse(req *adkmodel.LLMRequest, toolName string) bool {
 	if req == nil {
 		return false
@@ -362,6 +364,8 @@ func (l *scheduleAndCutLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRe
 	}
 }
 
+func (*scheduleAndCutLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestAutonomous_ContextBudgetCutPreservesScheduleSignal verifies that
 // when a turn both calls schedule_next_turn and trips the in-turn
 // context budget, the schedule signal is harvested and ExitOnDefer
@@ -460,6 +464,8 @@ func (l *alwaysOversizedAutoLLM) GenerateContent(_ context.Context, req *adkmode
 		}, nil)
 	}
 }
+
+func (*alwaysOversizedAutoLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestAutonomous_ConsecutiveOversizedToolCutsStopBeforeMaxTurns proves
 // that when every turn's tool returns a payload exceeding the in-turn
@@ -613,6 +619,8 @@ func (l *taskModeScheduleLLM) GenerateContent(_ context.Context, _ *adkmodel.LLM
 	}
 }
 
+func (*taskModeScheduleLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestAutonomous_TaskModeScheduledTurnPreservesTextInsteadOfStallText
 // proves that a task-mode agent calling schedule_next_turn has scheduleCh
 // harvested before task-mode stall detection so its final text is
@@ -707,6 +715,8 @@ func (l *alwaysScheduleAndCutLLM) GenerateContent(_ context.Context, req *adkmod
 		}, nil)
 	}
 }
+
+func (*alwaysScheduleAndCutLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestAutonomous_ConsecutiveScheduledContextCutsStopBeforeMaxTurns proves
 // that when every turn both calls schedule_next_turn and hits the in-turn

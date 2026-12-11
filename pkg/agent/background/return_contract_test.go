@@ -53,6 +53,8 @@ func (l *returningLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest
 	}
 }
 
+func (*returningLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestSubagentReturn_EveryAliasEndsTheRunWithItsPayload is the #728
 // regression at the level that matters: a subagent that reaches for ANY
 // of the four names it might plausibly reach for must end the run and

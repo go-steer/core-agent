@@ -60,6 +60,8 @@ func (l *selfSpawningLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRe
 	}
 }
 
+func (*selfSpawningLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // record captures the conversation as handed to the model, so the test
 // can assert the refusal actually reached it rather than only that the
 // spawn didn't happen.

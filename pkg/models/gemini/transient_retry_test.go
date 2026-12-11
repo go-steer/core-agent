@@ -62,6 +62,8 @@ func (s *scriptedLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, boo
 	}
 }
 
+func (*scriptedLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func modelText(s string) *adkmodel.LLMResponse {
 	return &adkmodel.LLMResponse{
 		Content: &genai.Content{
@@ -220,5 +222,20 @@ func TestGenerateContent_PermanentErrorStillNotRetried(t *testing.T) {
 	}
 	if len(errs) != 1 || !errors.Is(errs[0], boom) {
 		t.Errorf("errs = %v, want the 400 unchanged", errs)
+	}
+}
+
+type capableScriptedLLM struct {
+	scriptedLLM
+	caps adkmodel.Capabilities
+}
+
+func (c *capableScriptedLLM) Capabilities() adkmodel.Capabilities { return c.caps }
+
+func TestRetrying_ForwardsCapabilities(t *testing.T) {
+	t.Parallel()
+	want := adkmodel.Capabilities{AcceptsOutputSchemaAndTools: true}
+	if got := newRetrying(&capableScriptedLLM{caps: want}).Capabilities(); got != want {
+		t.Errorf("newRetrying.Capabilities() = %+v, want %+v", got, want)
 	}
 }

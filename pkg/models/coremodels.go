@@ -63,6 +63,8 @@ type adapted struct {
 
 func (a adapted) Name() string { return a.inner.Name() }
 
+func (a adapted) Capabilities() adkmodel.Capabilities { return a.inner.Capabilities() }
+
 func (a adapted) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		for resp, err := range a.inner.GenerateContent(ctx, req, stream) {

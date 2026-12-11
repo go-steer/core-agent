@@ -53,6 +53,8 @@ func (l *gateLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, _
 	}
 }
 
+func (*gateLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // completingLLM signals the autonomous done tool (report_done) on its
 // first generation so the run reaches StopReasonCompleted with a completion
 // detail — the realistic shape a synchronous wait returns inline. After the
@@ -76,6 +78,8 @@ func (l *completingLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReques
 		yield(&adkmodel.LLMResponse{Content: content, FinishReason: genai.FinishReasonStop, TurnComplete: true}, nil)
 	}
 }
+
+func (*completingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestAwaitResult_ReturnsFinalOutput is the wait: true happy path — a
 // synchronous spawn blocks until the subagent completes and returns its
@@ -200,6 +204,8 @@ func (l *gatedCompletingLLM) GenerateContent(ctx context.Context, _ *adkmodel.LL
 		yield(&adkmodel.LLMResponse{Content: content, FinishReason: genai.FinishReasonStop, TurnComplete: true}, nil)
 	}
 }
+
+func (*gatedCompletingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestTerminalAlert_CarriesFinalTextAfterSyncWaitTimeout is the #691
 // regression gate. #667 made a synchronous spawn return the subagent's

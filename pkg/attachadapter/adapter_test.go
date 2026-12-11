@@ -534,6 +534,8 @@ func (l silentLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ 
 	}
 }
 
+func (silentLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestAttachAskSideQuestion_EmptyAnswerCrossesThePackageBoundary is
 // the seam that makes the /btw 200-with-empty response possible:
 // pkg/attach can't import pkg/agent, so the adapter has to restate the
@@ -594,6 +596,8 @@ func (erroringLLM) Name() string { return "erroring" }
 func (l *erroringLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) { yield(nil, l.err) }
 }
+
+func (*erroringLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func TestAttachSpawnSubagent_NoManager_ReturnsSentinel(t *testing.T) {
 	t.Parallel()

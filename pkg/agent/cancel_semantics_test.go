@@ -72,6 +72,8 @@ func (l *cancelLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest,
 	}
 }
 
+func (*cancelLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func runErrors(t *testing.T, a *Agent) []error {
 	t.Helper()
 	var errs []error

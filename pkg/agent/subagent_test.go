@@ -174,6 +174,8 @@ func (l *callThenStopLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequ
 	}
 }
 
+func (*callThenStopLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // lineageRecordingLLM notes which subagents the context says it is
 // running inside of.
 type lineageRecordingLLM struct {
@@ -192,6 +194,8 @@ func (l *lineageRecordingLLM) GenerateContent(ctx context.Context, _ *adkmodel.L
 		yield(&adkmodel.LLMResponse{Content: content, FinishReason: genai.FinishReasonStop, TurnComplete: true}, nil)
 	}
 }
+
+func (*lineageRecordingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // A declarative subagent is reachable two ways under one name — as a
 // parent tool call and by reference from spawn_agent — so the
@@ -438,6 +442,8 @@ func (l *reqCapturingLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRe
 		}, nil)
 	}
 }
+
+func (*reqCapturingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func findToolDecl(req *adkmodel.LLMRequest, name string) *genai.FunctionDeclaration {
 	if req == nil || req.Config == nil {

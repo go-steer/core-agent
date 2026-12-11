@@ -136,6 +136,8 @@ func (meteredLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _
 	}
 }
 
+func (meteredLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestHeadless_OutputFormatJSON(t *testing.T) {
 	t.Parallel()
 	var stdout, stderr bytes.Buffer
@@ -242,6 +244,8 @@ func (failingLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ b
 		yield(nil, fmt.Errorf("upstream provider boom"))
 	}
 }
+
+func (failingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func TestHeadless_OutputFormatJSON_OnError(t *testing.T) {
 	t.Parallel()

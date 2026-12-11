@@ -62,6 +62,8 @@ func (l *versionedStubLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReq
 	}
 }
 
+func (*versionedStubLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestRunAutonomous_PricesOnServedModelVersionAndFallsBack(t *testing.T) {
 	t.Parallel()
 	const requested = "gemini-4-hydrogen"

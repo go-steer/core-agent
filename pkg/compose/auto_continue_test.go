@@ -472,6 +472,8 @@ func (l *blockingLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMReques
 	}
 }
 
+func (*blockingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestAutoContinueBootScan_SkipsSessionWithLocalTurnInFlight is the #796
 // gate. The in-lifetime retry driver re-runs this exact pass on a timer,
 // and a session that is MID-TURN presents the same committed tail as one

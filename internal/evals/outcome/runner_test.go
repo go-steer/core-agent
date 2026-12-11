@@ -33,6 +33,8 @@ func (m *stubModel) GenerateContent(context.Context, *adkmodel.LLMRequest, bool)
 	return func(func(*adkmodel.LLMResponse, error) bool) {}
 }
 
+func (*stubModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // wiring is a RunnerConfig that would be accepted, so each test can name
 // the one thing it breaks.
 func wiring(t *testing.T) RunnerConfig {

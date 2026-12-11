@@ -52,6 +52,8 @@ type slowLLM struct {
 
 func (s *slowLLM) Name() string { return s.inner.Name() }
 
+func (s *slowLLM) Capabilities() adkmodel.Capabilities { return s.inner.Capabilities() }
+
 func (s *slowLLM) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	inner := s.inner.GenerateContent(ctx, req, stream)
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {

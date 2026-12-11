@@ -2115,11 +2115,11 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 	}
 	// Open core-agent's own turn span LAST, so it sits on the fully
 	// layered per-turn context that goes to runner.Run. Two things
-	// follow from that ordering: ADK's `invoke_agent <name>` span
-	// inherits it as parent (ADK reads the parent off the context we
-	// hand it — see turnspan.go), and the injects this turn is
-	// answering are attached to it as span links. Closed in the
-	// cleanup hook below. No-op cost when tracing is off.
+	// follow from that ordering: ADK's runner invocation and
+	// `invoke_agent <name>` spans descend from it (ADK reads the parent
+	// off the context we hand it — see turnspan.go), and the injects
+	// this turn is answering are attached to it as span links. Closed in
+	// the cleanup hook below. No-op cost when tracing is off.
 	if a.watchdog != nil {
 		runCtx = withParentProgressHook(runCtx, a.rebaselineWatchdogSpend)
 	}

@@ -551,6 +551,8 @@ func (l *sideCallSplitLLM) GenerateContent(ctx context.Context, req *adkmodel.LL
 	}
 }
 
+func (*sideCallSplitLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestEmptySummary_ShortSessionEndToEndBoundsContextOnTurn2(t *testing.T) {
 	t.Parallel()
 	// gemini-3.5-flash has a 1M window and mid-tier threshold 0.65

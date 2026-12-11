@@ -86,6 +86,8 @@ func (m *composeTestLLM) GenerateContent(_ context.Context, req *adkmodel.LLMReq
 	}
 }
 
+func (*composeTestLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestRunRecipe_ExpandsInstructionsViaInstructionPackage(t *testing.T) {
 	t.Parallel()
 

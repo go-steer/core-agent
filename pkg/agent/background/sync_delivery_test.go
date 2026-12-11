@@ -61,6 +61,8 @@ func (l *findingsThenSummaryLLM) GenerateContent(_ context.Context, _ *adkmodel.
 	}
 }
 
+func (*findingsThenSummaryLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // declCapturingLLM records the tool declarations and system instruction
 // it is offered, so a test can assert on the prompt surface a spawned
 // subagent actually sees. It completes on the first call so the run
@@ -105,6 +107,8 @@ func (l *declCapturingLLM) GenerateContent(_ context.Context, req *adkmodel.LLMR
 		yield(&adkmodel.LLMResponse{Content: content, FinishReason: genai.FinishReasonStop, TurnComplete: true}, nil)
 	}
 }
+
+func (*declCapturingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (l *declCapturingLLM) declaration(name string) (string, bool) {
 	l.mu.Lock()

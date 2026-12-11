@@ -52,6 +52,8 @@ func (l *levelLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, 
 	}
 }
 
+func (*levelLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *levelLLM) seen() []genai.ThinkingLevel {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -71,6 +71,8 @@ func (l *gateReadingLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReque
 	}
 }
 
+func (*gateReadingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // runGateProbe runs one turn against an agent built with opts and
 // reports the session gate its tool saw on the context.
 func runGateProbe(t *testing.T, opts ...Option) (*permissions.Gate, bool) {

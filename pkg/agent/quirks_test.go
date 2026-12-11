@@ -57,6 +57,8 @@ func (r *namedRecordingLLM) GenerateContent(_ context.Context, req *adkmodel.LLM
 	}
 }
 
+func (*namedRecordingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (r *namedRecordingLLM) firstSystemInstruction(t *testing.T) string {
 	t.Helper()
 	r.mu.Lock()
@@ -741,6 +743,8 @@ func (m *multiStepQuirkLLM) GenerateContent(_ context.Context, req *adkmodel.LLM
 		yield(resp, nil)
 	}
 }
+
+func (*multiStepQuirkLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 type fakeInvCtx struct {
 	adkagent.ReadonlyContext

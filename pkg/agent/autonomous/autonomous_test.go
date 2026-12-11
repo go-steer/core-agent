@@ -92,6 +92,8 @@ func (l *stubLLM) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest,
 	}
 }
 
+func (*stubLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // textTurn yields one final text response. Suitable for "no tool
 // call this turn" scenarios.
 func textTurn(text string, in, out int32) scenarioFn {

@@ -84,6 +84,9 @@ func newRoleSanitizingLLM(inner adkmodel.LLM, backend string, owner *preflightOw
 // model identity (instruction assembly, telemetry, cost attribution).
 func (l *roleSanitizingLLM) Name() string { return l.inner.Name() }
 
+// Capabilities delegates to the wrapped model unchanged.
+func (l *roleSanitizingLLM) Capabilities() adkmodel.Capabilities { return l.inner.Capabilities() }
+
 // WithoutBuiltins forwards the duck-typed unwrap RunSubtask uses to strip
 // a provider's auto-injected tools (gemini's builtinsLLM). The wrapper
 // must stay transparent to that assertion — otherwise a subtask

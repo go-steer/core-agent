@@ -103,3 +103,31 @@ func TestAdapt_EmptyResponseMatchesSentinel(t *testing.T) {
 		t.Fatalf("adapted error %v does not match core-models llm.ErrEmptyResponse", got)
 	}
 }
+
+type capableLLM struct {
+	streamed
+	caps adkmodel.Capabilities
+}
+
+func (c capableLLM) Capabilities() adkmodel.Capabilities { return c.caps }
+
+func (c capableLLM) WithoutBuiltins() llm.LLM { return c }
+
+func TestAdapt_ForwardsCapabilities(t *testing.T) {
+	t.Parallel()
+	if got := Adapt(streamed{}).Capabilities(); got != (adkmodel.Capabilities{}) {
+		t.Errorf("Adapt(streamed).Capabilities() = %+v, want zero", got)
+	}
+	want := adkmodel.Capabilities{AcceptsOutputSchemaAndTools: true}
+	wrapped := Adapt(capableLLM{caps: want})
+	if got := wrapped.Capabilities(); got != want {
+		t.Errorf("Adapt(capable).Capabilities() = %+v, want %+v", got, want)
+	}
+	wb, ok := wrapped.(interface{ WithoutBuiltins() adkmodel.LLM })
+	if !ok {
+		t.Fatal("Adapt(capable) did not preserve WithoutBuiltins")
+	}
+	if got := wb.WithoutBuiltins().Capabilities(); got != want {
+		t.Errorf("WithoutBuiltins().Capabilities() = %+v, want %+v", got, want)
+	}
+}

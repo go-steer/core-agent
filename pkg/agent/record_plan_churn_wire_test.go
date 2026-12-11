@@ -164,6 +164,8 @@ func (l *planLoopLLM) GenerateContent(ctx context.Context, req *adkmodel.LLMRequ
 	}
 }
 
+func (*planLoopLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *planLoopLLM) calls() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -386,6 +388,8 @@ func (l *legitimateWorkLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRe
 		}, nil)
 	}
 }
+
+func (*legitimateWorkLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestRun_PlanChurn_LegitimateWorkInterleavedNeverTrips proves that repeating
 // record_plan -> do_work -> record_plan(updated) 20 times in a single turn

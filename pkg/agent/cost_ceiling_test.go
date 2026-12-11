@@ -483,6 +483,8 @@ func (oneShotLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ b
 	}
 }
 
+func (oneShotLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 type pricedOneShotLLM struct{ oneShotLLM }
 
 func (pricedOneShotLLM) Name() string { return pricedModel }
@@ -656,6 +658,8 @@ func (l *burnLoopLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMReques
 	}
 }
 
+func (*burnLoopLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 type toolThenDoneCostLLM struct {
 	mu          sync.Mutex
 	inputCosts  []float64
@@ -699,6 +703,8 @@ func (l *toolThenDoneCostLLM) GenerateContent(_ context.Context, req *adkmodel.L
 		}, nil)
 	}
 }
+
+func (*toolThenDoneCostLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (l *toolThenDoneCostLLM) estimates() []float64 {
 	l.mu.Lock()
@@ -928,6 +934,8 @@ func (l *countedCostLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReque
 		yield(l.response, nil)
 	}
 }
+
+func (*countedCostLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (l *countedCostLLM) callCount() int {
 	l.mu.Lock()

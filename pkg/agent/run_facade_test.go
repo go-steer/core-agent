@@ -76,6 +76,8 @@ func (m *scriptedFacadeLLM) GenerateContent(_ context.Context, req *adkmodel.LLM
 	}
 }
 
+func (*scriptedFacadeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func systemInstructionFromReq(req *adkmodel.LLMRequest) string {
 	if req == nil || req.Config == nil || req.Config.SystemInstruction == nil {
 		return ""

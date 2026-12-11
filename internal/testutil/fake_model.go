@@ -50,6 +50,9 @@ func (f *FakeModel) Name() string {
 	return f.ModelName
 }
 
+// Capabilities reports the zero capabilities value.
+func (f *FakeModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 // Calls returns the number of GenerateContent invocations seen so far.
 // Useful in tests that want to assert on call count.
 func (f *FakeModel) Calls() int { return f.calls }

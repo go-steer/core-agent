@@ -874,3 +874,5 @@ func (l *scheduledUsageLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRe
 		}, nil)
 	}
 }
+
+func (*scheduledUsageLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }

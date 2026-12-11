@@ -72,6 +72,8 @@ func (l *errThenRecordLLM) GenerateContent(_ context.Context, req *adkmodel.LLMR
 	}
 }
 
+func (*errThenRecordLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *errThenRecordLLM) lastRequest() *adkmodel.LLMRequest {
 	l.mu.Lock()
 	defer l.mu.Unlock()

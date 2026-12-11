@@ -473,6 +473,8 @@ func (l *multiToolBoundLLM) GenerateContent(_ context.Context, req *adkmodel.LLM
 	}
 }
 
+func (*multiToolBoundLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func requestHasSubstring(req *adkmodel.LLMRequest, needle string) bool {
 	if req == nil {
 		return false

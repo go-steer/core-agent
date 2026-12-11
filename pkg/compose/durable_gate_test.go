@@ -72,6 +72,8 @@ func (m *scriptedGateLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequ
 	}
 }
 
+func (*scriptedGateLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func newMutateCallResponse(callID, toolName string, args map[string]any) *adkmodel.LLMResponse {
 	return &adkmodel.LLMResponse{
 		Content: &genai.Content{

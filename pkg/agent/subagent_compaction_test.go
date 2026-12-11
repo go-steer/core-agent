@@ -147,6 +147,10 @@ func (l *syncSubagentCompactionLLM) GenerateContent(_ context.Context, req *adkm
 	}
 }
 
+func (*syncSubagentCompactionLLM) Capabilities() adkmodel.Capabilities {
+	return adkmodel.Capabilities{}
+}
+
 func requestHasFunctionResponse(req *adkmodel.LLMRequest, toolName string) bool {
 	if req == nil {
 		return false
@@ -549,6 +553,8 @@ func (l *alwaysBigToolLLM) GenerateContent(ctx context.Context, req *adkmodel.LL
 	}
 }
 
+func (*alwaysBigToolLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestSyncSubagent_CompactionPassCapPreventsInfiniteLoop verifies that
 // even with zero SubagentBudgets, a sync subagent that keeps blowing the
 // in-turn ceiling every pass terminates at maxSyncSubagentCompactionPasses.
@@ -740,6 +746,8 @@ func (l *delegateOnceLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRe
 		}, nil)
 	}
 }
+
+func (*delegateOnceLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestSyncSubagent_NestedSubagentInheritsRootCompactor proves 3-level
 // nested delegation (root -> worker -> leaf) propagates the root's

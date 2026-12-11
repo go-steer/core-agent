@@ -44,6 +44,8 @@ func (*askTheOperatorLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequ
 	}
 }
 
+func (*askTheOperatorLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestSync_NoReturnIsNotDressedAsAnAnswer is the #710 acceptance test.
 //
 // Fails on pre-fix code: a bounded subagent that stops talking without

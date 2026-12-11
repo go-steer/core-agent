@@ -56,6 +56,8 @@ type usageCounter struct {
 
 func (c *usageCounter) Name() string { return c.inner.Name() }
 
+func (c *usageCounter) Capabilities() model.Capabilities { return c.inner.Capabilities() }
+
 func (c *usageCounter) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		for resp, err := range c.inner.GenerateContent(ctx, req, stream) {

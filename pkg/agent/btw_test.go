@@ -120,6 +120,8 @@ func (l *captureLLM) GenerateContent(ctx context.Context, req *adkmodel.LLMReque
 	}
 }
 
+func (*captureLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *captureLLM) lastRequest() *adkmodel.LLMRequest {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -51,6 +51,8 @@ func (f *fakeLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ b
 	}
 }
 
+func (*fakeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestRecorder_RoundTrip(t *testing.T) {
 	t.Parallel()
 	inner := &fakeLLM{
@@ -194,6 +196,8 @@ func (m *mutatingLLM) GenerateContent(_ context.Context, req *adkmodel.LLMReques
 	}
 }
 
+func (*mutatingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestRecorder_SnapshotImmuneToConfigMutation(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
@@ -221,5 +225,22 @@ func TestRecorder_SnapshotImmuneToConfigMutation(t *testing.T) {
 	}
 	if cfg.Temperature == nil || *cfg.Temperature != 0.2 {
 		t.Errorf("recorded Config.Temperature = %v, want 0.2 (pre-mutation snapshot)", cfg.Temperature)
+	}
+}
+
+type capableFakeLLM struct {
+	fakeLLM
+	caps adkmodel.Capabilities
+}
+
+func (c *capableFakeLLM) Capabilities() adkmodel.Capabilities { return c.caps }
+
+func TestRecorder_ForwardsCapabilities(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	want := adkmodel.Capabilities{AcceptsOutputSchemaAndTools: true}
+	rec := NewRecorder(&capableFakeLLM{caps: want}, &buf)
+	if got := rec.Capabilities(); got != want {
+		t.Errorf("NewRecorder.Capabilities() = %+v, want %+v", got, want)
 	}
 }

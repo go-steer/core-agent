@@ -188,3 +188,28 @@ func TestCheckpoint_DropsRoleLessAnnotationFromRequest(t *testing.T) {
 		}
 	}
 }
+
+type capableRoleSanitizeLLM struct {
+	captureLLM
+	caps adkmodel.Capabilities
+}
+
+func (c *capableRoleSanitizeLLM) Capabilities() adkmodel.Capabilities { return c.caps }
+
+func (c *capableRoleSanitizeLLM) WithoutBuiltins() adkmodel.LLM { return c }
+
+func TestRoleSanitizingLLM_ForwardsCapabilities(t *testing.T) {
+	t.Parallel()
+	want := adkmodel.Capabilities{AcceptsOutputSchemaAndTools: true}
+	wrapped := newRoleSanitizingLLM(&capableRoleSanitizeLLM{caps: want}, "gemini", nil)
+	if got := wrapped.Capabilities(); got != want {
+		t.Errorf("newRoleSanitizingLLM.Capabilities() = %+v, want %+v", got, want)
+	}
+	wb, ok := wrapped.(interface{ WithoutBuiltins() adkmodel.LLM })
+	if !ok {
+		t.Fatal("newRoleSanitizingLLM did not preserve WithoutBuiltins")
+	}
+	if got := wb.WithoutBuiltins().Capabilities(); got != want {
+		t.Errorf("WithoutBuiltins().Capabilities() = %+v, want %+v", got, want)
+	}
+}

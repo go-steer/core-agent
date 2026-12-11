@@ -54,6 +54,8 @@ func (l *answerThenDegradeLLM) GenerateContent(_ context.Context, _ *adkmodel.LL
 	}
 }
 
+func (*answerThenDegradeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // toolThenAnswerLLM uses a tool before answering: the ordinary shape of
 // real work. Turn 1 calls the tool; when the tool result comes back it
 // produces the answer, still inside the same runOneTurn.
@@ -77,6 +79,8 @@ func (l *toolThenAnswerLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRe
 	}
 }
 
+func (*toolThenAnswerLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // returnThenDegradeLLM is answerThenDegradeLLM with an actual return
 // call on turn 1, using the alias the 2026-08-14 UAT model reached for.
 // Every later turn degrades, so a run that does not stop at the return
@@ -98,6 +102,8 @@ func (l *returnThenDegradeLLM) GenerateContent(_ context.Context, _ *adkmodel.LL
 		yield(&adkmodel.LLMResponse{Content: content, FinishReason: genai.FinishReasonStop, TurnComplete: true}, nil)
 	}
 }
+
+func (*returnThenDegradeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestBounded_StopsAtTheAnswerInsteadOfDegrading is the #730 acceptance
 // test, and the whole train's reason for existing.

@@ -56,6 +56,8 @@ func (m *blockingModel) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequ
 	}
 }
 
+func (*blockingModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // newBlockedTurn starts a turn and returns once the model call is
 // parked inside it. The returned func releases the model and waits for
 // the turn to unwind.

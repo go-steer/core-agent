@@ -58,6 +58,8 @@ func (m *scriptedA2AModel) GenerateContent(ctx context.Context, req *adkmodel.LL
 	return m.fn(ctx, req, stream)
 }
 
+func (*scriptedA2AModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestBuildA2AOptions(t *testing.T) {
 	t.Parallel()
 

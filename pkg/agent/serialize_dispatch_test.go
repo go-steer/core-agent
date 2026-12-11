@@ -61,6 +61,8 @@ func (f *fanoutLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _
 	}
 }
 
+func (*fanoutLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestDispatch_SerializesMutatingKeepsReadOnlyConcurrent is the #460
 // contract test, driven through real ADK dispatch. One response fans
 // out two mutating stubs (unlisted names — proving the fail-safe

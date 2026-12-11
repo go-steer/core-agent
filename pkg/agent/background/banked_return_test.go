@@ -63,6 +63,8 @@ func (l *returnThenFailLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRe
 	}
 }
 
+func (*returnThenFailLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestAwaitResult_BankedReturnSurvivesALaterFailure is #1002: a subagent
 // that returned a result and was acked has banked a real deliverable,
 // and a failure after that must not discard it.
@@ -133,6 +135,10 @@ func (*failsWithNothingBankedLLM) GenerateContent(_ context.Context, _ *adkmodel
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		yield(nil, errors.New(lateErr))
 	}
+}
+
+func (*failsWithNothingBankedLLM) Capabilities() adkmodel.Capabilities {
+	return adkmodel.Capabilities{}
 }
 
 // TestAwaitResult_FailureWithNothingBankedIsUnchanged is the other half

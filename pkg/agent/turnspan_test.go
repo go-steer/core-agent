@@ -138,17 +138,43 @@ func TestRun_TurnSpanParentsADKInvokeAgent(t *testing.T) {
 	if turn == nil {
 		t.Fatalf("no %q span recorded; got %v", turnSpanName, spanNames(spans))
 	}
+	if turn.Parent().IsValid() {
+		t.Errorf("%s parent = %s, want invalid (the turn must own the trace root)", turnSpanName, turn.Parent().SpanID())
+	}
 	invoke := findSpanPrefix(spans, "invoke_agent ")
 	if invoke == nil {
 		t.Fatalf("no ADK invoke_agent span recorded; got %v", spanNames(spans))
 	}
-	if invoke.Parent().SpanID() != turn.SpanContext().SpanID() {
-		t.Errorf("invoke_agent parent = %s, want the %s span %s (the turn must own the trace root, not ADK)",
-			invoke.Parent().SpanID(), turnSpanName, turn.SpanContext().SpanID())
-	}
 	if invoke.SpanContext().TraceID() != turn.SpanContext().TraceID() {
 		t.Errorf("invoke_agent trace = %s, turn trace = %s; want the same trace",
 			invoke.SpanContext().TraceID(), turn.SpanContext().TraceID())
+	}
+	// ADK v2.9.0+ opens an intermediate runner invocation span between
+	// agent.turn and invoke_agent, so walk the ancestor chain across all
+	// ended spans on this trace rather than assuming a single hop.
+	byID := make(map[trace.SpanID]sdktrace.ReadOnlySpan)
+	for _, s := range rec.Ended() {
+		if s.SpanContext().TraceID() == turn.SpanContext().TraceID() {
+			byID[s.SpanContext().SpanID()] = s
+		}
+	}
+	cur := invoke
+	var reachedTurn bool
+	for steps := 0; steps < len(byID); steps++ {
+		pid := cur.Parent().SpanID()
+		if pid == turn.SpanContext().SpanID() {
+			reachedTurn = true
+			break
+		}
+		parent, ok := byID[pid]
+		if !ok {
+			break
+		}
+		cur = parent
+	}
+	if !reachedTurn {
+		t.Errorf("invoke_agent parent chain (immediate parent %s) does not descend from %s span %s (the turn must own the trace root, not ADK)",
+			invoke.Parent().SpanID(), turnSpanName, turn.SpanContext().SpanID())
 	}
 }
 

@@ -126,6 +126,8 @@ func (l *gatedLoopLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMReque
 	}
 }
 
+func (*gatedLoopLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // refusalStormRig builds an agent whose only tool is gated, behind a
 // prompter that denies everything.
 //

@@ -33,14 +33,14 @@ import (
 //
 // In Python that had to be a monkeypatch because the retry point sat
 // inside the vendored SDK's HTTP client. ADK's model.LLM is a
-// two-method interface, so the same policy is an ordinary decorator
+// three-method interface, so the same policy is an ordinary decorator
 // here — no vendored internals touched, and the wrapped model is a
 // plain adkmodel.LLM that agent.New accepts like any other.
 //
 // The decorator is deliberately transparent: it forwards Name() and
-// adds no methods of its own, so nothing downstream that type-asserts
-// the model for extra capabilities loses them beyond what the ADK
-// interface already exposes.
+// Capabilities() and adds no methods of its own, so nothing downstream
+// that type-asserts the model for extra capabilities loses them beyond
+// what the ADK interface already exposes.
 
 const (
 	defaultRetryAttempts   = 10
@@ -109,6 +109,9 @@ func withRetryNotify(f func(attempt int, err error)) retryOption {
 
 // Name reports the wrapped model's name unchanged.
 func (r *retryLLM) Name() string { return r.inner.Name() }
+
+// Capabilities forwards the wrapped model's capabilities unchanged.
+func (r *retryLLM) Capabilities() adkmodel.Capabilities { return r.inner.Capabilities() }
 
 // GenerateContent forwards to the wrapped model, retrying the whole
 // call on transient failures.

@@ -40,6 +40,8 @@ func (s *stubLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ b
 	}
 }
 
+func (*stubLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestJudge_GradeAndGradeText(t *testing.T) {
 	t.Parallel()
 

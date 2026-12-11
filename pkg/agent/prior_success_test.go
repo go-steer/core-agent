@@ -117,6 +117,8 @@ func (l *servedProbeLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMReq
 	})
 }
 
+func (*servedProbeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *servedProbeLLM) snapshot() (int, []probeCall) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

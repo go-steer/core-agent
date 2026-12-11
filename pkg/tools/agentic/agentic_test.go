@@ -66,6 +66,8 @@ func (l *stubLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ b
 	}
 }
 
+func (*stubLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func newTestAgent(t *testing.T) *agent.Agent {
 	t.Helper()
 	a, err := agent.New(&stubLLM{response: "ok"})
@@ -405,6 +407,8 @@ func (m *parentCallingAgenticLLM) GenerateContent(_ context.Context, req *adkmod
 	}
 }
 
+func (*parentCallingAgenticLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 type subtaskEchoLLM struct {
 	name string
 }
@@ -423,6 +427,8 @@ func (m *subtaskEchoLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReque
 		}, nil)
 	}
 }
+
+func (*subtaskEchoLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func newReadStubTool(t *testing.T) tool.Tool {
 	t.Helper()

@@ -51,14 +51,15 @@ All standard OpenTelemetry SDK env vars work — sampling (`OTEL_TRACES_SAMPLER`
 A typical tool call from a session produces this hierarchy:
 
 ```
-agent.turn                              (root — core-agent's own turn span)
-└── invoke_agent <agent>                (ADK's agent span, e.g. "invoke_agent core_agent")
-    ├── generate_content <model>        (planner LLM call)
-    └── mcp.tool_call                   {tool.name, tool.server, tool.call_id}
-        ├── mcp.http_call               (otelhttp on the MCP transport, HTTP servers only)
-        └── digest.process              {digest.strategy, digest.input_bytes, digest.output_bytes}
-              └── subagent.llm_call     (agentic strategy only)
-                    {model, input_tokens, output_tokens, savings.tokens_dropped}
+agent.turn                                  (root — core-agent's own turn span)
+└── invoke_workflow <agent>                 (ADK runner invocation span; "invocation" under legacy OTel schema)
+    └── invoke_agent <agent>                (ADK's agent span, e.g. "invoke_agent core_agent")
+        ├── generate_content <model>        (planner LLM call)
+        └── mcp.tool_call                   {tool.name, tool.server, tool.call_id}
+            ├── mcp.http_call               (otelhttp on the MCP transport, HTTP servers only)
+            └── digest.process              {digest.strategy, digest.input_bytes, digest.output_bytes}
+                  └── subagent.llm_call     (agentic strategy only)
+                        {model, input_tokens, output_tokens, savings.tokens_dropped}
 ```
 
 `agent.turn` is core-agent's own span around one turn of `Agent.Run`. It exists because ADK's `invoke_agent` inherits whatever parent is on the context it's handed — on the daemon's wake loop that context has no span, so before `agent.turn` every turn started a fresh, parentless trace with nothing tying it to whatever asked for it. Opening our own span on the per-turn context makes ADK's the child, gives the turn a stable name to query on, and provides somewhere to hang the inject links described under [distributed tracing](#distributed-tracing-across-binaries).
@@ -132,16 +133,17 @@ HTTP POST                                   (root — watcher's inject call, ser
 ── trace B (the turn) ─────────────────────────────────────────
 agent.turn                                  (root — core-agent's turn span)
 │     ↳ link → the "POST /sessions/{sid}/inject" span in trace A (one per drained inject)
-└── invoke_agent core_agent                 (ADK-emitted agent span)
-    ├── generate_content <model>            (ADK-emitted LLM call, e.g. "generate_content gemini-3.7-flash")
-    │   └── HTTP POST                       (otelhttp on the genai HTTP client → Vertex / Gemini)
-    ├── execute_tool <tool_name>            (per tool call, e.g. "execute_tool gke_get_k8s_resource")
-    ├── invoke_agent <subagent>             (a spawned subagent's turn, nested in-process)
-    ├── mcp.tool_call                       (our custom span wrapping the MCP round-trip)
-    │   ├── mcp.http_call                   (otelhttp on MCP HTTP transport)
-    │   └── digest.process                  (response digest / prune)
-    │         └── subagent.llm_call         (agentic wrap only — --mcp-agentic-wrap-llm=true)
-    └── tools/call <tool_name>              (MCP server's own instrumentation; may appear as a separate root)
+└── invoke_workflow core_agent              (ADK-emitted runner invocation span; "invocation" under legacy schema)
+    └── invoke_agent core_agent             (ADK-emitted agent span)
+        ├── generate_content <model>        (ADK-emitted LLM call, e.g. "generate_content gemini-3.7-flash")
+        │   └── HTTP POST                   (otelhttp on the genai HTTP client → Vertex / Gemini)
+        ├── execute_tool <tool_name>        (per tool call, e.g. "execute_tool gke_get_k8s_resource")
+        ├── invoke_agent <subagent>         (a spawned subagent's turn, nested in-process)
+        ├── mcp.tool_call                   (our custom span wrapping the MCP round-trip)
+        │   ├── mcp.http_call               (otelhttp on MCP HTTP transport)
+        │   └── digest.process              (response digest / prune)
+        │         └── subagent.llm_call     (agentic wrap only — --mcp-agentic-wrap-llm=true)
+        └── tools/call <tool_name>          (MCP server's own instrumentation; may appear as a separate root)
 
 ── trace C (session creation, if the watcher created one) ─────
 HTTP POST → POST /sessions                  (watcher creating the session, same two-span shape as A)

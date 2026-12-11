@@ -494,6 +494,8 @@ func (l *declRecordingLLM) GenerateContent(_ context.Context, req *adkmodel.LLMR
 	}
 }
 
+func (*declRecordingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *declRecordingLLM) snapshot() ([]string, string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -727,6 +729,8 @@ func (l *sysPromptRecordingLLM) GenerateContent(_ context.Context, req *adkmodel
 		}, nil)
 	}
 }
+
+func (*sysPromptRecordingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestSpawnTemplate_OmitsRouterAndDefaultDescriptionFromChildPrompt verifies
 // #1607 on the async spawn_agent door: router-facing template Description stays

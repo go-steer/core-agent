@@ -79,6 +79,8 @@ func (m *scriptedTaskModel) GenerateContent(_ context.Context, req *adkmodel.LLM
 	}
 }
 
+func (*scriptedTaskModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func finishTaskParams(req *adkmodel.LLMRequest) *genai.Schema {
 	if req == nil || req.Config == nil {
 		return nil
@@ -151,6 +153,8 @@ func (m *parentDelegatingModel) GenerateContent(_ context.Context, req *adkmodel
 		}, nil)
 	}
 }
+
+func (*parentDelegatingModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func runParentWithSubagent(t *testing.T, sub *agent.Agent) []map[string]any {
 	t.Helper()
@@ -228,6 +232,8 @@ func (m *replyModel) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, 
 		}, nil)
 	}
 }
+
+func (*replyModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func TestNewSubagentTool_SingleTurnModeEnforcesOutputSchema(t *testing.T) {
 	t.Run("a violating reply is refused", func(t *testing.T) {
@@ -333,6 +339,8 @@ func (m *declCaptureModel) GenerateContent(_ context.Context, req *adkmodel.LLMR
 		}, nil)
 	}
 }
+
+func (*declCaptureModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func TestNewSubagentTool_ModeUnsetIsChat(t *testing.T) {
 	subUnset, err := agent.New(&replyModel{name: "sub", reply: "hi"},

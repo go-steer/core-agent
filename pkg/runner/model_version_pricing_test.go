@@ -122,6 +122,8 @@ func (l wakeServedLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest
 	}
 }
 
+func (wakeServedLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestWakeLoop_PricesOnServedModelVersion(t *testing.T) {
 	t.Parallel()
 	const requested = "gemini-4-hydrogen"

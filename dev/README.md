@@ -33,6 +33,8 @@ dev/
 │   ├── verify-go-format   # gofmt -s + goimports check (read-only)
 │   ├── fix-go-format      # gofmt -s -w + goimports -w (auto-fix)
 │   ├── verify-mod-tidy    # `go mod tidy` clean check
+│   ├── verify-licenses    # permissive-only go-licenses check across OS targets
+│   ├── save-licenses      # collect THIRD_PARTY_LICENSES notices for releases
 │   ├── verify-vuln        # govulncheck ./...
 │   ├── verify-go-toolchain # every named Go version agrees with go.mod
 │   ├── verify-ci-routing  # single-workflow CI routing and change classifier
@@ -77,6 +79,7 @@ dev/
         ├── verify-docs-lint
         ├── evals
         ├── examples-smoke
+        ├── verify-licenses
         └── verify-vuln
 ```
 
@@ -283,7 +286,7 @@ checks are spread across them by how long they take, not by the job's name
 | `test` | build, guards, unit tests, evals, examples smoke, terraform, release notes |
 | `lint` | gofmt, golangci-lint, `go vet` |
 | `go mod tidy is clean` | `go mod tidy`, the offline GKE drill |
-| `govulncheck` | govulncheck, apidiff |
+| `govulncheck` | govulncheck, licenses, apidiff |
 
 The other four required checks come from their own workflows and run on every
 PR.
@@ -375,6 +378,7 @@ the older SPDX-shorthand variant) to the current canonical form.
 | Tool          | Version    | Source                                                     |
 |---------------|------------|------------------------------------------------------------|
 | golangci-lint | v2.12.1    | `dev/tools/lint-go` (`GOLANGCI_LINT_VERSION` env var)      |
+| go-licenses   | v2.0.1     | `dev/tools/verify-licenses`, `dev/tools/save-licenses`, `Dockerfile` |
 | apidiff       | v0.0.0-20260112195511-716be5621a96 | `dev/tools/verify-apidiff` (`APIDIFF_VERSION` env var) |
 | goimports     | latest     | `dev/tools/fix-go-format`, `dev/tools/verify-go-format`    |
 | govulncheck   | latest     | `dev/tools/verify-vuln`                                    |

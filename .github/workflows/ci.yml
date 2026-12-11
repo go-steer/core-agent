@@ -57,7 +57,7 @@ permissions:
 #                         terraform, release notes
 #   lint                  gofmt, golangci-lint, go vet
 #   go mod tidy is clean  go mod tidy, the offline GKE drill
-#   govulncheck           govulncheck, apidiff
+#   govulncheck           govulncheck, licenses, apidiff
 #
 # A check is placed by where there is time for it, not by the lane's
 # name: every lane is a required check, so a step gates the merge
@@ -271,6 +271,12 @@ jobs:
       - name: Vuln scan
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-vuln
+      # Permissive-only OSS dependency license gate (#1667). Rides the
+      # govulncheck lane so it enforces on every Go PR without adding a new
+      # branch-protection context or lengthening the test lane.
+      - name: License check
+        if: steps.classify.outputs.go_required != 'false'
+        run: dev/ci/presubmits/verify-licenses
       # Promised packages in dev/api-surface.txt remain SemVer-compatible
       # with the latest release tag (#1368, #1398). Also runs when
       # CHANGELOG.md or changelog.d/*.breaking.md changes on non-Go PRs so

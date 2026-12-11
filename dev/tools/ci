@@ -66,6 +66,7 @@ STEPS=(
   "gke-drill         dev/tools/verify-gke-drill"
   "terraform         dev/tools/verify-terraform"
   "release-notes     dev/tools/verify-release-notes"
+  "licenses          dev/tools/verify-licenses"
   "vuln              dev/tools/verify-vuln"
 )
 

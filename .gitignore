@@ -22,6 +22,9 @@ profile.cov
 
 # GoReleaser output (`goreleaser release --snapshot --clean`).
 /dist/
+# Third-party dependency notices collected by dev/tools/save-licenses for
+# GoReleaser archives (#1667).
+/THIRD_PARTY_LICENSES/
 
 # Release notes composed by .github/workflows/release.yml's
 # "Compose release notes" step from the matching CHANGELOG.md

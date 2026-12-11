@@ -27,7 +27,8 @@
 #   verify-go-toolchain --print      # emit the version (e.g. 1.26.6)
 #   verify-go-toolchain --running    # the go on PATH IS that toolchain
 #   verify-go-toolchain --binary P   # a built binary carries that toolchain,
-#                                    # and has no reachable stdlib advisories
+#                                    # and its package in this checkout has
+#                                    # no reachable stdlib advisories
 #   verify-go-toolchain --self-test  # resolve_toolchain, metadata parsing,
 #                                    # and stdlib finding filter on fixtures
 
@@ -64,7 +65,9 @@ Usage: dev/tools/verify-go-toolchain [--print | --running | --binary <path>]
   --print           print the toolchain version (e.g. 1.26.6)
   --running         verify the go command on PATH reports that toolchain
   --binary <path>   verify a built binary was compiled with that
-                    toolchain and has no reachable stdlib advisories
+                    toolchain and replay its recorded package and build
+                    settings against this checkout for reachable stdlib
+                    advisories
   --self-test       exercise resolve_toolchain, binary metadata parsing,
                     and stdlib finding filtering against fixtures
 EOF
@@ -479,7 +482,7 @@ verify_binary() {
   # record main package, module, and build settings (-tags, GOOS, GOARCH,
   # CGO_ENABLED, GOEXPERIMENT).
   local meta actual actual_exp
-  if ! meta=$(go version -m -- "$binary"); then
+  if ! meta=$(GOFLAGS= go version -m -- "$binary"); then
     echo "verify-go-toolchain: failed to inspect binary metadata: ${binary}" >&2
     return 1
   fi
@@ -501,7 +504,7 @@ EOF
   fi
 
   local self_mod bin_mod bin_path rel_pkg
-  self_mod=$(GOWORK=off go list -m)
+  self_mod=$(GOFLAGS= GOWORK=off go list -m)
   bin_mod=$(binary_meta_field "$meta" mod)
   bin_path=$(binary_meta_field "$meta" path)
   if [[ "$bin_mod" != "$self_mod" ]]; then
@@ -516,6 +519,28 @@ govulncheck can check symbol-level stdlib reachability for its exact
 package and build settings.
 EOF
     return 1
+  fi
+  # When the binary carries VCS build info and we are in a standalone git
+  # checkout (`-d .git`), verify the recorded commit matches HEAD so an
+  # artifact built from a different commit is not judged against current
+  # source. Linked worktrees (`-f .git`) are skipped because Go 1.26 stamps
+  # the parent repository's HEAD instead of the worktree's; builder images
+  # without git (such as golang:alpine) omit vcs.revision altogether.
+  local bin_rev head_rev
+  bin_rev=$(binary_build_setting "$meta" vcs.revision)
+  if [[ -d .git && -n "$bin_rev" ]]; then
+    head_rev=$(git rev-parse --verify HEAD 2>/dev/null || true)
+    if [[ -n "$head_rev" && "$bin_rev" != "$head_rev" ]]; then
+      cat >&2 <<EOF
+verify-go-toolchain: ${binary} was built from a different commit than this checkout.
+
+  checkout HEAD:     ${head_rev}
+  binary revision:   ${bin_rev}
+
+Rebuild the binary from HEAD (or check out ${bin_rev}) before verifying it.
+EOF
+      return 1
+    fi
   fi
   if [[ "$bin_path" == "$self_mod" ]]; then
     rel_pkg="."

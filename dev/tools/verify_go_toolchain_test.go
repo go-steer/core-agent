@@ -35,6 +35,11 @@ func localGoVersion(t *testing.T) string {
 		t.Fatalf("go env GOVERSION: %v\n%s", err, out)
 	}
 	ver := strings.TrimPrefix(strings.TrimSpace(string(out)), "go")
+	if idx := strings.Index(ver, "-X:"); idx >= 0 {
+		ver = ver[:idx]
+	} else if idx := strings.Index(ver, " X:"); idx >= 0 {
+		ver = ver[:idx]
+	}
 	if ver == "" {
 		t.Fatal("go env GOVERSION returned empty string")
 	}
@@ -149,7 +154,7 @@ func TestVerifyGoToolchainBinary(t *testing.T) {
 		env := fakeEnv(binDir, capFile, payFile,
 			"GOEXPERIMENT=jsonv2",
 			"GOVERSION=go1.0.0",
-			"GOFLAGS=-tags=poison",
+			"GOFLAGS=-json -tags=poison",
 			"GOWORK="+goWork,
 		)
 		out, stderr, err := runBash(t, repo, env, "dev/tools/verify-go-toolchain", "--binary", binPath)
@@ -339,6 +344,22 @@ func TestVerifyGoToolchainBinary_FailClosed(t *testing.T) {
 		}
 		if !strings.Contains(stderr, "built with the wrong Go") {
 			t.Errorf("stderr missing toolchain-mismatch diagnostic:\n%s", stderr)
+		}
+	})
+
+	t.Run("stale_commit_binary", func(t *testing.T) {
+		t.Parallel()
+		repo, binPath := setupVerifyBinaryRepo(t, goVer, nil)
+		writeFile(t, filepath.Join(repo, "README.md"), "later commit\n", 0o644)
+		runGit(t, repo, "add", "README.md")
+		runGit(t, repo, "commit", "-qm", "advance HEAD")
+
+		_, stderr, err := runBash(t, repo, nil, "dev/tools/verify-go-toolchain", "--binary", binPath)
+		if err == nil {
+			t.Fatal("expected binary built from an earlier commit to be rejected")
+		}
+		if !strings.Contains(stderr, "built from a different commit") {
+			t.Errorf("stderr missing commit-mismatch diagnostic:\n%s", stderr)
 		}
 	})
 

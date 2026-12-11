@@ -230,7 +230,7 @@ func restrictThread(abi int) error {
 	if abi >= landlockScopeSignalABI {
 		attr.Scoped = unix.LANDLOCK_SCOPE_SIGNAL
 	} else {
-		attr.Access_fs = unix.LANDLOCK_ACCESS_FS_REFER
+		attr.Handled_access_fs = unix.LANDLOCK_ACCESS_FS_REFER
 	}
 	// The struct's later fields are zero for an older ABI, which the
 	// kernel accepts at the larger size.
@@ -239,8 +239,8 @@ func restrictThread(abi int) error {
 		return fmt.Errorf("landlock_create_ruleset: %w", errno)
 	}
 	defer func() { _ = unix.Close(int(fd)) }()
-	if attr.Access_fs != 0 {
-		if err := allowEverywhere(int(fd), attr.Access_fs); err != nil {
+	if attr.Handled_access_fs != 0 {
+		if err := allowEverywhere(int(fd), attr.Handled_access_fs); err != nil {
 			return err
 		}
 	}

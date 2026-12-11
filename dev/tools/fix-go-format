@@ -23,7 +23,9 @@ cd "$(repo_root)"
 
 ensure_tool goimports golang.org/x/tools/cmd/goimports@latest
 
-# gofmt is part of the toolchain; goimports adds import grouping.
-# Both are idempotent.
-run_on_go_files gofmt -s -w
+# Resolve gofmt from the toolchain pinned by common.sh (bare `gofmt` on PATH
+# ignores GOTOOLCHAIN and can disagree across minor Go releases); goimports
+# adds import grouping. Both are idempotent.
+gofmt_bin="$(go env GOROOT)/bin/gofmt"
+run_on_go_files "$gofmt_bin" -s -w
 run_on_go_files goimports -w -local github.com/go-steer/core-agent

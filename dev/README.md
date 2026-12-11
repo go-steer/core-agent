@@ -29,7 +29,7 @@ dev/
 │   ├── vet                # go vet ./...
 │   ├── build              # go build ./...
 │   ├── test-unit          # go test -race -coverprofile
-│   ├── lint-go            # golangci-lint (auto-installs v2.12.1)
+│   ├── lint-go            # golangci-lint (auto-installs v2.16.0)
 │   ├── verify-go-format   # gofmt -s + goimports check (read-only)
 │   ├── fix-go-format      # gofmt -s -w + goimports -w (auto-fix)
 │   ├── verify-mod-tidy    # `go mod tidy` clean check
@@ -377,7 +377,7 @@ the older SPDX-shorthand variant) to the current canonical form.
 
 | Tool          | Version    | Source                                                     |
 |---------------|------------|------------------------------------------------------------|
-| golangci-lint | v2.12.1    | `dev/tools/lint-go` (`GOLANGCI_LINT_VERSION` env var)      |
+| golangci-lint | v2.16.0    | `dev/tools/lint-go` (`GOLANGCI_LINT_VERSION` env var)      |
 | go-licenses   | v2.0.1     | `dev/tools/verify-licenses`, `dev/tools/save-licenses`, `Dockerfile` |
 | apidiff       | v0.0.0-20260112195511-716be5621a96 | `dev/tools/verify-apidiff` (`APIDIFF_VERSION` env var) |
 | goimports     | latest     | `dev/tools/fix-go-format`, `dev/tools/verify-go-format`    |

@@ -122,8 +122,9 @@ linters:
     #   funlen lines (tree) 254   dev/uat/scheduled-monitor `run`
     #   funlen lines (pkg/) 229   pkg/agent/background/spawn.go `(*Manager).launch`
     #   funlen statements   142   pkg/config/config.go `(*Config).Validate`
-    #   gocognit            110   pkg/models/retry.go `(*RetryPolicy).Wrap` &
-    #                             internal/coretuiremote `(*Adapter).events`
+    #   gocognit            104   internal/coretuiremote `(*Adapter).events`
+    #                             (ratcheted 110 -> 104 in #1673 after extracting
+    #                             flushPending/flushGiveUp from `(*RetryPolicy).Wrap`)
     #
     # Separate `pkg/` vs `dev/` line ceilings (229 vs 254), the count of
     # `pkg/` functions over 150 lines (8), and the cap on `cmd/core-agent`'s
@@ -160,7 +161,7 @@ linters:
     gocognit:
       # Reports when complexity is strictly greater than this, so the
       # current worst function sits exactly at the line.
-      min-complexity: 110
+      min-complexity: 104
     gocritic:
       disabled-checks:
         # "ifElseChain" pushes us toward switch statements that aren't

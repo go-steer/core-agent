@@ -22,7 +22,7 @@ cd "$(repo_root)"
 
 # Pin the version that the project currently targets. Bump deliberately —
 # new linter versions can surface findings that block CI.
-GOLANGCI_LINT_VERSION="v2.12.1"
+GOLANGCI_LINT_VERSION="v2.16.0"
 ensure_tool golangci-lint "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}"
 
 exec golangci-lint run \

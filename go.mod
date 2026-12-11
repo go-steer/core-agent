@@ -2,7 +2,7 @@ module github.com/go-steer/core-agent/v3
 
 go 1.26.10
 
-toolchain go1.26.12
+toolchain go1.27.5
 
 require (
 	charm.land/bubbletea/v2 v2.0.6

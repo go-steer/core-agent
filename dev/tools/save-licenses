@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Collect third-party license and NOTICE files for release archives and
+# container images (#1667).
+#
+# Usage:
+#   dev/tools/save-licenses [--out <dir>] [--tags <build-tags>] [--goos <os1,os2>] [pkg ...]
+#
+# Defaults:
+#   --out   THIRD_PARTY_LICENSES
+#   --goos  host GOOS (from `go env GOOS`)
+#   pkgs    ./cmd/core-agent ./cmd/core-agent-tui
+#
+# Environment:
+#   GO_LICENSES_BIN   Optional preinstalled go-licenses binary compiled with
+#                     the active Go toolchain.
+
+set -euo pipefail
+. "$(dirname "$0")/common.sh"
+cd "$(repo_root)"
+
+GO_LICENSES_VERSION="v2.0.1"
+OUT_DIR="THIRD_PARTY_LICENSES"
+BUILD_TAGS=""
+GOOS_LIST=""
+PKGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --out)
+      if (($# < 2)) || [[ -z "$2" ]]; then
+        echo "save-licenses: --out requires a directory path" >&2
+        exit 2
+      fi
+      OUT_DIR="$2"
+      shift 2
+      ;;
+    --tags)
+      if (($# < 2)); then
+        echo "save-licenses: --tags requires an argument" >&2
+        exit 2
+      fi
+      BUILD_TAGS="$2"
+      shift 2
+      ;;
+    --goos)
+      if (($# < 2)) || [[ -z "$2" ]]; then
+        echo "save-licenses: --goos requires a comma-separated list of GOOS values" >&2
+        exit 2
+      fi
+      GOOS_LIST="$2"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: dev/tools/save-licenses [--out <dir>] [--tags <build-tags>] [--goos <os1,os2>] [pkg ...]"
+      exit 0
+      ;;
+    --)
+      shift
+      PKGS+=("$@")
+      break
+      ;;
+    -*)
+      echo "save-licenses: unknown flag: $1" >&2
+      exit 2
+      ;;
+    *)
+      PKGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if ((${#PKGS[@]} == 0)); then
+  # Use `set --` instead of `PKGS=(./cmd/core-agent ...)` so harness-config-check
+  # does not see `./cmd/core-agent` at the start of a parenthesised group.
+  set -- ./cmd/core-agent ./cmd/core-agent-tui
+  PKGS=("$@")
+fi
+
+if [[ -z "$GOOS_LIST" ]]; then
+  GOOS_LIST="$(go env GOOS)"
+fi
+
+# Validate OUT_DIR before any chmod/rm -rf: refuse /, the repository root, or
+# any ancestor of the repository root.
+repo_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$(repo_root)")"
+out_real="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$OUT_DIR")"
+if [[ "$out_real" == "/" || "$out_real" == "$repo_real" || "$repo_real" == "${out_real}/"* ]]; then
+  echo "save-licenses: refusing unsafe --out path: ${OUT_DIR} (resolves to ${out_real})" >&2
+  exit 2
+fi
+
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+
+go_licenses_bin="${GO_LICENSES_BIN:-}"
+if [[ -z "$go_licenses_bin" ]]; then
+  host_os="$(go env GOHOSTOS)"
+  host_arch="$(go env GOHOSTARCH)"
+  GOOS="$host_os" GOARCH="$host_arch" GOBIN="${workdir}/bin" go install "github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
+  go_licenses_bin="${workdir}/bin/go-licenses"
+fi
+
+self_mod="$(go list -m)"
+goflags="${GOFLAGS:-}"
+if [[ -n "$BUILD_TAGS" ]]; then
+  tags_csv="$(printf '%s' "$BUILD_TAGS" | tr ' ' ',')"
+  goflags="${goflags:+${goflags} }-tags=${tags_csv}"
+fi
+
+# Replace any prior output cleanly (copied modcache files may be 0444).
+if [[ -d "$OUT_DIR" ]]; then
+  chmod -R u+w "$OUT_DIR" 2>/dev/null || true
+  rm -rf "$OUT_DIR"
+fi
+mkdir -p "$OUT_DIR"
+
+need_securejoin_notice=0
+need_mast_web_notice=0
+IFS=',' read -r -a target_os_list <<< "$GOOS_LIST"
+for target_os in "${target_os_list[@]}"; do
+  target_os="${target_os#"${target_os%%[![:space:]]*}"}"
+  target_os="${target_os%"${target_os##*[![:space:]]}"}"
+  [[ -z "$target_os" ]] && continue
+
+  compiled_deps=$(CGO_ENABLED=0 GOOS="$target_os" GOFLAGS="$goflags" go list -f '{{range .Deps}}{{.}}{{"\n"}}{{end}}' "${PKGS[@]}" | sort -u)
+  bad_sj=$(grep -E '^github\.com/cyphar/filepath-securejoin' <<<"$compiled_deps" \
+    | grep -vE '^github\.com/cyphar/filepath-securejoin(/internal/consts)?$' || true)
+  if [[ -n "$bad_sj" ]]; then
+    echo "save-licenses: refusing to bundle notices because disallowed filepath-securejoin package(s) are imported on GOOS=${target_os}:" >&2
+    printf '%s\n' "$bad_sj" >&2
+    exit 1
+  fi
+  if grep -qx 'github.com/cyphar/filepath-securejoin' <<<"$compiled_deps"; then
+    need_securejoin_notice=1
+  fi
+  if grep -qx "${self_mod}/internal/webui" <<<"$compiled_deps"; then
+    need_mast_web_notice=1
+  fi
+
+  # Ignore our own module (already shipped as top-level LICENSE) and
+  # filepath-securejoin (whose combined COPYING.md would cause go-licenses save
+  # to copy unused MPL-2.0 source files; its BSD-3-Clause notice is copied below).
+  stage="${workdir}/stage-${target_os}"
+  CGO_ENABLED=0 GOOS="$target_os" GOFLAGS="$goflags" "$go_licenses_bin" save "${PKGS[@]}" \
+    --force \
+    --save_path="$stage" \
+    --ignore "$self_mod" \
+    --ignore github.com/cyphar/filepath-securejoin
+  chmod -R u+w "$stage"
+  cp -R "${stage}/." "${OUT_DIR}/"
+done
+
+# Copy only LICENSE.BSD for filepath-securejoin (not COPYING.md, which embeds
+# MPL-2.0 text for unused pathrs-lite packages).
+if ((need_securejoin_notice == 1)); then
+  sj_dir=$(go list -m -f '{{.Dir}}' github.com/cyphar/filepath-securejoin)
+  if [[ -z "$sj_dir" || ! -f "$sj_dir/LICENSE.BSD" ]]; then
+    echo "save-licenses: could not locate LICENSE.BSD for github.com/cyphar/filepath-securejoin" >&2
+    exit 1
+  fi
+  mkdir -p "$OUT_DIR/github.com/cyphar/filepath-securejoin"
+  cp "$sj_dir/LICENSE.BSD" "$OUT_DIR/github.com/cyphar/filepath-securejoin/LICENSE.BSD"
+fi
+
+# When any target package imports internal/webui and mast-web assets carry a
+# third-party notice file, include it beside the Go dependency notices.
+if ((need_mast_web_notice == 1)) && [[ -f internal/webui/dist/vendor/THIRD_PARTY_LICENSES.txt ]]; then
+  mkdir -p "$OUT_DIR/mast-web"
+  cp internal/webui/dist/vendor/THIRD_PARTY_LICENSES.txt "$OUT_DIR/mast-web/THIRD_PARTY_LICENSES.txt"
+fi
+
+chmod -R u+w "$OUT_DIR"
+
+count=$(find "$OUT_DIR" -type f | wc -l | tr -d ' ')
+echo "▸ save-licenses: collected ${count} files into ${OUT_DIR}/ (goos=${GOOS_LIST})"

@@ -30,7 +30,9 @@ name: Release images
 # Fulcio short-lived cert), as Sigstore bundles attached to the image
 # digest as OCI referrers — the same place the SLSA provenance from
 # `attest-build-provenance` lives, so `cosign verify` (v3) reports
-# both the signature and the provenance attestation. Verify with:
+# both the signature and the provenance attestation. BuildKit also
+# attaches an SPDX SBOM attestation (`sbom: true`) to the image index
+# (#1667). Verify with:
 #
 #   cosign verify ghcr.io/go-steer/core-agent:X.Y.Z \
 #     --certificate-identity-regexp '^https://github.com/go-steer/core-agent' \
@@ -267,6 +269,16 @@ jobs:
             exit 1
           fi
           dev/tools/verify-go-toolchain --binary "$BINARY"
+          # Verify bundled Apache-2.0 LICENSE and third-party dependency
+          # notices made it into the distroless image filesystem (#1667).
+          LICENSE_FILE=$(find "${RUNNER_TEMP}/toolchain-scan" -type f \
+                              -path '*/usr/share/doc/core-agent/LICENSE' | sed -n '1p')
+          NOTICE_COUNT=$(find "${RUNNER_TEMP}/toolchain-scan" -type f \
+                              -path '*/usr/share/doc/core-agent/THIRD_PARTY_LICENSES/*' | wc -l | tr -d ' ')
+          if [[ -z "$LICENSE_FILE" || "$NOTICE_COUNT" -eq 0 ]]; then
+            echo "::error::missing bundled LICENSE or THIRD_PARTY_LICENSES in exported image filesystem (notices=${NOTICE_COUNT})" >&2
+            exit 1
+          fi
 
       # Build + push multi-arch image. type=gha cache speeds up
       # iterative builds substantially — the Go module download +
@@ -280,6 +292,7 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           annotations: ${{ steps.meta.outputs.annotations }}

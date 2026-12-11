@@ -18,6 +18,7 @@ before:
   hooks:
     - go mod tidy
     - ./dev/tools/fetch-mast-web
+    - ./dev/tools/save-licenses --out THIRD_PARTY_LICENSES --goos linux,darwin ./cmd/core-agent ./cmd/core-agent-tui
 
 builds:
   - id: core-agent
@@ -61,6 +62,7 @@ archives:
       - LICENSE
       - README.md
       - CHANGELOG.md
+      - THIRD_PARTY_LICENSES/**/*
   - id: core-agent-tui
     ids: [core-agent-tui]
     name_template: 'core-agent-tui_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
@@ -68,6 +70,7 @@ archives:
     files:
       - LICENSE
       - README.md
+      - THIRD_PARTY_LICENSES/**/*
 
 checksum:
   name_template: 'checksums.txt'

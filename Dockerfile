@@ -44,6 +44,12 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 
+# Install go-licenses for the native $BUILDPLATFORM before GOOS/GOARCH switch
+# to the cross-compile target below, so collecting third-party notices works on
+# both linux/amd64 and linux/arm64 builds (#1667).
+ARG GO_LICENSES_VERSION=v2.0.1
+RUN go install "github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
+
 # Bring in the rest of the source.
 COPY . .
 
@@ -85,6 +91,43 @@ RUN go build \
     -o /out/binary \
     ./cmd/${VARIANT}
 
+# Collect third-party Go dependency licenses and NOTICE files for the exact
+# VARIANT + BUILD_TAGS + TARGETOS/TARGETARCH being shipped (#1667).
+# filepath-securejoin is handled explicitly because its combined COPYING.md
+# would cause go-licenses save to copy unused MPL-2.0 pathrs-lite sources; we
+# enforce an allowlist over that ignored prefix (root + internal/consts only)
+# and copy LICENSE.BSD directly (never COPYING.md).
+RUN set -eu; \
+    if [ -n "${BUILD_TAGS}" ]; then \
+      tags_csv="$(printf '%s' "${BUILD_TAGS}" | tr ' ' ',')"; \
+      export GOFLAGS="${GOFLAGS:+${GOFLAGS} }-tags=${tags_csv}"; \
+    fi; \
+    self_mod="$(go list -m)"; \
+    deps="$(go list -f '{{range .Deps}}{{.}}{{"\n"}}{{end}}' "./cmd/${VARIANT}" | sort -u)"; \
+    bad_sj="$(printf '%s\n' "$deps" | grep -E '^github\.com/cyphar/filepath-securejoin' | grep -vE '^github\.com/cyphar/filepath-securejoin(/internal/consts)?$' || true)"; \
+    if [ -n "$bad_sj" ]; then \
+      echo "error: disallowed filepath-securejoin package(s) imported by ./cmd/${VARIANT}: ${bad_sj}" >&2; \
+      exit 1; \
+    fi; \
+    go-licenses save "./cmd/${VARIANT}" \
+      --force \
+      --save_path=/out/THIRD_PARTY_LICENSES \
+      --ignore "${self_mod}" \
+      --ignore github.com/cyphar/filepath-securejoin; \
+    if printf '%s\n' "$deps" | grep -qx 'github.com/cyphar/filepath-securejoin'; then \
+      sj_dir="$(go list -m -f '{{.Dir}}' github.com/cyphar/filepath-securejoin)"; \
+      test -f "${sj_dir}/LICENSE.BSD"; \
+      mkdir -p /out/THIRD_PARTY_LICENSES/github.com/cyphar/filepath-securejoin; \
+      cp "${sj_dir}/LICENSE.BSD" /out/THIRD_PARTY_LICENSES/github.com/cyphar/filepath-securejoin/LICENSE.BSD; \
+    fi; \
+    if [ "${VARIANT}" = "core-agent" ] && [ -f internal/webui/dist/vendor/THIRD_PARTY_LICENSES.txt ]; then \
+      mkdir -p /out/THIRD_PARTY_LICENSES/mast-web; \
+      cp internal/webui/dist/vendor/THIRD_PARTY_LICENSES.txt /out/THIRD_PARTY_LICENSES/mast-web/THIRD_PARTY_LICENSES.txt; \
+    fi; \
+    cp /src/LICENSE /out/LICENSE; \
+    chmod 0644 /out/LICENSE; \
+    chmod -R a+rX /out/THIRD_PARTY_LICENSES
+
 # ---- Final stage ----
 # distroless/static-debian12 carries only the bits needed to run a
 # static Go binary (CA certs, /etc/passwd with the nonroot user,
@@ -104,6 +147,8 @@ LABEL org.opencontainers.image.source="https://github.com/go-steer/core-agent" \
       org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=builder /out/binary /usr/local/bin/binary
+COPY --from=builder /out/LICENSE /usr/share/doc/core-agent/LICENSE
+COPY --from=builder /out/THIRD_PARTY_LICENSES /usr/share/doc/core-agent/THIRD_PARTY_LICENSES
 
 WORKDIR /workspace
 

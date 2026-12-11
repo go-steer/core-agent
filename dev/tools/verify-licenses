@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Enforce permissive-only OSS dependency licenses across the module (#1667).
+#
+# Allowed SPDX identifiers: Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, ISC.
+# Checks linux, darwin, and windows dependency graphs (CGO_ENABLED=0) plus the
+# linux `-tags no_tui` slim build so OS-conditional and build-tagged modules
+# cannot bypass the gate.
+#
+# Mixed-license exception:
+#   github.com/cyphar/filepath-securejoin (pulled transitively via core-vcs ->
+#   go-git/go-billy/v5/osfs) carries a combined root COPYING.md declaring
+#   `BSD-3-Clause AND MPL-2.0`: its root package (join*.go, vfs.go, doc.go) and
+#   internal/consts/*.go are BSD-3-Clause, while all other subpackages default
+#   to MPL-2.0. go-licenses classifies the root COPYING.md as both BSD-3-Clause
+#   and MPL-2.0 and matches `--ignore` by raw string prefix, so we pass
+#   `--ignore github.com/cyphar/filepath-securejoin` and enforce a strict
+#   allowlist via `go list`: every compiled dep starting with that prefix must
+#   be either the root package or `internal/consts`.
+#
+# Modes:
+#   verify-licenses              # run --self-test, prefix allowlist, and go-licenses check
+#   verify-licenses --self-test  # fixture self-tests for the prefix allowlist guard
+
+set -euo pipefail
+. "$(dirname "$0")/common.sh"
+cd "$(repo_root)"
+
+GO_LICENSES_VERSION="v2.0.1"
+ALLOWED_LICENSES="Apache-2.0,MIT,BSD-2-Clause,BSD-3-Clause,ISC"
+SECUREJOIN_PREFIX='^github\.com/cyphar/filepath-securejoin'
+SECUREJOIN_ALLOWED='^github\.com/cyphar/filepath-securejoin(/internal/consts)?$'
+
+check_securejoin_deps() {
+  local bad
+  bad=$(grep -E "$SECUREJOIN_PREFIX" | grep -vE "$SECUREJOIN_ALLOWED" || true)
+  if [[ -n "$bad" ]]; then
+    echo "verify-licenses: disallowed package(s) under ignored prefix github.com/cyphar/filepath-securejoin:" >&2
+    printf '%s\n' "$bad" >&2
+    echo "  Only root and internal/consts are verified BSD-3-Clause; all other subpackages default to MPL-2.0." >&2
+    return 1
+  fi
+}
+
+self_test() {
+  local allowed_input bad_case
+  allowed_input=$(printf '%s\n' \
+    "github.com/cyphar/filepath-securejoin" \
+    "github.com/cyphar/filepath-securejoin/internal/consts" \
+    "github.com/go-git/go-billy/v5/osfs")
+  if ! check_securejoin_deps <<<"$allowed_input" 2>/dev/null; then
+    echo "verify-licenses: self-test rejected valid BSD-3-Clause filepath-securejoin packages" >&2
+    return 1
+  fi
+
+  for bad_case in \
+    "github.com/cyphar/filepath-securejoin/pathrs-lite" \
+    "github.com/cyphar/filepath-securejoin/pathrs-lite/procfs" \
+    "github.com/cyphar/filepath-securejoin/internal/testutils" \
+    "github.com/cyphar/filepath-securejoin-other"; do
+    if check_securejoin_deps <<<"$bad_case" 2>/dev/null; then
+      echo "verify-licenses: self-test missed disallowed package: ${bad_case}" >&2
+      return 1
+    fi
+  done
+}
+
+if [[ "${1:-}" == "--self-test" ]]; then
+  self_test
+  echo "verify-licenses: self-test passed"
+  exit 0
+fi
+
+self_test
+
+# Build go-licenses once for the host platform with the pinned GOTOOLCHAIN so
+# cross-OS checks (GOOS=darwin, GOOS=windows) invoke a native binary matching
+# the toolchain's GOROOT even if ambient GOOS/GOARCH are set in the caller.
+tmpbin="$(mktemp -d)"
+trap 'rm -rf "$tmpbin"' EXIT
+host_os="$(go env GOHOSTOS)"
+host_arch="$(go env GOHOSTARCH)"
+GOOS="$host_os" GOARCH="$host_arch" GOBIN="$tmpbin" go install "github.com/google/go-licenses/v2@${GO_LICENSES_VERSION}"
+GO_LICENSES_BIN="${tmpbin}/go-licenses"
+
+run_check() {
+  local target_os="$1"
+  local tags="$2"
+  local goflags="${GOFLAGS:-}"
+
+  if [[ -n "$tags" ]]; then
+    local tags_csv
+    tags_csv="$(printf '%s' "$tags" | tr ' ' ',')"
+    goflags="${goflags:+${goflags} }-tags=${tags_csv}"
+  fi
+
+  local compiled_deps
+  compiled_deps=$(CGO_ENABLED=0 GOOS="$target_os" GOFLAGS="$goflags" go list -f '{{range .Deps}}{{.}}{{"\n"}}{{end}}' ./... | sort -u)
+  check_securejoin_deps <<<"$compiled_deps"
+
+  CGO_ENABLED=0 GOOS="$target_os" GOFLAGS="$goflags" "$GO_LICENSES_BIN" check ./... \
+    --allowed_licenses="$ALLOWED_LICENSES" \
+    --ignore github.com/cyphar/filepath-securejoin
+}
+
+for target_os in linux darwin windows; do
+  run_check "$target_os" ""
+done
+run_check linux "no_tui"

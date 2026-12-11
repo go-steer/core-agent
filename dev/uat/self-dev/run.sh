@@ -1691,6 +1691,8 @@ type selfDevOracleLLM struct{ calls atomic.Int32 }
 
 func (*selfDevOracleLLM) Name() string { return "selfdev-oracle" }
 
+func (*selfDevOracleLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *selfDevOracleLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		if l.calls.Add(1) == 1 {

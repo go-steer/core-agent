@@ -144,6 +144,8 @@ type llm struct {
 
 func (l *llm) Name() string { return l.modelID }
 
+func (l *llm) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *llm) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
     return func(yield func(*adkmodel.LLMResponse, error) bool) {
         // Translate req to your backend's request shape.

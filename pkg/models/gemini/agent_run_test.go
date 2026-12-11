@@ -169,4 +169,30 @@ func TestAgentRun_GeminiAPI_StripsADKAgentNameLabel(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("vertex-ai/sanitizes-uppercase-and-64-char-name", func(t *testing.T) {
+		t.Parallel()
+		f, _ := newFakeGenerateWithSSE(t)
+		p := testVertex(t, f)
+		m, err := p.Model(context.Background(), "gemini-3.5-flash")
+		if err != nil {
+			t.Fatalf("Model: %v", err)
+		}
+		longUpperName := "SRE_Investigator_" + strings.Repeat("A", 47) // 64 chars (max allowed by pkg/config)
+		a, err := agent.New(m, agent.WithName(longUpperName), agent.WithStreaming(adkagent.StreamingModeNone))
+		if err != nil {
+			t.Fatalf("agent.New: %v", err)
+		}
+		for _, err := range a.Run(context.Background(), "hi") {
+			if err != nil {
+				t.Fatalf("Agent.Run: %v", err)
+			}
+		}
+		labels, _ := f.last(t)["labels"].(map[string]any)
+		want := "sre_investigator_" + strings.Repeat("a", 46) // lowercased and truncated to 63 bytes
+		if got := labels[adkmodel.AgentNameLabel]; got != want {
+			t.Errorf("Vertex AI sanitized labels[%q] = %q (len %d), want %q (len %d)",
+				adkmodel.AgentNameLabel, got, len(fmt.Sprint(got)), want, len(want))
+		}
+	})
 }

@@ -1974,14 +1974,25 @@ GO
     local rc=0
     rig_worktree "$2" "$1" || { echo checkout; return; }
     cp "${ORACLE_SRC}" "$2/${ORACLE_PKG}/${ORACLE_FILE}" || { drop_worktree "$2"; echo checkout; return; }
-    # The oracles are written against this checkout's ADK, which is v2
-    # since #1291. A replay compiles the T1 oracle into its pinned base,
-    # which predates that move, so the import has to follow the tree it
-    # lands in: on a v1 tree it named a module the base does not require,
-    # and A15 read "setup failed" at both ends instead of fail/pass. The
-    # model API the T1 oracle uses has the same shape in both majors.
-    if ! grep -qE '^[[:space:]]*(require[[:space:]]+)?google\.golang\.org/adk/v2[[:space:]]' "$2/go.mod"; then
-      sed 's#"google.golang.org/adk/v2/#"google.golang.org/adk/#' "${ORACLE_SRC}" >"$2/${ORACLE_PKG}/${ORACLE_FILE}" ||
+    # The oracles are written against this checkout's ADK (v2.9.0+, where
+    # model.LLM requires Capabilities()). A replay compiles the T1 oracle into
+    # its pinned base, which may predate #1291 (ADK v1) or ADK v2.9.0: rewrite
+    # the import path on v1 trees and strip Capabilities() whenever the target
+    # tree's go.mod predates ADK v2.9.0 (where adkmodel.Capabilities does not
+    # exist).
+    local adk_v2_ver
+    adk_v2_ver="$(awk '
+      $1 == "google.golang.org/adk/v2" { print $2; exit }
+      $1 == "require" && $2 == "google.golang.org/adk/v2" { print $3; exit }
+    ' "$2/go.mod")"
+    if [[ -z "${adk_v2_ver}" ]]; then
+      sed -e 's#"google.golang.org/adk/v2/#"google.golang.org/adk/#' \
+          -e '/^func (\*selfDevOracleLLM) Capabilities()/d' \
+          "${ORACLE_SRC}" >"$2/${ORACLE_PKG}/${ORACLE_FILE}" ||
+        { drop_worktree "$2"; echo checkout; return; }
+    elif [[ "${adk_v2_ver}" =~ ^v2\.[0-8]\. ]]; then
+      sed -e '/^func (\*selfDevOracleLLM) Capabilities()/d' \
+          "${ORACLE_SRC}" >"$2/${ORACLE_PKG}/${ORACLE_FILE}" ||
         { drop_worktree "$2"; echo checkout; return; }
     fi
     (cd "$2" && go test -count=1 -timeout 5m -run "^${ORACLE_TEST}\$" "./${ORACLE_PKG}") >"$3" 2>&1 || rc=$?

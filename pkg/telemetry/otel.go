@@ -47,6 +47,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
 	"go.opentelemetry.io/otel/propagation"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	adktelemetry "google.golang.org/adk/v2/telemetry"
 )
@@ -131,16 +132,13 @@ func Setup(ctx context.Context, mode string) (shutdown func(context.Context) err
 	// GCP project ID for the `gcp.project_id` resource attribute —
 	// Cloud Trace's OTLP-receiver ingress requires it, and rejects
 	// entire batches missing it with "InvalidArgument: Resource is
-	// missing required attribute gcp.project_id". ADK unconditionally
-	// stamps this attribute from cfg.gcpResourceProject even when
-	// empty (setup_otel.go:145), which overrides any value the OTel
-	// SDK parsed from OTEL_RESOURCE_ATTRIBUTES. Passing it via ADK's
-	// option is the only way to survive the merge order.
+	// missing required attribute gcp.project_id".
 	//
 	// GOOGLE_CLOUD_PROJECT is the standard env var Google client
 	// libraries already look for (Vertex uses it too); reading it
 	// here means operators who set it once for Vertex get gcp.project_id
-	// set for free. Empty → no option passed → same behavior as before.
+	// set for free. Empty → no option passed → ADK preserves whatever
+	// resource attributes OTEL_RESOURCE_ATTRIBUTES provides.
 	if gcpProject := os.Getenv("GOOGLE_CLOUD_PROJECT"); gcpProject != "" {
 		opts = append(opts, adktelemetry.WithGcpResourceProject(gcpProject))
 	}
@@ -174,10 +172,20 @@ func Setup(ctx context.Context, mode string) (shutdown func(context.Context) err
 		fmt.Fprintf(os.Stderr, "core-agent: telemetry: OTLP HTTP exporter (via ADK) → %s\n", endpoint)
 	}
 
+	// ADK v2.9.0+ auto-creates an OTLP PeriodicReader and MeterProvider
+	// whenever OTEL_EXPORTER_OTLP_ENDPOINT is set and no custom
+	// MeterProvider is passed. core-agent runs metrics as a separate
+	// opt-in pipeline (SetupMetrics in metrics.go), so hand ADK an inert
+	// reader-less MeterProvider to suppress implicit metric export and
+	// clear providers.MeterProvider before registering globals so Setup
+	// never clobbers SetupMetrics.
+	opts = append(opts, adktelemetry.WithMeterProvider(sdkmetric.NewMeterProvider()))
+
 	providers, err := adktelemetry.New(ctx, opts...)
 	if err != nil {
 		return noop, fmt.Errorf("telemetry: init: %w", err)
 	}
+	providers.MeterProvider = nil
 	providers.SetGlobalOtelProviders()
 	return providers.Shutdown, nil
 }

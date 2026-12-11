@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"strings"
 	"testing"
 
 	adkmodel "google.golang.org/adk/v2/model"
@@ -129,5 +130,69 @@ func TestAdapt_ForwardsCapabilities(t *testing.T) {
 	}
 	if got := wb.WithoutBuiltins().Capabilities(); got != want {
 		t.Errorf("WithoutBuiltins().Capabilities() = %+v, want %+v", got, want)
+	}
+}
+
+func TestSanitizeAgentNameLabel(t *testing.T) {
+	t.Parallel()
+
+	// Nil request, nil config, and empty label value are no-ops.
+	if sanitizeAgentNameLabel(nil) != nil {
+		t.Fatal("nil request should return nil")
+	}
+	emptyReq := &adkmodel.LLMRequest{
+		Config: &genai.GenerateContentConfig{
+			Labels: map[string]string{adkmodel.AgentNameLabel: ""},
+		},
+	}
+	if got := sanitizeAgentNameLabel(emptyReq); got != emptyReq {
+		t.Fatal("empty label triggered unnecessary copy")
+	}
+
+	// Already-valid lowercase value returns the exact original pointer (zero alloc).
+	validReq := &adkmodel.LLMRequest{
+		Config: &genai.GenerateContentConfig{
+			Labels: map[string]string{adkmodel.AgentNameLabel: "core_agent-1"},
+		},
+	}
+	if got := sanitizeAgentNameLabel(validReq); got != validReq {
+		t.Fatalf("valid label triggered unnecessary copy")
+	}
+
+	// Non-ASCII UTF-8 bytes map to ASCII '-' without splitting runes.
+	utf8Req := &adkmodel.LLMRequest{
+		Config: &genai.GenerateContentConfig{
+			Labels: map[string]string{adkmodel.AgentNameLabel: "Agent_é"},
+		},
+	}
+	if got := sanitizeAgentNameLabel(utf8Req).Config.Labels[adkmodel.AgentNameLabel]; got != "agent_--" {
+		t.Errorf("utf8 sanitized label = %q, want %q", got, "agent_--")
+	}
+
+	// Uppercase, invalid punctuation, and >63-byte values are normalized on a
+	// shallow copy without mutating the caller's request or sibling labels.
+	origLabels := map[string]string{
+		adkmodel.AgentNameLabel: "SRE_Investigator.v2_" + strings.Repeat("Z", 50),
+		"env":                   "Prod",
+	}
+	origReq := &adkmodel.LLMRequest{
+		Config: &genai.GenerateContentConfig{Labels: origLabels},
+	}
+	got := sanitizeAgentNameLabel(origReq)
+	if got == origReq || got.Config == origReq.Config {
+		t.Fatal("sanitized request aliased caller request or config")
+	}
+	want := "sre_investigator-v2_" + strings.Repeat("z", 43)
+	if len(want) != maxVertexLabelValueLen {
+		t.Fatalf("test bug: len(want) = %d, want %d", len(want), maxVertexLabelValueLen)
+	}
+	if got.Config.Labels[adkmodel.AgentNameLabel] != want {
+		t.Errorf("sanitized label = %q, want %q", got.Config.Labels[adkmodel.AgentNameLabel], want)
+	}
+	if got.Config.Labels["env"] != "Prod" {
+		t.Errorf("unrelated label mutated: got %q, want %q", got.Config.Labels["env"], "Prod")
+	}
+	if origReq.Config.Labels[adkmodel.AgentNameLabel] != "SRE_Investigator.v2_"+strings.Repeat("Z", 50) {
+		t.Errorf("caller's original Labels map was mutated: %v", origReq.Config.Labels)
 	}
 }

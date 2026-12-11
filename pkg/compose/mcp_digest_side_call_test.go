@@ -46,6 +46,8 @@ func (l *sideCallLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMReques
 	}
 }
 
+func (*sideCallLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // #1206. The digest subtask's events go to a session no capture holds,
 // and a failure is swallowed into the raw output, so a provider retry
 // inside it has no transcript surface: it must log as a side call. This

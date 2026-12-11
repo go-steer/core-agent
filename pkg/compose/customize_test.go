@@ -41,6 +41,8 @@ func (namedLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, bool) ite
 	}
 }
 
+func (namedLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func stubTool(t *testing.T, name string) tool.Tool {
 	t.Helper()
 	type empty struct{}

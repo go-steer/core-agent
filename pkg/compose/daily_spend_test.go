@@ -119,6 +119,8 @@ func (l *billedTestLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReques
 	}
 }
 
+func (*billedTestLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestDailySpendLedger_MultiSessionEnforcement(t *testing.T) {
 	// Not parallel: tests both durable SQLite SpendStore and in-memory fallback
 	// across three sessions created by BuildSessionFactory.

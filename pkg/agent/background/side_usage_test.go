@@ -73,6 +73,8 @@ func (l *namedUsageLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReques
 	}
 }
 
+func (*namedUsageLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestSpawn_BackgroundSubagentDoesNotClobberParentLastOrContextWindow pins
 // #1203 (including the 2026-10-03 A1 soak shape where a 791K-token background
 // subagent overwrote the parent's Last() and context gauge):
@@ -288,6 +290,8 @@ func (l *midTurnParentLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReq
 	}
 }
 
+func (*midTurnParentLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestSpawn_BackgroundSubagentMidTurnPreservesPendingEstimate exercises the
 // exact mid-turn interleaving from #1203: the parent receives a large tool
 // result (adding #975 pending bytes), a background subagent bills into the
@@ -418,6 +422,8 @@ func (l *gatedUsageLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReques
 		}
 	}
 }
+
+func (*gatedUsageLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 type gatedUsageProvider struct {
 	mu    sync.Mutex
@@ -616,3 +622,5 @@ func (l *toolCallingParentLLM) GenerateContent(_ context.Context, _ *adkmodel.LL
 		}, nil)
 	}
 }
+
+func (*toolCallingParentLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }

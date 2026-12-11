@@ -66,6 +66,8 @@ func (l *bgAuditCallerLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReq
 	}
 }
 
+func (*bgAuditCallerLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestSpawnAgent_EnqueueOrAppendSessionEventInFlightSQLiteTurn(t *testing.T) {
 	t.Parallel()
 	baseCtx := context.Background()

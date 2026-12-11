@@ -468,6 +468,8 @@ func (failingLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, bool) i
 	return func(yield func(*adkmodel.LLMResponse, error) bool) { yield(nil, errors.New("provider down")) }
 }
 
+func (failingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // session_start must not preload when a process picks up a session that
 // already has history.
 func TestWithMemory_SessionStartSkipsAResumedSession(t *testing.T) {

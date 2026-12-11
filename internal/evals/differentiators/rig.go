@@ -624,6 +624,8 @@ type scriptModel struct {
 
 func (m *scriptModel) Name() string { return rigModel }
 
+func (m *scriptModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *scriptModel) roleCalls(who role) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()

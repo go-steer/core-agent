@@ -16,8 +16,14 @@ package telemetry
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
 
 func TestSetup_None(t *testing.T) {
@@ -97,5 +103,47 @@ func TestSetup_EnvVarInvalidValueSurfacesSameError(t *testing.T) {
 	_, err := Setup(context.Background(), ModeNone)
 	if err == nil || !strings.Contains(err.Error(), "unknown mode") {
 		t.Fatalf("expected unknown-mode error for invalid env value, got %v", err)
+	}
+}
+
+// TestSetup_OTLP_DoesNotEnableMetricsOrClobberMeterProvider pins that
+// ADK v2.9.0+'s implicit OTLP MeterProvider does not activate when
+// OTEL_EXPORTER_OTLP_ENDPOINT is set for traces-only Setup, and never
+// replaces a global MeterProvider installed by SetupMetrics.
+//
+// Not t.Parallel: mutates process env + OTel global providers.
+func TestSetup_OTLP_DoesNotEnableMetricsOrClobberMeterProvider(t *testing.T) {
+	var metricsHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/v1/metrics") {
+			metricsHits.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	prevMP := otel.GetMeterProvider()
+	sentinel := sdkmetric.NewMeterProvider()
+	otel.SetMeterProvider(sentinel)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(prevMP)
+		_ = sentinel.Shutdown(context.Background())
+	})
+
+	t.Setenv(TracesExporterEnvVar, "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL)
+	shutdown, err := Setup(context.Background(), ModeOTLP)
+	if err != nil {
+		t.Fatalf("Setup(ModeOTLP): %v", err)
+	}
+
+	if got := otel.GetMeterProvider(); got != sentinel {
+		t.Fatalf("Setup(ModeOTLP) replaced global MeterProvider: got %T (%p), want sentinel %p", got, got, sentinel)
+	}
+	if err := shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	if got := metricsHits.Load(); got != 0 {
+		t.Errorf("Setup(ModeOTLP) sent %d /v1/metrics requests with metrics disabled, want 0", got)
 	}
 }

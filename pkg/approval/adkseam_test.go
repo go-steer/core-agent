@@ -90,6 +90,8 @@ func (m *scriptedModel) GenerateContent(_ context.Context, _ *model.LLMRequest, 
 	}
 }
 
+func (*scriptedModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 type scaleArgs struct {
 	Deployment string `json:"deployment"`
 	Replicas   int    `json:"replicas"`

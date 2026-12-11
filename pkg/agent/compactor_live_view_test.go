@@ -92,6 +92,8 @@ func (l *liveViewLLM) GenerateContent(_ context.Context, req *adkmodel.LLMReques
 	}
 }
 
+func (*liveViewLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func hasFunctionResponse(req *adkmodel.LLMRequest) bool {
 	for _, c := range req.Contents {
 		if c == nil {

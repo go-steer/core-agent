@@ -665,6 +665,8 @@ func (l usageEmittingLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequ
 	}
 }
 
+func (usageEmittingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestSpawn_RollsUsageIntoParentTracker is the wire-through for the
 // #222 follow-up: background subagent turns must land in the parent
 // agent's usage.Tracker so /usage + /stats reflect the actual session
@@ -772,6 +774,8 @@ func (l *stopRaceLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest,
 		}, nil)
 	}
 }
+
+func (*stopRaceLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestSpawn_StopDuringResolutionCancelsBeforeLoop is the #366 regression:
 // a Stop() arriving while Spawn is still resolving tools/scheduler/model
@@ -984,6 +988,8 @@ func (*panicLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bo
 		}, nil)
 	}
 }
+
+func (*panicLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestSpawn_SubagentPanicRecoversToFailedStatus (#1365): a panic inside
 // a background subagent goroutine must be caught by the per-subagent

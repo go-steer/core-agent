@@ -71,6 +71,8 @@ func (l *fnCallThenDoneLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRe
 	}
 }
 
+func (*fnCallThenDoneLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestMeterProvider_Accessor pins the accessor that subagent
 // construction sites read to inherit the parent's resolved provider:
 // it returns the WithMeterProvider value, and nil-degrades for

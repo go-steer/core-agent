@@ -17,6 +17,7 @@ package models
 import (
 	"context"
 	"iter"
+	"maps"
 
 	adkmodel "google.golang.org/adk/v2/model"
 
@@ -35,7 +36,7 @@ import (
 // and the gemini, vertex, anthropic and anthropic-vertex facades
 // (docs/model-support-design.md).
 //
-// Beyond core-models' adkv2 shim it does two things core-agent needs:
+// Beyond core-models' adkv2 shim it does three things core-agent needs:
 //
 //   - Copies the usage record's cache-write counts into the
 //     CustomMetadata sidecar keys pkg/usage reads
@@ -49,6 +50,10 @@ import (
 //     WithoutBuiltins() model.LLM method, the duck type RunSubtask looks
 //     for, so a subtask still drives the model with exactly its own
 //     tools.
+//   - Normalizes ADK v2.9.0's stamped req.Config.Labels["adk_agent_name"]
+//     to GCP/Vertex AI label-value constraints ([a-z0-9_-], <= 63 bytes)
+//     without mutating the caller's request, since core-agent allows
+//     uppercase and 64-character subagent names.
 func Adapt(m llm.LLM) adkmodel.LLM {
 	a := adapted{inner: adkv2.Wrap(m)}
 	if wb, ok := m.(interface{ WithoutBuiltins() llm.LLM }); ok {
@@ -63,7 +68,10 @@ type adapted struct {
 
 func (a adapted) Name() string { return a.inner.Name() }
 
+func (a adapted) Capabilities() adkmodel.Capabilities { return a.inner.Capabilities() }
+
 func (a adapted) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	req = sanitizeAgentNameLabel(req)
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		for resp, err := range a.inner.GenerateContent(ctx, req, stream) {
 			if resp != nil {
@@ -74,6 +82,68 @@ func (a adapted) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, 
 			}
 		}
 	}
+}
+
+const maxVertexLabelValueLen = 63
+
+// sanitizeAgentNameLabel normalizes ADK v2.9.0's stamped
+// req.Config.Labels["adk_agent_name"] value to GCP/Vertex AI label-value
+// constraints (lowercase [a-z0-9_-], at most 63 bytes) without mutating
+// the caller's request. core-agent accepts subagent names with uppercase
+// letters and up to 64 characters; ADK stamps them verbatim. Already-valid
+// values return req unchanged with zero allocations.
+func sanitizeAgentNameLabel(req *adkmodel.LLMRequest) *adkmodel.LLMRequest {
+	if req == nil || req.Config == nil || len(req.Config.Labels) == 0 {
+		return req
+	}
+	raw, ok := req.Config.Labels[adkmodel.AgentNameLabel]
+	if !ok {
+		return req
+	}
+	clean := sanitizeGCPLabelValue(raw)
+	if clean == raw {
+		return req
+	}
+	reqCopy := *req
+	cfgCopy := *req.Config
+	labels := maps.Clone(req.Config.Labels)
+	labels[adkmodel.AgentNameLabel] = clean
+	cfgCopy.Labels = labels
+	reqCopy.Config = &cfgCopy
+	return &reqCopy
+}
+
+func isGCPLabelByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+func sanitizeGCPLabelValue(s string) string {
+	valid := len(s) <= maxVertexLabelValueLen
+	if valid {
+		for i := range len(s) {
+			if !isGCPLabelByte(s[i]) {
+				valid = false
+				break
+			}
+		}
+	}
+	if valid {
+		return s
+	}
+	n := min(len(s), maxVertexLabelValueLen)
+	buf := make([]byte, n)
+	for i := range n {
+		c := s[i]
+		switch {
+		case isGCPLabelByte(c):
+			buf[i] = c
+		case c >= 'A' && c <= 'Z':
+			buf[i] = c + ('a' - 'A')
+		default:
+			buf[i] = '-'
+		}
+	}
+	return string(buf)
 }
 
 type adaptedWithBuiltins struct {

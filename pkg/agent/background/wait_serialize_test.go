@@ -102,6 +102,8 @@ func (l *barrierLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest
 	}
 }
 
+func (*barrierLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // dwellGauge measures peak concurrency across operations that dwell
 // long enough for any concurrent sibling to overlap.
 type dwellGauge struct {
@@ -157,6 +159,8 @@ func (l *dwellLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, 
 	}
 }
 
+func (*dwellLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // multiCallParentLLM emits all configured FunctionCalls in one model
 // response (so ADK fans them out on concurrent goroutines), records
 // every FunctionResponse it receives on the second turn, and then ends.
@@ -201,6 +205,8 @@ func (m *multiCallParentLLM) GenerateContent(_ context.Context, req *adkmodel.LL
 		}, nil)
 	}
 }
+
+func (*multiCallParentLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (m *multiCallParentLLM) functionResponses() []*genai.FunctionResponse {
 	m.mu.Lock()

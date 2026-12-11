@@ -70,6 +70,8 @@ func (m *scriptedSubRunLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRe
 	}
 }
 
+func (*scriptedSubRunLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func subRunCallResp(callID, toolName string, args map[string]any) *adkmodel.LLMResponse {
 	return &adkmodel.LLMResponse{
 		Content: &genai.Content{
@@ -874,4 +876,11 @@ func (c *countingSubRunLLM) Name() string { return c.inner.Name() }
 func (c *countingSubRunLLM) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	c.count.Add(1)
 	return c.inner.GenerateContent(ctx, req, stream)
+}
+
+func (c *countingSubRunLLM) Capabilities() adkmodel.Capabilities {
+	if c.inner != nil {
+		return c.inner.Capabilities()
+	}
+	return adkmodel.Capabilities{}
 }

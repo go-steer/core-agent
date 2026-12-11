@@ -87,6 +87,8 @@ func (f *fakeLLM) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest,
 	}
 }
 
+func (*fakeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (f *fakeLLM) n() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

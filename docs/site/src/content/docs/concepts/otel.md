@@ -51,14 +51,15 @@ All standard OpenTelemetry SDK env vars work — sampling (`OTEL_TRACES_SAMPLER`
 A typical tool call from a session produces this hierarchy:
 
 ```
-agent.turn                              (root — core-agent's own turn span)
-└── invoke_agent <agent>                (ADK's agent span, e.g. "invoke_agent core_agent")
-    ├── generate_content <model>        (planner LLM call)
-    └── mcp.tool_call                   {tool.name, tool.server, tool.call_id}
-        ├── mcp.http_call               (otelhttp on the MCP transport, HTTP servers only)
-        └── digest.process              {digest.strategy, digest.input_bytes, digest.output_bytes}
-              └── subagent.llm_call     (agentic strategy only)
-                    {model, input_tokens, output_tokens, savings.tokens_dropped}
+agent.turn                                  (root — core-agent's own turn span)
+└── invoke_workflow <agent>                 (ADK runner invocation span; "invocation" under legacy OTel schema)
+    └── invoke_agent <agent>                (ADK's agent span, e.g. "invoke_agent core_agent")
+        ├── generate_content <model>        (planner LLM call)
+        └── mcp.tool_call                   {tool.name, tool.server, tool.call_id}
+            ├── mcp.http_call               (otelhttp on the MCP transport, HTTP servers only)
+            └── digest.process              {digest.strategy, digest.input_bytes, digest.output_bytes}
+                  └── subagent.llm_call     (agentic strategy only)
+                        {model, input_tokens, output_tokens, savings.tokens_dropped}
 ```
 
 `agent.turn` is core-agent's own span around one turn of `Agent.Run`. It exists because ADK's `invoke_agent` inherits whatever parent is on the context it's handed — on the daemon's wake loop that context has no span, so before `agent.turn` every turn started a fresh, parentless trace with nothing tying it to whatever asked for it. Opening our own span on the per-turn context makes ADK's the child, gives the turn a stable name to query on, and provides somewhere to hang the inject links described under [distributed tracing](#distributed-tracing-across-binaries).
@@ -132,16 +133,17 @@ HTTP POST                                   (root — watcher's inject call, ser
 ── trace B (the turn) ─────────────────────────────────────────
 agent.turn                                  (root — core-agent's turn span)
 │     ↳ link → the "POST /sessions/{sid}/inject" span in trace A (one per drained inject)
-└── invoke_agent core_agent                 (ADK-emitted agent span)
-    ├── generate_content <model>            (ADK-emitted LLM call, e.g. "generate_content gemini-3.7-flash")
-    │   └── HTTP POST                       (otelhttp on the genai HTTP client → Vertex / Gemini)
-    ├── execute_tool <tool_name>            (per tool call, e.g. "execute_tool gke_get_k8s_resource")
-    ├── invoke_agent <subagent>             (a spawned subagent's turn, nested in-process)
-    ├── mcp.tool_call                       (our custom span wrapping the MCP round-trip)
-    │   ├── mcp.http_call                   (otelhttp on MCP HTTP transport)
-    │   └── digest.process                  (response digest / prune)
-    │         └── subagent.llm_call         (agentic wrap only — --mcp-agentic-wrap-llm=true)
-    └── tools/call <tool_name>              (MCP server's own instrumentation; may appear as a separate root)
+└── invoke_workflow core_agent              (ADK-emitted runner invocation span; "invocation" under legacy schema)
+    └── invoke_agent core_agent             (ADK-emitted agent span)
+        ├── generate_content <model>        (ADK-emitted LLM call, e.g. "generate_content gemini-3.7-flash")
+        │   └── HTTP POST                   (otelhttp on the genai HTTP client → Vertex / Gemini)
+        ├── execute_tool <tool_name>        (per tool call, e.g. "execute_tool gke_get_k8s_resource")
+        ├── invoke_agent <subagent>         (a spawned subagent's turn, nested in-process)
+        ├── mcp.tool_call                   (our custom span wrapping the MCP round-trip)
+        │   ├── mcp.http_call               (otelhttp on MCP HTTP transport)
+        │   └── digest.process              (response digest / prune)
+        │         └── subagent.llm_call     (agentic wrap only — --mcp-agentic-wrap-llm=true)
+        └── tools/call <tool_name>          (MCP server's own instrumentation; may appear as a separate root)
 
 ── trace C (session creation, if the watcher created one) ─────
 HTTP POST → POST /sessions                  (watcher creating the session, same two-span shape as A)
@@ -230,7 +232,7 @@ In Docker: `-e OTEL_TRACES_EXPORTER=otlp -e OTEL_EXPORTER_OTLP_ENDPOINT=http://.
 
 ## Pitfalls
 
-- **Cloud Trace requires `gcp.project_id` on every span's resource.** Without it, the managed collector's Cloud Trace exporter drops entire batches with `InvalidArgument: Resource is missing required attribute "gcp.project_id"`. Set `GOOGLE_CLOUD_PROJECT` in the daemon Pod's env (Vertex needs it anyway); `pkg/telemetry.Setup` reads it and passes to ADK via `WithGcpResourceProject`. Alternative: `OTEL_RESOURCE_ATTRIBUTES=gcp.project_id=<project>,...` — but note ADK's resource merge overrides it with `cfg.gcpResourceProject` (empty by default), so `GOOGLE_CLOUD_PROJECT` is the reliable path.
+- **Cloud Trace requires `gcp.project_id` on every span's resource.** Without it, the managed collector's Cloud Trace exporter drops entire batches with `InvalidArgument: Resource is missing required attribute "gcp.project_id"`. Set `GOOGLE_CLOUD_PROJECT` in the daemon Pod's env (Vertex needs it anyway); `pkg/telemetry.Setup` reads it and passes to ADK via `WithGcpResourceProject`. Alternative: `OTEL_RESOURCE_ATTRIBUTES=gcp.project_id=<project>,...`.
 - **Silent export failures.** OTel SDK's default diag + error handlers are noop — export failures (unreachable collector, TLS mismatch, wrong port, permission-denied) go nowhere. `pkg/telemetry.Setup` installs stderr handlers (`otel-diag ...` + `otel-export: ...` prefixes) — grep the daemon log after any "no spans in the backend" symptom.
 - **Set `OTEL_TRACES_EXPORTER` if config.json says `none`.** The env var is an override, not an additive setting. `otel.exporter: "none"` + `OTEL_TRACES_EXPORTER=otlp` → OTLP wins; but `OTEL_TRACES_EXPORTER=""` (empty) doesn't override.
 - **HTTP vs gRPC endpoint ports.** OTLP HTTP is `:4318`, gRPC is `:4317`. GKE Managed OTel exposes HTTP only. Mismatch shows as `dial tcp: connection refused` in daemon logs.
@@ -238,4 +240,4 @@ In Docker: `-e OTEL_TRACES_EXPORTER=otlp -e OTEL_EXPORTER_OTLP_ENDPOINT=http://.
 - **Sampling defaults to `AlwaysOn`.** In production, set `OTEL_TRACES_SAMPLER=parentbased_traceidratio` + `OTEL_TRACES_SAMPLER_ARG=0.05` (5%) to keep collector load manageable.
 - **`subagent.llm_call` requires the agentic wrap.** Without `--mcp-agentic-wrap-llm=true`, digest runs the structural pruner and no sub-agent span appears. This is a common cause of "cost dashboards look wrong" when the wrap is toggled off silently.
 - **Polling reads on the attach listener don't trace.** The remote TUI polls `/status`, `/usage`, `/tools`, `/agents`, `/context`, `/memory`, `/skills`, `/mcp`, `/pricing`, `/perms` every 1-2s for status-bar rendering. Those GETs are excluded from tracing (via `otelhttp.WithFilter` on the attach handler) so they don't flood Cloud Trace with noise. Writes, SSE streams, and admin ops (DELETE) still trace normally.
-- **Metrics are a separate pipeline with a separate switch.** `OTEL_TRACES_EXPORTER` turns on spans and nothing else; metrics need `otel.metrics.exporter` or `OTEL_METRICS_EXPORTER`. ADK-go has no MeterProvider (upstream TODO), so the daemon builds its own. Full instrument inventory, PromQL samples, cardinality controls, and pitfalls: [Metrics](/concepts/metrics/).
+- **Metrics are a separate pipeline with a separate switch.** `OTEL_TRACES_EXPORTER` turns on spans and nothing else; metrics need `otel.metrics.exporter` or `OTEL_METRICS_EXPORTER`. `pkg/telemetry.Setup` suppresses ADK's implicit OTLP `MeterProvider` so the daemon's `SetupMetrics` owns the global meter provider. Full instrument inventory, PromQL samples, cardinality controls, and pitfalls: [Metrics](/concepts/metrics/).

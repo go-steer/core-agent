@@ -58,6 +58,8 @@ func (l *stepLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, _
 	}
 }
 
+func (*stepLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func callStep(name string, args map[string]any) func(context.Context) *adkmodel.LLMResponse {
 	return func(context.Context) *adkmodel.LLMResponse {
 		fc := &genai.FunctionCall{Name: name, Args: args}

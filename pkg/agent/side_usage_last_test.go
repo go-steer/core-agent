@@ -753,6 +753,8 @@ func (l *staticRespLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, b
 	}
 }
 
+func (*staticRespLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestPreflight_ZeroTokenOrIncompleteResponseLeavesNoExplicitEstimate proves
 // roleSanitizingLLM.screened matches usage.TurnTap.Commit: a response carrying
 // zero tokens or TurnComplete=false releases with produced=false and leaves no

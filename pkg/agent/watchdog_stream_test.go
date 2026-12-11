@@ -99,6 +99,8 @@ func (l *streamingLoopLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReq
 	}
 }
 
+func (*streamingLoopLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // runStreamingLoop runs one turn in which the model calls the same tool
 // with the same args `calls` times, and reports every watchdog alert
 // the turn raised.

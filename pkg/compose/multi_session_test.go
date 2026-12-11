@@ -49,6 +49,8 @@ func (stubLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, bool) iter
 	}
 }
 
+func (stubLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestReproduceAgent_PerSessionTracker is the regression gate for
 // issue #275: every session-created agent must get its own
 // *usage.Tracker so AttachUsage / broadcaster snapshots / cost
@@ -285,6 +287,8 @@ func (l *loopingStubLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMReq
 	}
 }
 
+func (*loopingStubLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestReproduceAgent_WatchdogEnforceActuallyHalts closes the gap that
 // let #705 be filed against a surface that WAS wired: the sibling test
 // above asserts only that WatchdogMode() reads back "enforce", which a
@@ -354,6 +358,8 @@ func (s *scriptedTurnLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequ
 		yield(s.turns[idx], nil)
 	}
 }
+
+func (*scriptedTurnLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestReproduceAgent_ResumedRebuildsSubagentSpendAcrossSessionTree is the
 // kill-and-resume regression test for #1359.

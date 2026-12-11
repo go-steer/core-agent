@@ -785,15 +785,80 @@ func TestMast561_DecisionSinkPersistsBeforeToolRunsAndDuplicateDispatchIsRefused
 		t.Errorf("DecisionSink had %d records when tool body ran, want 1 (must persist BEFORE tool runs)", seenSinkDuringTool)
 	}
 
-	// Re-send the same confirmation response a second time: the duplicate-dispatch
-	// guard must refuse it and never execute the tool a second time.
+	// Re-send the same confirmation response a second time: ADK v2.9.0+
+	// suppresses repeated approvals for already-answered calls before tool
+	// dispatch, so the tool must not execute a second time and no additional
+	// response is appended.
+	beforeReplay := len(toolResponses(t, svc, "scale_deployment"))
 	run(approveMsg)
 	if executions != 1 {
 		t.Fatalf("executions after duplicate confirmation = %d, want 1 (duplicate dispatch must be refused)", executions)
 	}
 	resps := toolResponses(t, svc, "scale_deployment")
-	last := resps[len(resps)-1]
-	wantField(t, last, "error", "ambiguous_prior_effect")
+	if len(resps) != beforeReplay {
+		t.Fatalf("scale_deployment responses after duplicate confirmation = %d, want %d (no new dispatch)", len(resps), beforeReplay)
+	}
+
+	// Also exercise writeGate's own in-memory duplicate-dispatch guard directly
+	// (the path hit when a prior dispatch crashed before ADK persisted its
+	// FunctionResponse): replay the same FunctionCallID through a fresh session
+	// on the same plugin instance and confirm writeGate refuses it with
+	// ambiguous_prior_effect.
+	origCallID := parkedOriginalCallID(t, svc)
+	if origCallID == "" {
+		t.Fatal("expected parked original call ID")
+	}
+	fcDup := genai.NewPartFromFunctionCall("scale_deployment", map[string]any{
+		"deployment": "api",
+		"replicas":   10,
+	})
+	fcDup.FunctionCall.ID = origCallID
+	mDup := &scriptedModel{name: "gate", calls: []*model.LLMResponse{{
+		Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{fcDup}},
+	}}}
+	rootDup, err := llmagent.New(llmagent.Config{
+		Name:        "gate_agent",
+		Description: "write-gate probe",
+		Instruction: "act",
+		Model:       mDup,
+		Tools:       []tool.Tool{scale},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New dup: %v", err)
+	}
+	svcDup := sqliteServiceAt(t, t.TempDir())
+	rDup, err := runner.New(runner.Config{
+		AppName:           testApp,
+		Agent:             rootDup,
+		SessionService:    svcDup,
+		AutoCreateSession: true,
+		PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{wg}},
+	})
+	if err != nil {
+		t.Fatalf("runner.New dup: %v", err)
+	}
+	runDup := func(msg *genai.Content) {
+		t.Helper()
+		for _, err := range rDup.Run(context.Background(), testUser, sid, msg, adkagent.RunConfig{}) {
+			if err != nil {
+				t.Fatalf("rDup.Run: %v", err)
+			}
+		}
+	}
+	runDup(genai.NewContentFromText("scale api to 10", genai.RoleUser))
+	confIDDup, _ := confirmationRequest(t, svcDup)
+	if confIDDup == "" {
+		t.Fatal("expected parked confirmation on duplicate call ID")
+	}
+	runDup(verdictResponse(confIDDup, map[string]any{
+		"confirmed": true,
+		"payload":   map[string]any{"verdict": "approve", "approver": "user:sre-oncall"},
+	}))
+	if executions != 1 {
+		t.Fatalf("executions after duplicate FunctionCallID = %d, want 1 (writeGate must refuse)", executions)
+	}
+	dupResps := toolResponses(t, svcDup, "scale_deployment")
+	wantField(t, dupResps[len(dupResps)-1], "error", "ambiguous_prior_effect")
 }
 
 func TestMast561_CrossRestartDecisionLookupAndFailClosedDecisionSink(t *testing.T) {

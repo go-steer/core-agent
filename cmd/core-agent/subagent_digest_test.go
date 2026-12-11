@@ -153,6 +153,8 @@ func (l *singleToolCallLLM) GenerateContent(_ context.Context, req *adkmodel.LLM
 	}
 }
 
+func (*singleToolCallLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *singleToolCallLLM) snapshot() (offered []string, responses map[string]map[string]any) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

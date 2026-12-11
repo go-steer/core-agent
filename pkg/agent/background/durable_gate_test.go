@@ -64,6 +64,8 @@ func (m *scriptedBGLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReques
 	}
 }
 
+func (*scriptedBGLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestBackgroundSubagent_InheritsParentPluginsAndSubRunWrapper verifies that
 // pkg/agent/background/spawn.go forwards the parent agent's durable write-gate
 // plugins ([effects, approval]) and SubRunWrapper to spawned background

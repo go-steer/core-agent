@@ -84,6 +84,8 @@ func (m callOnce) GenerateContent(_ context.Context, req *model.LLMRequest, _ bo
 	}
 }
 
+func (callOnce) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func runReportProbe(t *testing.T, schema *genai.Schema, report map[string]any, gate llmagent.BeforeToolCallback) *reportProbe {
 	t.Helper()
 	probe := &reportProbe{}

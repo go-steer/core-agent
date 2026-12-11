@@ -105,6 +105,8 @@ func (m *flakyModel) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, 
 	}
 }
 
+func (*flakyModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func textResponse(s string) *adkmodel.LLMResponse {
 	return &adkmodel.LLMResponse{Content: genai.NewContentFromText(s, genai.RoleModel)}
 }
@@ -776,5 +778,20 @@ func TestASuccessfulCallSaysNothing(t *testing.T) {
 	}
 	if got := h.outcomes(); len(got) != 0 {
 		t.Errorf("observer saw %v, want nothing at all", got)
+	}
+}
+
+type capableFlakyModel struct {
+	flakyModel
+	caps adkmodel.Capabilities
+}
+
+func (c *capableFlakyModel) Capabilities() adkmodel.Capabilities { return c.caps }
+
+func TestPolicyWrap_ForwardsCapabilities(t *testing.T) {
+	h := newHarness(ProductionConfig())
+	want := adkmodel.Capabilities{AcceptsOutputSchemaAndTools: true}
+	if got := h.policy.Wrap(&capableFlakyModel{caps: want}).Capabilities(); got != want {
+		t.Errorf("Policy.Wrap.Capabilities() = %+v, want %+v", got, want)
 	}
 }

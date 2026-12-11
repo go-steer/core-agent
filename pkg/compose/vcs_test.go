@@ -342,3 +342,5 @@ func (l *twoTurnVCSProbeLLM) GenerateContent(_ context.Context, req *adkmodel.LL
 		yield(&adkmodel.LLMResponse{Content: content, FinishReason: genai.FinishReasonStop, TurnComplete: true}, nil)
 	}
 }
+
+func (*twoTurnVCSProbeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }

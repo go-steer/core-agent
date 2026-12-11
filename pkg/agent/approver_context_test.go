@@ -111,6 +111,8 @@ func (l *commandScriptLLM) GenerateContent(context.Context, *adkmodel.LLMRequest
 	}
 }
 
+func (*commandScriptLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // approverRig is an agent whose only tool asks a ModeAuto gate with the
 // call's arguments, as a real built-in does. toolSaw records, per call,
 // whether the tool's context still carried the operator task mark.

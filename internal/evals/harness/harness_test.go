@@ -672,6 +672,13 @@ func (m *throws429Once) GenerateContent(ctx context.Context, req *adkmodel.LLMRe
 	return m.inner.GenerateContent(ctx, req, stream)
 }
 
+func (m *throws429Once) Capabilities() adkmodel.Capabilities {
+	if m.inner != nil {
+		return m.inner.Capabilities()
+	}
+	return adkmodel.Capabilities{}
+}
+
 // TestRun_JudgeTierWaitsOutATransient429AndPutsItOnTheBoard is the
 // wiring half of #239, and it is here rather than in the judge package
 // because the retry only helps if runJudge actually wraps the models it

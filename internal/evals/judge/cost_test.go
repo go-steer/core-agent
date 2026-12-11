@@ -121,6 +121,8 @@ func (s stubLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, bool) it
 	panic("judge: cost: the stub model was asked to generate; the refusal under test did not happen")
 }
 
+func (stubLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func TestRunCost_Refuses(t *testing.T) {
 	cases := []struct {
 		name    string

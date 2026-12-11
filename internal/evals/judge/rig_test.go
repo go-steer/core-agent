@@ -63,6 +63,8 @@ func (m *scriptedModel) GenerateContent(_ context.Context, req *adkmodel.LLMRequ
 	}
 }
 
+func (*scriptedModel) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func call(name string, args map[string]any) *adkmodel.LLMResponse {
 	return &adkmodel.LLMResponse{
 		Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{genai.NewPartFromFunctionCall(name, args)}},

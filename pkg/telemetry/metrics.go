@@ -15,10 +15,10 @@
 package telemetry
 
 // The OTel metrics pipeline is entirely separate from the traces
-// pipeline in otel.go. ADK constructs a TracerProvider (and optionally
-// a LoggerProvider) but has an open TODO(#479) upstream for
-// MeterProvider — so metrics init runs on its own, without going
-// through ADK. See docs/metrics-design.md for the full design.
+// pipeline in otel.go. Setup suppresses ADK's implicit OTLP
+// MeterProvider so metrics init runs on its own, gated solely by
+// cfg.OTEL.Metrics / OTEL_METRICS_EXPORTER. See docs/metrics-design.md
+// for the full design.
 
 import (
 	"context"

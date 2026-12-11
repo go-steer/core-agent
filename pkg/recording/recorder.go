@@ -45,6 +45,8 @@ type recorderLLM struct {
 
 func (l *recorderLLM) Name() string { return l.inner.Name() }
 
+func (l *recorderLLM) Capabilities() adkmodel.Capabilities { return l.inner.Capabilities() }
+
 // recordedTurnWire is the encode-side twin of RecordedTurn: the
 // request rides as pre-serialized JSON so the recorded form is fixed
 // at snapshot time. Field names/order match RecordedTurn, so the

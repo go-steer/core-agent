@@ -136,6 +136,8 @@ func (probeThenAnswerLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRe
 	}
 }
 
+func (probeThenAnswerLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // tenant is one multi-session session: its own sub-gate and session id,
 // its own parent agent, and the shared inner agent behind its "cluster"
 // tool.

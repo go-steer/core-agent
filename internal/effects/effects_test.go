@@ -84,6 +84,8 @@ func (m *scriptedModel) GenerateContent(_ context.Context, req *model.LLMRequest
 	}
 }
 
+func (*scriptedModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func callResponse(name string, args map[string]any) *model.LLMResponse {
 	return &model.LLMResponse{
 		Content: &genai.Content{

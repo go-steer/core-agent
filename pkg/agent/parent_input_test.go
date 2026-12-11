@@ -87,6 +87,8 @@ func (l *promptCapturingLLM) GenerateContent(_ context.Context, req *adkmodel.LL
 	}
 }
 
+func (*promptCapturingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *promptCapturingLLM) lastPrompt() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -123,6 +125,8 @@ func (l *callWithArgsLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRe
 		yield(&adkmodel.LLMResponse{Content: content, FinishReason: genai.FinishReasonStop, TurnComplete: true}, nil)
 	}
 }
+
+func (*callWithArgsLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func TestSubagentTool_ForwardsParentInputAndPersistsInSession(t *testing.T) {
 	t.Parallel()

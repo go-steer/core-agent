@@ -80,6 +80,8 @@ func (l *emptySummaryLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequ
 	}
 }
 
+func (*emptySummaryLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *emptySummaryLLM) callCount() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -483,6 +485,8 @@ func (l *providerEmptyLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReq
 		yield(nil, err)
 	}
 }
+
+func (*providerEmptyLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (l *providerEmptyLLM) callCount() int {
 	l.mu.Lock()
@@ -949,6 +953,8 @@ func (l *cancelOnCallLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequ
 		}
 	}
 }
+
+func (*cancelOnCallLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (l *cancelOnCallLLM) callCount() int {
 	l.mu.Lock()

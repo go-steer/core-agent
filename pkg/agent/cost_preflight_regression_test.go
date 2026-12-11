@@ -85,6 +85,8 @@ func (failingPreflightLLM) GenerateContent(context.Context, *adkmodel.LLMRequest
 	return func(yield func(*adkmodel.LLMResponse, error) bool) { yield(nil, errors.New("503 unavailable")) }
 }
 
+func (failingPreflightLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // A provider error before any usage means none is on its way to the
 // tracker; the estimate for that request has nothing to settle it.
 func TestPreflight_FailedRequestLeavesNoEstimate(t *testing.T) {

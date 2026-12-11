@@ -71,6 +71,8 @@ func (l *finalReportBGLLM) GenerateContent(ctx context.Context, req *adkmodel.LL
 	}
 }
 
+func (*finalReportBGLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 type finalReportBGProvider struct {
 	llm adkmodel.LLM
 }

@@ -51,8 +51,9 @@ import (
 // exactly what OTel span links are specified for.
 var turnTracer = otel.Tracer("core-agent/agent")
 
-// turnSpanName is the span name for one Agent.Run turn. ADK's
-// `invoke_agent <name>` sits directly underneath it.
+// turnSpanName is the span name for one Agent.Run turn. ADK's runner
+// invocation span (`invoke_workflow <name>` / `invocation`) and
+// `invoke_agent <name>` sit underneath it.
 const turnSpanName = "agent.turn"
 
 // maxTurnSpanLinks bounds how many inject links one turn span carries.

@@ -154,6 +154,8 @@ func (l *bgCompactionLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRe
 	}
 }
 
+func (*bgCompactionLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func bgReqHasFunctionResponse(req *adkmodel.LLMRequest, toolName string) bool {
 	if req == nil {
 		return false

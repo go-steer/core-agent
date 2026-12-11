@@ -66,6 +66,8 @@ func (l *parkedLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest,
 	}
 }
 
+func (*parkedLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // newWriteGuardManager builds a manager whose catalog holds one
 // mutating tool (write_file) and one read-only tool (grep), both real
 // enough for tools.WritesSharedFilesystem to classify by name.
@@ -432,6 +434,8 @@ func (l *worktreeWriterLLM) GenerateContent(_ context.Context, req *adkmodel.LLM
 		}, nil)
 	}
 }
+
+func (*worktreeWriterLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // stubToolset is a tool.Toolset with no tools — the guard classifies
 // the toolset dimension from the ToolsetTools snapshot, never by

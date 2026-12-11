@@ -79,6 +79,8 @@ func (l *meteredLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest
 	}
 }
 
+func (*meteredLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // usedText builds one final, turn-completing response carrying usage.
 func usedText(text string, in, out int) *adkmodel.LLMResponse {
 	r := finalText(text)

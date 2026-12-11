@@ -76,6 +76,8 @@ func (l *cumulativeUsageLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMR
 	}
 }
 
+func (*cumulativeUsageLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestCoreAgentAdapterRun_AppendsOncePerTurn locks in the fix for
 // the "totals exactly 2x last turn" bug. The bug shape: the
 // adapter Appended on every event carrying UsageMetadata, but
@@ -313,6 +315,8 @@ func (l *servedModelTUILLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRe
 		}, nil)
 	}
 }
+
+func (*servedModelTUILLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func TestCoreAgentAdapterRun_PricesOnServedModelVersion(t *testing.T) {
 	const requested = "gemini-4-hydrogen"

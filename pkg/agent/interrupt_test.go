@@ -49,6 +49,8 @@ func (l *ctxCaptureLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequ
 	}
 }
 
+func (*ctxCaptureLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *ctxCaptureLLM) capturedCtx() context.Context {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -63,6 +63,8 @@ func (l *goalCapturingLLM) GenerateContent(_ context.Context, req *adkmodel.LLMR
 	}
 }
 
+func (*goalCapturingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *goalCapturingLLM) firstPrompt() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -95,6 +97,8 @@ func (l *spawnCallerLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReque
 		yield(&adkmodel.LLMResponse{Content: content, FinishReason: genai.FinishReasonStop, TurnComplete: true}, nil)
 	}
 }
+
+func (*spawnCallerLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func TestSpawnAgentTool_ForwardsParentInputAndPersistsSession(t *testing.T) {
 	t.Parallel()

@@ -31,6 +31,8 @@ type echoLLM struct{}
 
 func (echoLLM) Name() string { return "echo" }
 
+func (echoLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (echoLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		text := lastUserText(req.Contents)

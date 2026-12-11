@@ -77,6 +77,8 @@ func (m *servedVersionLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMReq
 	}
 }
 
+func (*servedVersionLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func sameDollar(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
 
 func TestInternalLLMUsage_PricesOnServedModelVersionAndFallsBack(t *testing.T) {
@@ -289,6 +291,8 @@ func (m *callToolOnceLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequ
 		}, nil)
 	}
 }
+
+func (*callToolOnceLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func TestSubagentTool_PricesAndEnforcesBudgetOnServedModelVersion(t *testing.T) {
 	t.Parallel()
@@ -549,6 +553,10 @@ func (m *multiStepServedVersionLLM) GenerateContent(_ context.Context, _ *adkmod
 			TurnComplete:  true,
 		}, nil)
 	}
+}
+
+func (*multiStepServedVersionLLM) Capabilities() adkmodel.Capabilities {
+	return adkmodel.Capabilities{}
 }
 
 func TestCostCeiling_PreflightSettlesWhenServedModelDiffersFromRequested(t *testing.T) {

@@ -72,6 +72,8 @@ func (meteredLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, bool) i
 	}
 }
 
+func (meteredLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // cachingLLM answers with a prompt that was mostly served from cache
 // and partly written to it — the shape Anthropic reports once #714's
 // prompt caching is on. CachedContentTokenCount is the read subset;
@@ -101,6 +103,8 @@ func (cachingLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, bool) i
 		}, nil)
 	}
 }
+
+func (cachingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestBuildMCPDigestLLMFallback_ForwardsTheSubagentCacheBuckets is the
 // middle link of #771. RunSubtask knows how the digest's prompt broke
@@ -326,6 +330,8 @@ func (l switchedDigestLLM) GenerateContent(context.Context, *adkmodel.LLMRequest
 		}, nil)
 	}
 }
+
+func (switchedDigestLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func TestBuildMCPDigestLLMFallback_PropagatesServedModelVersion(t *testing.T) {
 	t.Parallel()

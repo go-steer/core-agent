@@ -1699,6 +1699,10 @@ func (l *subagentIdentityCaptureLLM) GenerateContent(_ context.Context, req *adk
 	}
 }
 
+func (*subagentIdentityCaptureLLM) Capabilities() adkmodel.Capabilities {
+	return adkmodel.Capabilities{}
+}
+
 type captureLLMProvider struct {
 	llm adkmodel.LLM
 }

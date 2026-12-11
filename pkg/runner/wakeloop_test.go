@@ -373,6 +373,8 @@ func (l *flakyLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, 
 	}
 }
 
+func (*flakyLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func newEchoWakeAgent(t *testing.T) *agent.Agent {
 	t.Helper()
 	provider := mock.NewEcho()

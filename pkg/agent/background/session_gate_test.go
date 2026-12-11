@@ -124,6 +124,8 @@ func (l *probingLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, 
 	}
 }
 
+func (*probingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // spawnDeclarativeProbe wires the daemon shape #825 describes: a
 // template whose tool was built against templateGate, registered on a
 // manager wired to sessionGate, spawned on a turn context carrying

@@ -156,6 +156,8 @@ func (m *a7Model) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest,
 	}
 }
 
+func (*a7Model) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // emptyStop is the #1234 shape: the summarizer finished with STOP and
 // produced no text.
 func emptyStop() (*adkmodel.LLMResponse, error) {

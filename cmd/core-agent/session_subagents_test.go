@@ -298,6 +298,8 @@ func (l *declToolsLLM) GenerateContent(_ context.Context, req *adkmodel.LLMReque
 	}
 }
 
+func (*declToolsLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *declToolsLLM) snapshot() (bool, string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

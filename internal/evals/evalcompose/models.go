@@ -493,6 +493,8 @@ func wrapUsageBridge(m llm.LLM) model.LLM {
 
 func (b evalUsageBridge) Name() string { return b.inner.Name() }
 
+func (b evalUsageBridge) Capabilities() model.Capabilities { return b.inner.Capabilities() }
+
 func (b evalUsageBridge) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		for resp, err := range b.inner.GenerateContent(ctx, req, stream) {

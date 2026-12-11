@@ -71,6 +71,8 @@ func (m gaugedLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, bool) 
 	}
 }
 
+func (gaugedLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // delegatingFanoutLLM is fanoutLLM with the one argument a subagent
 // tool's schema requires. The bare fanoutLLM would have every call
 // rejected by schema validation before reaching a subagent, which
@@ -103,6 +105,8 @@ func (f *delegatingFanoutLLM) GenerateContent(context.Context, *adkmodel.LLMRequ
 		}, nil)
 	}
 }
+
+func (*delegatingFanoutLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // Two synchronous subagent delegations fanned out in ONE model response
 // do not overlap, and the reason is #460: WithSubagents appends the
@@ -176,6 +180,8 @@ func (m lockReleasingGaugedLLM) GenerateContent(ctx context.Context, _ *adkmodel
 		}, nil)
 	}
 }
+
+func (lockReleasingGaugedLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 // TestSyncSubagentCannotReleaseParentMutationLock verifies that
 // buildSubagentChildContext strips the parent's mutation-lock release

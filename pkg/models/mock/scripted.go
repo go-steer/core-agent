@@ -49,6 +49,8 @@ type scriptedLLM struct {
 
 func (l *scriptedLLM) Name() string { return "scripted" }
 
+func (l *scriptedLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (l *scriptedLLM) GenerateContent(_ context.Context, req *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
 		l.mu.Lock()

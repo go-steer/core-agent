@@ -41,6 +41,8 @@ func (u usageModel) GenerateContent(context.Context, *model.LLMRequest, bool) it
 	}
 }
 
+func (usageModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func TestUsageCounterSumsCompleteResponsesOnly(t *testing.T) {
 	c := &usageCounter{inner: usageModel{responses: []*model.LLMResponse{
 		{Partial: true, UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 999}},

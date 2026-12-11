@@ -53,6 +53,8 @@ func (l *scheduleOnceLLM) GenerateContent(context.Context, *adkmodel.LLMRequest,
 	}
 }
 
+func (*scheduleOnceLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 type scheduleOnceProvider struct{ llm *scheduleOnceLLM }
 
 func (scheduleOnceProvider) Name() string { return "schedule-once" }

@@ -446,6 +446,8 @@ func (l *loopingLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest
 	}
 }
 
+func (*loopingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // TestRun_WatchdogEnforce_HaltsAnIntraTurnLoop is the #705 regression.
 //
 // Every other enforce test drives a fakeWatchdog that hands back a

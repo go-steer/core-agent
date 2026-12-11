@@ -44,6 +44,8 @@ func (minimalLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ b
 	}
 }
 
+func (minimalLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // recordingService is a no-op session.Service that lets tests assert
 // Agent wired the exact instance they passed in via object identity.
 type recordingService struct{}
@@ -88,6 +90,8 @@ func (r *recordingLLM) GenerateContent(_ context.Context, req *adkmodel.LLMReque
 		}, nil)
 	}
 }
+
+func (*recordingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
 
 func (r *recordingLLM) lastRequest() *adkmodel.LLMRequest {
 	r.mu.Lock()

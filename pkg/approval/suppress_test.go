@@ -65,6 +65,8 @@ func (m *proposingModel) GenerateContent(_ context.Context, _ *model.LLMRequest,
 	}
 }
 
+func (*proposingModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func proposeScale(deployment string, replicas int) map[string]any {
 	return map[string]any{"deployment": deployment, "replicas": replicas}
 }

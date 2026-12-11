@@ -45,6 +45,8 @@ func (f *fakeLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, _
 	}
 }
 
+func (*fakeLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 func (f *fakeLLM) count() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

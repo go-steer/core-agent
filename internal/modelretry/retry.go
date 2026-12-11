@@ -341,6 +341,9 @@ type retryingLLM struct {
 // make all three describe a model nobody can buy.
 func (r *retryingLLM) Name() string { return r.inner.Name() }
 
+// Capabilities forwards the wrapped model's capabilities unchanged.
+func (r *retryingLLM) Capabilities() adkmodel.Capabilities { return r.inner.Capabilities() }
+
 // GenerateContent calls the wrapped model, retrying a transient failure
 // that happened before the model said anything.
 //

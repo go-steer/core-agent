@@ -49,6 +49,8 @@ func (answeringLLM) GenerateContent(context.Context, *adkmodel.LLMRequest, bool)
 	}
 }
 
+func (answeringLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
 // gateToolCtx is a minimal adkagent.Context for driving a subagent tool's
 // Run directly. Embedding agent.StrictContextMock keeps it
 // compiling as ADK grows the interface, and any method the fake does

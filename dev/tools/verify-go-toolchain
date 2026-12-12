@@ -27,10 +27,13 @@
 #   verify-go-toolchain --print      # emit the version (e.g. 1.26.6)
 #   verify-go-toolchain --running    # the go on PATH IS that toolchain
 #   verify-go-toolchain --binary P   # a built binary carries that toolchain,
-#                                    # and its stdlib has no advisories
-#   verify-go-toolchain --self-test  # resolve_toolchain itself, on fixtures
+#                                    # and its package in this checkout has
+#                                    # no reachable stdlib advisories
+#   verify-go-toolchain --self-test  # resolve_toolchain, metadata parsing,
+#                                    # and stdlib finding filter on fixtures
 
 set -euo pipefail
+ORIG_PWD="$PWD"
 . "$(dirname "$0")/common.sh"
 cd "$(repo_root)"
 
@@ -62,23 +65,83 @@ Usage: dev/tools/verify-go-toolchain [--print | --running | --binary <path>]
   --print           print the toolchain version (e.g. 1.26.6)
   --running         verify the go command on PATH reports that toolchain
   --binary <path>   verify a built binary was compiled with that
-                    toolchain and carries no stdlib advisories
-  --self-test       exercise resolve_toolchain against fixture go.mod
-                    files, including the `go`-directive fallback
+                    toolchain and replay its recorded package and build
+                    settings against this checkout for reachable stdlib
+                    advisories
+  --self-test       exercise resolve_toolchain, binary metadata parsing,
+                    and stdlib finding filtering against fixtures
 EOF
 }
 
-# Self-test: resolve_toolchain against fixture go.mod files.
+# extract_stdlib_findings — filter a `govulncheck -format=json` stream on
+# stdin down to unique OSV IDs whose vulnerable sink (trace[0]) is a
+# reachable standard-library symbol.
+#
+# govulncheck JSON emits module-level (no package, no function),
+# package-level (no function), and symbol-level (non-empty function)
+# findings for every OSV matching the stdlib version — including unimported
+# or opt-in experimental packages such as encoding/json/v2 (GO-2026-7038 on
+# go1.26.12). Checking trace[0] (the vulnerable symbol itself, not caller
+# frames) with a non-empty function requires symbol-level reachability in
+# stdlib and ignores third-party vulnerabilities whose call stack merely
+# passes through stdlib.
+extract_stdlib_findings() {
+  jq -rs \
+    '[.[] | select(.finding) | .finding
+       | select((.osv // "") != "")
+       | select((.trace[0]?.module == "stdlib")
+                and ((.trace[0]?.function // "") != ""))
+       | .osv]
+     | unique | .[]'
+}
+
+# binary_go_version <meta> — return the Go version on line 1 of `go version -m`
+# output without the `go` prefix or any trailing `[- ]X:<exp>` suffix.
+binary_go_version() {
+  local raw
+  raw=$(sed -n '1s/.*: go//p' <<< "$1")
+  printf '%s\n' "${raw%%[- ]X:*}"
+}
+
+# binary_go_experiment_suffix <meta> — return the experiment list from a line-1
+# `[- ]X:<exp>` suffix in `go version -m` output (empty if absent).
+binary_go_experiment_suffix() {
+  local raw base
+  raw=$(sed -n '1s/.*: go//p' <<< "$1")
+  base="${raw%%[- ]X:*}"
+  if [[ "$raw" == "$base" ]]; then
+    return 0
+  fi
+  printf '%s\n' "${raw#"${base}"?X:}"
+}
+
+# binary_meta_field <meta> <kind> — return the value column of the first
+# `\t<kind>\t<value>` line in `go version -m` output (empty if absent).
+binary_meta_field() {
+  local meta="$1" kind="$2"
+  awk -F '\t' -v kind="$kind" '$1 == "" && $2 == kind { print $3; exit }' <<< "$meta"
+}
+
+# binary_build_setting <meta> <key> — return the value of the first
+# `\tbuild\t<key>=<value>` line in `go version -m` output (empty if absent).
+binary_build_setting() {
+  local meta="$1" key="$2"
+  awk -F '\t' -v prefix="${key}=" \
+    '$1 == "" && $2 == "build" && index($3, prefix) == 1 { print substr($3, length(prefix) + 1); exit }' \
+    <<< "$meta"
+}
+
+# Self-test: resolve_toolchain, binary metadata parsing, and stdlib finding
+# filtering against fixtures.
 #
 # The rest of this script trusts resolve_toolchain to answer "which Go do
-# we ship". Nothing checked resolve_toolchain, and its two branches are
-# mutually exclusive, so whichever one the repo's own go.mod does not
-# take has zero coverage — which is exactly how the fallback branch sat
-# broken under `set -euo pipefail` from the day it was written until the
-# day go.mod first needed it (a grep that matches nothing fails the
-# pipeline, and the failing assignment aborted the function under
-# errexit). Fixtures make both branches reachable regardless of what the
-# repo's go.mod happens to look like this week.
+# we ship" and extract_stdlib_findings to separate reachable stdlib
+# advisories from module/package-only noise. Nothing else exercises the
+# inactive resolve_toolchain branch (its two branches are mutually
+# exclusive, which is how the fallback branch sat broken under
+# `set -euo pipefail` until go.mod first needed it) or the JSON filter
+# against synthetic findings. Fixtures cover all branches regardless of
+# what go.mod or vuln.go.dev look like this week.
 self_test() {
   local tmp failed=0
   tmp="$(mktemp -d)"
@@ -139,10 +202,118 @@ self_test() {
     failed=1
   fi
 
+  # Binary metadata parsing against representative `go version -m` output,
+  # including Go 1.26+ `-X:<exp>` and Go 1.25 ` X:<exp>` version suffixes.
+  local sample_meta
+  sample_meta=$(printf '%s\n' \
+    '/tmp/dir with spaces/app: go1.26.12-X:jsonv2' \
+    $'\tpath\texample.com/mod/cmd/app' \
+    $'\tmod\texample.com/mod\tv1.2.3\t' \
+    $'\tbuild\t-tags=no_tui,extra' \
+    $'\tbuild\tCGO_ENABLED=0' \
+    $'\tbuild\tGOOS=linux' \
+    $'\tbuild\tGOARCH=amd64' \
+    $'\tbuild\tGOEXPERIMENT=jsonv2')
+  if [[ "$(binary_go_version "$sample_meta")" != "1.26.12" ]]; then
+    echo "self-test: binary_go_version (-X:) mismatch" >&2
+    failed=1
+  fi
+  if [[ "$(binary_go_experiment_suffix "$sample_meta")" != "jsonv2" ]]; then
+    echo "self-test: binary_go_experiment_suffix (-X:) mismatch" >&2
+    failed=1
+  fi
+  if [[ "$(binary_go_version '/tmp/app: go1.25.7 X:jsonv2,arenas')" != "1.25.7" ]]; then
+    echo "self-test: binary_go_version ( X:) mismatch" >&2
+    failed=1
+  fi
+  if [[ "$(binary_go_experiment_suffix '/tmp/app: go1.25.7 X:jsonv2,arenas')" != "jsonv2,arenas" ]]; then
+    echo "self-test: binary_go_experiment_suffix ( X:) mismatch" >&2
+    failed=1
+  fi
+  if [[ -n "$(binary_go_experiment_suffix '/tmp/app: go1.26.12')" ]]; then
+    echo "self-test: binary_go_experiment_suffix (plain) should be empty" >&2
+    failed=1
+  fi
+  if [[ "$(binary_meta_field "$sample_meta" mod)" != "example.com/mod" ]]; then
+    echo "self-test: binary_meta_field mod mismatch" >&2
+    failed=1
+  fi
+  if [[ "$(binary_meta_field "$sample_meta" path)" != "example.com/mod/cmd/app" ]]; then
+    echo "self-test: binary_meta_field path mismatch" >&2
+    failed=1
+  fi
+  if [[ "$(binary_build_setting "$sample_meta" -tags)" != "no_tui,extra" ]]; then
+    echo "self-test: binary_build_setting -tags mismatch" >&2
+    failed=1
+  fi
+  if [[ "$(binary_build_setting "$sample_meta" GOEXPERIMENT)" != "jsonv2" ]]; then
+    echo "self-test: binary_build_setting GOEXPERIMENT mismatch" >&2
+    failed=1
+  fi
+  if [[ -n "$(binary_build_setting "$sample_meta" MISSING_KEY)" ]]; then
+    echo "self-test: binary_build_setting missing key should be empty" >&2
+    failed=1
+  fi
+
+  # stdlib finding extraction against govulncheck -format=json fixtures (#1672).
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "self-test: jq is required" >&2
+    return 1
+  fi
+
+  # Module-only stdlib finding (GO-2026-7038 on go1.26.12 without jsonv2).
+  got="$(extract_stdlib_findings <<'JSON'
+{"config":{"protocol_version":"v1.0.0","go_version":"go1.26.12"}}
+{"finding":{"osv":"GO-2026-7038","fixed_version":"v1.27.5","trace":[{"module":"stdlib","version":"v1.26.12"}]}}
+JSON
+)"
+  if [[ -n "$got" ]]; then
+    echo "self-test: module-only stdlib finding should be ignored, got '${got}'" >&2
+    failed=1
+  fi
+
+  # Package-only stdlib finding (imported package, uncalled symbol).
+  got="$(extract_stdlib_findings <<'JSON'
+{"finding":{"osv":"GO-2026-9001","trace":[{"module":"stdlib","version":"v1.26.12","package":"net/http"}]}}
+JSON
+)"
+  if [[ -n "$got" ]]; then
+    echo "self-test: package-only stdlib finding should be ignored, got '${got}'" >&2
+    failed=1
+  fi
+
+  # Third-party symbol finding whose call stack passes through stdlib.
+  got="$(extract_stdlib_findings <<'JSON'
+{"finding":{"osv":"GO-2026-9002","trace":[{"module":"github.com/example/dep","version":"v1.0.0","package":"github.com/example/dep","function":"Handle"},{"module":"stdlib","version":"v1.26.12","package":"net/http","function":"HandlerFunc.ServeHTTP"}]}}
+JSON
+)"
+  if [[ -n "$got" ]]; then
+    echo "self-test: third-party finding through stdlib should be ignored, got '${got}'" >&2
+    failed=1
+  fi
+
+  # Mixed stream: only reachable stdlib symbol findings are returned, deduplicated.
+  local want_mixed
+  want_mixed=$(printf 'GO-2026-9003\nGO-2026-9004')
+  got="$(extract_stdlib_findings <<'JSON'
+{"config":{"protocol_version":"v1.0.0","go_version":"go1.26.12"}}
+{"finding":{"osv":"GO-2026-7038","trace":[{"module":"stdlib","version":"v1.26.12"}]}}
+{"finding":{"osv":"GO-2026-9001","trace":[{"module":"stdlib","version":"v1.26.12","package":"net/http"}]}}
+{"finding":{"osv":"GO-2026-9002","trace":[{"module":"github.com/example/dep","version":"v1.0.0","package":"github.com/example/dep","function":"Handle"},{"module":"stdlib","version":"v1.26.12","package":"net/http","function":"ServeHTTP"}]}}
+{"finding":{"osv":"GO-2026-9003","trace":[{"module":"stdlib","version":"v1.26.12","package":"encoding/json","function":"Unmarshal"},{"module":"example.com/mod","package":"example.com/mod/cmd/app","function":"main"}]}}
+{"finding":{"osv":"GO-2026-9003","trace":[{"module":"stdlib","version":"v1.26.12","package":"encoding/json","function":"Decode"},{"module":"example.com/mod","package":"example.com/mod/cmd/app","function":"main"}]}}
+{"finding":{"osv":"GO-2026-9004","trace":[{"module":"stdlib","version":"v1.26.12","package":"crypto/tls","function":"Handshake"}]}}
+JSON
+)"
+  if [[ "$got" != "$want_mixed" ]]; then
+    echo "self-test: mixed findings -> got '${got}', want '${want_mixed}'" >&2
+    failed=1
+  fi
+
   if [[ "$failed" -ne 0 ]]; then
     return 1
   fi
-  echo "verify-go-toolchain: OK (resolve_toolchain self-test)"
+  echo "verify-go-toolchain: OK (self-test)"
 }
 
 # Static check: every place that names a Go version agrees with go.mod.
@@ -305,11 +476,18 @@ verify_binary() {
     return 1
   fi
 
-  # `go version <bin>` prints one line: "<path>: go1.26.6". (The -m
-  # form dumps the whole module table, and `head -1` on that many lines
-  # SIGPIPEs the go command under `set -o pipefail`.)
-  local actual
-  actual=$(go version "$binary" | awk '{print $2}' | sed 's/^go//')
+  # Read the full embedded build info once (no `head -1` pipe that could
+  # SIGPIPE `go version -m` under `set -o pipefail`). Line 1 has the form
+  # "<path>: go1.26.12" (or "go1.26.12-X:<experiment>"); subsequent lines
+  # record main package, module, and build settings (-tags, GOOS, GOARCH,
+  # CGO_ENABLED, GOEXPERIMENT).
+  local meta actual actual_exp
+  if ! meta=$(GOFLAGS= go version -m -- "$binary"); then
+    echo "verify-go-toolchain: failed to inspect binary metadata: ${binary}" >&2
+    return 1
+  fi
+  actual=$(binary_go_version "$meta")
+  actual_exp=$(binary_go_experiment_suffix "$meta")
   if [[ "$actual" != "$expected" ]]; then
     cat >&2 <<EOF
 verify-go-toolchain: ${binary} was built with the wrong Go.
@@ -325,31 +503,131 @@ EOF
     return 1
   fi
 
+  local self_mod bin_mod bin_path rel_pkg
+  self_mod=$(GOFLAGS= GOWORK=off go list -m)
+  bin_mod=$(binary_meta_field "$meta" mod)
+  bin_path=$(binary_meta_field "$meta" path)
+  if [[ "$bin_mod" != "$self_mod" ]]; then
+    cat >&2 <<EOF
+verify-go-toolchain: ${binary} was not built from this module.
+
+  repo module:    ${self_mod}
+  binary module:  ${bin_mod:-<missing>}
+
+--binary verifies a binary compiled from this checkout so source-mode
+govulncheck can check symbol-level stdlib reachability for its exact
+package and build settings.
+EOF
+    return 1
+  fi
+  # When the binary carries VCS build info and we are in a standalone git
+  # checkout (`-d .git`), verify the recorded commit matches HEAD so an
+  # artifact built from a different commit is not judged against current
+  # source. Linked worktrees (`-f .git`) are skipped because Go 1.26 stamps
+  # the parent repository's HEAD instead of the worktree's; builder images
+  # without git (such as golang:alpine) omit vcs.revision altogether.
+  local bin_rev head_rev
+  bin_rev=$(binary_build_setting "$meta" vcs.revision)
+  if [[ -d .git && -n "$bin_rev" ]]; then
+    head_rev=$(git rev-parse --verify HEAD 2>/dev/null || true)
+    if [[ -n "$head_rev" && "$bin_rev" != "$head_rev" ]]; then
+      cat >&2 <<EOF
+verify-go-toolchain: ${binary} was built from a different commit than this checkout.
+
+  checkout HEAD:     ${head_rev}
+  binary revision:   ${bin_rev}
+
+Rebuild the binary from HEAD (or check out ${bin_rev}) before verifying it.
+EOF
+      return 1
+    fi
+  fi
+  if [[ "$bin_path" == "$self_mod" ]]; then
+    rel_pkg="."
+  elif [[ "$bin_path" == "${self_mod}/"* ]]; then
+    rel_pkg="./${bin_path#"${self_mod}/"}"
+  else
+    echo "verify-go-toolchain: ${binary} main package (${bin_path:-<missing>}) is outside module ${self_mod}" >&2
+    return 1
+  fi
+  if [[ ! -d "$rel_pkg" ]]; then
+    echo "verify-go-toolchain: ${binary} main package directory ${rel_pkg} does not exist in $(repo_root)" >&2
+    return 1
+  fi
+
   if ! command -v jq >/dev/null 2>&1; then
     echo "verify-go-toolchain: jq is required for the stdlib scan" >&2
     return 1
   fi
   ensure_tool govulncheck golang.org/x/vuln/cmd/govulncheck@latest
 
-  # Scan the artifact, not the source tree. Binary mode is coarser than
-  # source mode — no call-graph reachability — so it over-reports for
-  # third-party modules (today: 15 x/crypto + x/net findings that source
-  # mode correctly rules unreachable). Filter to stdlib, which is the
-  # class this check exists for and the one binary mode judges exactly:
-  # the stdlib version comes from the binary's own build info.
+  # Scan the exact main package and build settings recorded in the binary
+  # using source-mode govulncheck under the binary's own Go version (#1672).
+  #
+  # Why not `-mode=binary`? Release images compile with `-ldflags "-s -w"`
+  # (stripped symbol table). On a stripped binary, govulncheck cannot see
+  # which stdlib symbols are actually linked in, so it synthesizes findings
+  # for every stdlib OSV affecting that Go version — including opt-in
+  # experimental packages we never import or enable (e.g. GO-2026-7038 on
+  # go1.26.12, which only affects GOEXPERIMENT=jsonv2's encoding/json/v2).
+  # Even on unstripped binaries, govulncheck JSON emits module-level
+  # findings for every stdlib OSV matching the version.
+  #
+  # Replaying the binary's recorded Go version (GOTOOLCHAIN + GOVERSION),
+  # target OS/arch/CGO/GOEXPERIMENT, build tags, and main package in source
+  # mode gives call-graph symbol reachability for the exact artifact being
+  # shipped, while still keeping the binary's embedded Go version as the
+  # authority (verified above).
   #
   # JSON mode exits 0 even when it finds something, so a non-zero exit
-  # here is a real failure (bad path, no vuln database, ...).
-  local report stdlib_findings
-  report=$(govulncheck -format=json -mode=binary "$binary")
-  stdlib_findings=$(echo "$report" | jq -rs \
-    '[.[] | select(.finding) | .finding
-       | select([.trace[]?.module] | index("stdlib")) | .osv]
-     | unique | .[]')
+  # here is a real failure (bad package, no vuln database, ...).
+  local bin_tags bin_goos bin_goarch bin_cgo bin_goexp
+  bin_tags=$(binary_build_setting "$meta" -tags)
+  bin_goos=$(binary_build_setting "$meta" GOOS)
+  bin_goarch=$(binary_build_setting "$meta" GOARCH)
+  bin_cgo=$(binary_build_setting "$meta" CGO_ENABLED)
+  bin_goexp=$(binary_build_setting "$meta" GOEXPERIMENT)
+  if [[ -z "$bin_goexp" ]]; then
+    bin_goexp="$actual_exp"
+  fi
+
+  # Always pass the base Go version (never `-X:<exp>`) in GOVERSION/GOTOOLCHAIN:
+  # govulncheck's GoTagToSemver rejects `-X:` suffixes and would silently skip
+  # stdlib checks. Reset ambient GOFLAGS/GOWORK/GOEXPERIMENT so runner state
+  # cannot alter the package graph away from the binary's build settings.
+  local -a scan_env=(
+    "GOTOOLCHAIN=go${actual}"
+    "GOVERSION=go${actual}"
+    "GOFLAGS="
+    "GOWORK=off"
+  )
+  [[ -n "$bin_goos" ]]   && scan_env+=("GOOS=${bin_goos}")
+  [[ -n "$bin_goarch" ]] && scan_env+=("GOARCH=${bin_goarch}")
+  [[ -n "$bin_cgo" ]]    && scan_env+=("CGO_ENABLED=${bin_cgo}")
+  scan_env+=("GOEXPERIMENT=${bin_goexp}")
+
+  local -a scan_args=(-format=json -mode=source)
+  if [[ -n "$bin_tags" ]]; then
+    scan_args+=(-tags "$bin_tags")
+  fi
+  scan_args+=("$rel_pkg")
+
+  local report scanned_ver stdlib_findings
+  report=$(env "${scan_env[@]}" govulncheck "${scan_args[@]}")
+  if [[ -z "$report" ]]; then
+    echo "verify-go-toolchain: govulncheck produced empty output" >&2
+    return 1
+  fi
+  scanned_ver=$(jq -rs '[.[] | select(.config) | .config.go_version // empty] | .[0] // empty' <<< "$report")
+  if [[ "$scanned_ver" != "go${actual}" ]]; then
+    echo "verify-go-toolchain: govulncheck reported go_version '${scanned_ver:-<missing>}', want 'go${actual}'" >&2
+    return 1
+  fi
+  stdlib_findings=$(extract_stdlib_findings <<< "$report")
 
   if [[ -n "$stdlib_findings" ]]; then
     cat >&2 <<EOF
-verify-go-toolchain: go${expected} ships stdlib advisories:
+verify-go-toolchain: go${expected} ships reachable stdlib advisories in ${rel_pkg}:
 
 $(echo "$stdlib_findings" | sed 's|^|  https://pkg.go.dev/vuln/|')
 
@@ -365,7 +643,7 @@ EOF
     return 1
   fi
 
-  echo "verify-go-toolchain: OK (${binary} built with go${expected}, no stdlib advisories)"
+  echo "verify-go-toolchain: OK (${binary} built with go${expected}, no reachable stdlib advisories)"
 }
 
 main() {
@@ -374,7 +652,13 @@ main() {
     case "$1" in
       --print)     mode=print; shift ;;
       --running)   mode=running; shift ;;
-      --binary)    mode=binary; binary="${2:-}"; shift 2 ;;
+      --binary)
+        if [[ $# -lt 2 || -z "$2" ]]; then
+          echo "verify-go-toolchain: --binary needs a path" >&2
+          exit 2
+        fi
+        mode=binary; binary="$2"; shift 2
+        ;;
       --self-test) mode=self-test; shift ;;
       -h|--help) usage; exit 0 ;;
       *) echo "Unknown flag: $1" >&2; usage >&2; exit 2 ;;
@@ -397,6 +681,9 @@ main() {
       if [[ -z "$binary" ]]; then
         echo "verify-go-toolchain: --binary needs a path" >&2
         exit 2
+      fi
+      if [[ "$binary" != /* ]]; then
+        binary="${ORIG_PWD}/${binary}"
       fi
       verify_binary "$expected" "$binary"
       ;;

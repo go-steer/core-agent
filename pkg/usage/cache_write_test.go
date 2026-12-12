@@ -45,13 +45,15 @@ const epsilon = 1e-9
 // is the sum of all three input buckets, CachedContentTokenCount is
 // just the reads, and the writes ride the CustomMetadata sidecar.
 func warmingTurn() (*genai.GenerateContentResponseUsageMetadata, map[string]any) {
-	return &genai.GenerateContentResponseUsageMetadata{
-			PromptTokenCount:        1_000 + 20_000 + 4_000,
-			CachedContentTokenCount: 20_000,
-			CandidatesTokenCount:    500,
-		}, map[string]any{
-			CacheCreationTokensMetadataKey: int64(4_000),
-		}
+	meta := &genai.GenerateContentResponseUsageMetadata{
+		PromptTokenCount:        1_000 + 20_000 + 4_000,
+		CachedContentTokenCount: 20_000,
+		CandidatesTokenCount:    500,
+	}
+	custom := map[string]any{
+		CacheCreationTokensMetadataKey: int64(4_000),
+	}
+	return meta, custom
 }
 
 // TestAppendUsage_BillsCacheWritesAtThePremiumRate is the regression

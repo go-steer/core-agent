@@ -25,7 +25,10 @@ cd "$(repo_root)"
 
 ensure_tool goimports golang.org/x/tools/cmd/goimports@latest
 
-bad_fmt=$(run_on_go_files gofmt -s -l)
+# Resolve gofmt from the toolchain pinned by common.sh (bare `gofmt` on PATH
+# ignores GOTOOLCHAIN and can disagree across minor Go releases).
+gofmt_bin="$(go env GOROOT)/bin/gofmt"
+bad_fmt=$(run_on_go_files "$gofmt_bin" -s -l)
 bad_imports=$(run_on_go_files goimports -l -local github.com/go-steer/core-agent)
 
 if [[ -n "$bad_fmt" || -n "$bad_imports" ]]; then

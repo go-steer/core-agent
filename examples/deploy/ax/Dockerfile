@@ -32,12 +32,11 @@
 # out of core-agent's go.mod.
 
 # Tracks go.mod's toolchain directive; kept in sync by dev/tools/verify-go-toolchain.
-ARG GO_VERSION=1.26.12
-# AX's go.mod needs a newer toolchain than core-agent's, hence separate stages.
-ARG AX_GO_VERSION=1.27.1
+ARG GO_VERSION=1.27.5
 
 # ---- AX runner ----
-FROM --platform=$BUILDPLATFORM golang:${AX_GO_VERSION}-alpine AS ax-runner
+# Separate stage isolates AX's git fetch/build layers from core-agent's go.mod cache.
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS ax-runner
 ARG TARGETOS
 ARG TARGETARCH
 # Pin to an AX commit; AX's API is v1alpha1 and changes without notice.

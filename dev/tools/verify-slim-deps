@@ -75,9 +75,14 @@ cd "$(repo_root)"
 #   - adk/v2 internal/{authhandler,schemacache,workflowroute}, tool/toolauth,
 #     and golang.org/x/text/unicode/runenames (via adk/v2/memory): raised
 #     572 -> 577 with ADK v2.9.0.
+#   - Go 1.27.5 standard library (+15 added, -1 removed = +14 net, #1673):
+#     crypto/mldsa + crypto/internal/fips140/mldsa, database/sql/internal,
+#     encoding/base32, encoding/json/{v2,jsontext,internal{,/jsonflags,/jsonopts,/jsonwire}},
+#     internal/{gate,nettest}, net/http/internal/{http2,httpsfv}, uuid;
+#     minus go/internal/scannerhooks. Raised 577 -> 591.
 # Raise the ceiling only in the PR that knowingly adds weight, and say
 # what came in.
-SLIM_MAX_PACKAGES="${SLIM_MAX_PACKAGES:-577}"
+SLIM_MAX_PACKAGES="${SLIM_MAX_PACKAGES:-591}"
 
 DENYLIST=(
   # Binary entrypoints and TUI/daemon internal packages.

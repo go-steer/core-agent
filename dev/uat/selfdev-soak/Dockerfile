@@ -48,10 +48,10 @@
 #   docker buildx imagetools inspect golang:<version>-bookworm
 #
 # dev/uat/selfdev-soak's Go test fails while they disagree.
-ARG GO_VERSION=1.26.12
+ARG GO_VERSION=1.27.5
 
 # ---- Builder stage: core-agent at the pinned ref ----
-FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS builder
+FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS builder
 
 ARG GO_VERSION
 # No default, on purpose: see the header. The RUN below is the guard.
@@ -188,7 +188,7 @@ RUN cd /src; \
 # ca-certificates, python3, gcc (for -race) and the Go toolchain, so one
 # digest pins everything the agent runs except jq. The test asserts the
 # two FROM lines are identical.
-FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff
+FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 
 # The builder stage has already proved this is the commit it built.
 ARG CORE_AGENT_COMMIT

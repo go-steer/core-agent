@@ -275,14 +275,9 @@ func (p *RetryPolicy) Wrap(ctx context.Context, fn func() iter.Seq2[*adkmodel.LL
 	logf := func(format string, args ...any) { p.logf(pfx+format, args...) }
 
 	return func(yield func(*adkmodel.LLMResponse, error) bool) {
-		type pending struct {
-			resp *adkmodel.LLMResponse
-			err  error
-		}
-
 		// Outcome reporting is a defer, not a line at the end of the
-		// happy path (#1039). This iterator has eight `return`s and
-		// six of them are a consumer that stopped reading mid-flush,
+		// happy path (#1039). This iterator has multiple early exits —
+		// most of them a consumer that stopped reading mid-flush —
 		// so logging where the stream happens to finish tidily meant
 		// most real retries reported nothing at all: on a live GKE
 		// batch, 10 of 13 retries that rescued their caller left no
@@ -313,7 +308,7 @@ func (p *RetryPolicy) Wrap(ctx context.Context, fn func() iter.Seq2[*adkmodel.LL
 		}()
 
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
-			var buf []pending
+			var buf []pendingItem
 			var transient error
 			flushed := false
 			hardErr := false
@@ -346,10 +341,8 @@ func (p *RetryPolicy) Wrap(ctx context.Context, fn func() iter.Seq2[*adkmodel.LL
 						// the line for every early stop.
 						outcome, outcomeAttempt = outcomeRecovered, attempt
 					}
-					for _, b := range buf {
-						if !out(b.resp, b.err) {
-							return
-						}
+					if !flushPending(buf, out) {
+						return
 					}
 					buf = nil
 					flushed = true
@@ -371,7 +364,7 @@ func (p *RetryPolicy) Wrap(ctx context.Context, fn func() iter.Seq2[*adkmodel.LL
 					// malformed request that actually killed the call.
 					hardErr = true
 				}
-				buf = append(buf, pending{resp, err})
+				buf = append(buf, pendingItem{resp, err})
 			}
 
 			if flushed {
@@ -391,10 +384,8 @@ func (p *RetryPolicy) Wrap(ctx context.Context, fn func() iter.Seq2[*adkmodel.LL
 						// needs to see, and ctx.Err() is available to
 						// them anyway.
 						outcome = outcomeAbandoned
-						for _, b := range buf {
-							if !yield(b.resp, b.err) {
-								return
-							}
+						if !flushPending(buf, yield) {
+							return
 						}
 						yield(nil, &RetryError{Outcome: "abandoned", Err: transient})
 						return
@@ -406,25 +397,53 @@ func (p *RetryPolicy) Wrap(ctx context.Context, fn func() iter.Seq2[*adkmodel.LL
 			// Give up. Flush anything buffered — it may include real
 			// non-transient errors that must not be swallowed — then
 			// surface the transient error if that is how it ended.
-			for _, b := range buf {
-				if attempt > 1 && transient == nil && outcome == outcomeUnset {
-					var done bool
-					if b.resp, b.err, done = recordOtherAnswer(b.resp, b.err, retriedFor, attempt); done {
-						outcome = outcomeFailed
-					}
-				}
-				if !yield(b.resp, b.err) {
-					return
-				}
-			}
-			if transient != nil {
-				if attempt > 1 {
-					outcome = outcomePersisted
-				}
-				yield(nil, surfaced(transient, attempt > 1, budgetSpent))
-			}
+			flushGiveUp(buf, attempt, transient, retriedFor, budgetSpent, &outcome, yield)
 			return
 		}
+	}
+}
+
+type pendingItem struct {
+	resp *adkmodel.LLMResponse
+	err  error
+}
+
+func flushPending(buf []pendingItem, emit func(*adkmodel.LLMResponse, error) bool) bool {
+	for _, b := range buf {
+		if !emit(b.resp, b.err) {
+			return false
+		}
+	}
+	return true
+}
+
+// flushGiveUp emits any buffered items and the final transient error when Wrap
+// stops retrying, recording the terminal retry outcome for the transcript and
+// exit log.
+func flushGiveUp(
+	buf []pendingItem,
+	attempt int,
+	transient, retriedFor error,
+	budgetSpent bool,
+	outcome *retryOutcome,
+	yield func(*adkmodel.LLMResponse, error) bool,
+) {
+	for _, b := range buf {
+		if attempt > 1 && transient == nil && *outcome == outcomeUnset {
+			var done bool
+			if b.resp, b.err, done = recordOtherAnswer(b.resp, b.err, retriedFor, attempt); done {
+				*outcome = outcomeFailed
+			}
+		}
+		if !yield(b.resp, b.err) {
+			return
+		}
+	}
+	if transient != nil {
+		if attempt > 1 {
+			*outcome = outcomePersisted
+		}
+		yield(nil, surfaced(transient, attempt > 1, budgetSpent))
 	}
 }
 

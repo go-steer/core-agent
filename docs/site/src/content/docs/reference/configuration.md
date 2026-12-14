@@ -1504,6 +1504,16 @@ Caps how long the attach listener's graceful HTTP shutdown waits for in-flight r
 { "attach": { "shutdown_timeout": "10s" } }
 ```
 
+### `attach.max_inject_bytes`
+
+Caps the request body of `POST /inject` and `POST /resume`, in bytes ([#1676](https://github.com/go-steer/core-agent/issues/1676)). Omit it, or set `0`, to keep the default of `65536` (64 KiB). A negative value fails validation. A larger body is refused with `400` `request body too large (max N bytes)`. `POST /wake` keeps its fixed 8 KiB cap. There is no CLI flag; embedders set `attach.Options.MaxInjectBytes`.
+
+An inject is one user turn. Operator nudges are small, but a monitor that opens an incident session can send its evidence in the first inject, JSON-encoded inside the request body. 64 KiB is about 16k tokens. Raise the cap if your callers send more than that. The body is read into memory before it is decoded, so the cap also bounds what one request can make the daemon buffer.
+
+```json
+{ "attach": { "max_inject_bytes": 131072 } }
+```
+
 ### `attach.cost_rate_limit`
 
 Tunes the per-caller token bucket that bounds the **cost-bearing** attach endpoints — the five slash ops (`compact`, `done`, `btw`, `subagent`, `replan`), `POST /sessions`, and `pricing/refresh`. On by default; reads, `/events` streams, `/inject`, and `/wake` are never limited. Callers are the server-verified identities (bearer table, validated proxy assertion, or the single anonymous bucket in single-user mode). Over-limit requests get `429` with a `Retry-After` header.

@@ -2167,6 +2167,26 @@ type AttachConfig struct {
 	// supervisor's kill timeout (K8s terminationGracePeriodSeconds,
 	// default 30s). See #538.
 	ShutdownTimeout string `json:"shutdown_timeout,omitempty"`
+
+	// MaxInjectBytes caps the request body of POST /inject and POST
+	// /resume, in bytes (#1676). Omitted/0 keeps the library default
+	// (attach.DefaultMaxInjectBytes, 64 KiB); negative fails
+	// validation. POST /wake keeps its fixed 8 KiB cap.
+	MaxInjectBytes int64 `json:"max_inject_bytes,omitempty"`
+}
+
+// validateTuning checks the attach listener's numeric tuning fields.
+// Zero always means "library default", so only negatives are refused.
+func (a *AttachConfig) validateTuning() error {
+	if rl := a.CostRateLimit; rl != nil {
+		if rl.PerMinute < 0 || rl.Burst < 0 {
+			return fmt.Errorf("config: attach.cost_rate_limit: per_minute (%d) and burst (%d) must be >= 0 (0 = library default; use disabled: true to turn enforcement off)", rl.PerMinute, rl.Burst)
+		}
+	}
+	if a.MaxInjectBytes < 0 {
+		return fmt.Errorf("config: attach.max_inject_bytes (%d) must be >= 0 (0 = library default, 64 KiB)", a.MaxInjectBytes)
+	}
+	return nil
 }
 
 // MultiSessionConfig configures the per-caller authentication +
@@ -2477,10 +2497,8 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: path_scope.allow_paths[%d].access=%q must be r, w, or rw (read / write / readwrite accepted)", i, e.Access)
 		}
 	}
-	if rl := c.Attach.CostRateLimit; rl != nil {
-		if rl.PerMinute < 0 || rl.Burst < 0 {
-			return fmt.Errorf("config: attach.cost_rate_limit: per_minute (%d) and burst (%d) must be >= 0 (0 = library default; use disabled: true to turn enforcement off)", rl.PerMinute, rl.Burst)
-		}
+	if err := c.Attach.validateTuning(); err != nil {
+		return err
 	}
 	switch c.URLScope.Proxy {
 	case "", "env":

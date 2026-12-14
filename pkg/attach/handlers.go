@@ -32,13 +32,22 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/auth"
 )
 
-// injectMaxBytes caps the size of the POST /inject body. 8 KiB is
-// plenty for operator nudges; larger payloads are probably misuse
-// and we want to fail fast.
-const injectMaxBytes = 8 * 1024
+// DefaultMaxInjectBytes is the default cap on the POST /inject and
+// POST /resume request bodies, used when Options.MaxInjectBytes is
+// zero (#1676). An inject is one user turn, and its callers are not
+// only operators typing nudges: a monitor that opens an incident
+// session sends its evidence bundle in the first inject, JSON-encoded
+// inside the request body. 64 KiB (roughly 16k tokens) fits such a
+// payload and stays small next to a model's context window; operator
+// nudges are tiny either way, so a larger cap costs them nothing.
+// Bodies are read into memory before decoding, so the cap also bounds
+// what one request can make the daemon buffer.
+const DefaultMaxInjectBytes int64 = 64 * 1024
 
 // wakeMaxBytes caps the size of the POST /wake body. Wake bodies are
-// tiny (optional target + optional prompt); 8 KiB matches /inject.
+// tiny (optional target + optional prompt) and a wake that carries
+// real context should be an inject, so /wake keeps its own fixed
+// 8 KiB cap rather than following Options.MaxInjectBytes.
 const wakeMaxBytes = 8 * 1024
 
 // handlers bundles the dependencies the HTTP handlers need. Construct
@@ -76,6 +85,21 @@ type handlers struct {
 	daemonCtx context.Context
 	// monitorAck, when non-nil, backs POST /monitor-ack (#1406).
 	monitorAck MonitorAckHandler
+	// injectMaxBytes caps the POST /inject and POST /resume bodies.
+	// Set from Options.MaxInjectBytes by the Server constructor. Read
+	// it through maxInjectBytes, never directly: zero (a handlers
+	// built as a struct literal) means DefaultMaxInjectBytes, not
+	// "refuse every body".
+	injectMaxBytes int64
+}
+
+// maxInjectBytes returns the POST /inject and POST /resume body cap,
+// resolving the zero value to DefaultMaxInjectBytes.
+func (h *handlers) maxInjectBytes() int64 {
+	if h.injectMaxBytes > 0 {
+		return h.injectMaxBytes
+	}
+	return DefaultMaxInjectBytes
 }
 
 func newHandlers(reg *SessionRegistry, pool *broadcasterPool) *handlers {
@@ -621,7 +645,7 @@ type InjectResponse struct {
 
 func (h *handlers) doInject(w http.ResponseWriter, r *http.Request, entry *Entry) {
 	var req InjectRequest
-	if err := readJSON(r, &req, injectMaxBytes); err != nil {
+	if err := readJSON(r, &req, h.maxInjectBytes()); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}

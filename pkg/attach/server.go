@@ -256,6 +256,15 @@ type Options struct {
 	// MonitorAck, when non-nil, enables POST /monitor-ack (#1406).
 	// When nil, POST /monitor-ack returns 404.
 	MonitorAck MonitorAckHandler
+
+	// MaxInjectBytes caps the request body of POST /inject and
+	// POST /resume, in bytes (#1676). A larger body is refused with
+	// 400 "request body too large (max N bytes)". Zero means
+	// DefaultMaxInjectBytes (64 KiB); negative is a NewServer error.
+	// POST /wake keeps its own fixed 8 KiB cap.
+	//
+	// Operators set this via config.AttachConfig.MaxInjectBytes.
+	MaxInjectBytes int64
 }
 
 // Authenticated reports whether these Options put any credential gate
@@ -370,6 +379,12 @@ func NewServer(opts Options) (*Server, error) {
 	if opts.ShutdownTimeout == 0 {
 		opts.ShutdownTimeout = 5 * time.Second
 	}
+	if opts.MaxInjectBytes < 0 {
+		return nil, fmt.Errorf("attach: Server: Options.MaxInjectBytes=%d must be >= 0 (0 = default %d)", opts.MaxInjectBytes, DefaultMaxInjectBytes)
+	}
+	if opts.MaxInjectBytes == 0 {
+		opts.MaxInjectBytes = DefaultMaxInjectBytes
+	}
 	// Validate TLS material early so misconfig fails before we
 	// touch the network.
 	if _, err := opts.Auth.LoadTLSConfig(); err != nil {
@@ -425,6 +440,7 @@ func NewServer(opts Options) (*Server, error) {
 	h.allowNonAdminBash = opts.AllowNonAdminBash
 	h.factory = opts.SessionFactory
 	h.monitorAck = opts.MonitorAck
+	h.injectMaxBytes = opts.MaxInjectBytes
 	// Per-caller cost limiter (#463). nil when Disabled — handlers
 	// skip enforcement entirely on a nil limiter.
 	h.costLimit = newCostRateLimiter(opts.CostRateLimit)

@@ -121,7 +121,7 @@ Every path suffix below appears under both `/sessions/{sid}/...` and `/sessions/
 
 ### Session write (`SessionWrite` — owner + contributor + admin)
 
-All write endpoints cap request bodies at **8 KiB** (`operatorPostMaxBytes`).
+`/inject` and `/resume` cap request bodies at **64 KiB** by default. Set [`attach.max_inject_bytes`](/reference/configuration/#attachmax_inject_bytes) to change it, or `attach.Options.MaxInjectBytes` when embedding the listener. Daemons up to and including v3.3.0-dev.1 have a fixed 8 KiB cap ([#1676](https://github.com/go-steer/core-agent/issues/1676)). `/wake` and the other write endpoints that take a body keep a fixed **8 KiB** cap, except `/pause`, `/interrupt` and `/ack-effects`, which take **4 KiB**. Over the cap, the request is refused with **400**: `/inject`, `/resume`, `/wake`, `/pause`, `/interrupt`, `/ack-effects` and `/perms/respond` say `request body too large (max N bytes)`, and the rest say `http: request body too large`, sometimes behind an endpoint prefix.
 
 | Method | Path suffix | Request | Response |
 |---|---|---|---|

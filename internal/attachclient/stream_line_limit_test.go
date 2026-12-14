@@ -58,3 +58,25 @@ func TestStream_LongEventLine(t *testing.T) {
 		t.Errorf("frames = %v, want [1 2]", seqs)
 	}
 }
+
+// TestSSELineReader_SkipsOverlongLine: a line past the bound is
+// skipped, not fatal — the lines after it still arrive — because a
+// stream that ended there would replay the same event on every
+// reconnect and end again.
+func TestSSELineReader_SkipsOverlongLine(t *testing.T) {
+	t.Parallel()
+	in := "event: agent\ndata: " + strings.Repeat("y", 300) + "\n\nevent: agent\ndata: ok\r\n\ntail"
+	r := newSSELineReader(strings.NewReader(in), 100)
+	var got []string
+	for {
+		line, err := r.next()
+		if err != nil {
+			break
+		}
+		got = append(got, line)
+	}
+	want := []string{"event: agent", "", "event: agent", "data: ok", "", "tail"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("lines = %q, want %q", got, want)
+	}
+}

@@ -858,7 +858,8 @@ func (a *Adapter) drainInjectErrs(yield func(coretui.Event, error) bool) bool {
 // prompt with no indication anything went wrong.
 func (a *Adapter) Inject(message string) error {
 	// coretui's InjectableAgent.Inject is sync; the network call
-	// here is short (the body is an 8 KiB cap). Use context.TODO
+	// here is short (a typed prompt, and the server caps the body at
+	// attach.max_inject_bytes, 64 KiB by default). Use context.TODO
 	// since coretui doesn't thread a context through this surface.
 	err := a.client.Inject(context.TODO(), a.sessionPath, message)
 	if err != nil {

@@ -141,3 +141,55 @@ func TestAttachConfig_CostRateLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachConfig_MaxInjectBytes(t *testing.T) {
+	t.Parallel()
+
+	// Round-trip: the field parses and lands on the struct (#1676).
+	body := `{
+		"version": 1,
+		"model": { "name": "claude-opus-4-7" },
+		"attach": { "max_inject_bytes": 131072 }
+	}`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ConfigFileName), []byte(body), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.Attach.MaxInjectBytes; got != 131072 {
+		t.Fatalf("MaxInjectBytes = %d, want 131072", got)
+	}
+
+	// Omitted → 0, which the attach server resolves to its 64 KiB
+	// default.
+	if got := DefaultConfig().Attach.MaxInjectBytes; got != 0 {
+		t.Errorf("default MaxInjectBytes = %d, want 0 (library default)", got)
+	}
+
+	// Validation: negative and above the ceiling rejected; zero and
+	// positive up to the ceiling accepted.
+	for _, tc := range []struct {
+		n       int64
+		wantErr bool
+	}{
+		{-1, true},
+		{0, false},
+		{1024, false},
+		{AttachMaxInjectBytesCeiling, false},
+		{AttachMaxInjectBytesCeiling + 1, true},
+		{1 << 20, true},
+	} {
+		c := DefaultConfig()
+		c.Attach.MaxInjectBytes = tc.n
+		err := c.Validate()
+		if tc.wantErr && err == nil {
+			t.Errorf("Validate(max_inject_bytes=%d): want error, got nil", tc.n)
+		}
+		if !tc.wantErr && err != nil {
+			t.Errorf("Validate(max_inject_bytes=%d): unexpected error: %v", tc.n, err)
+		}
+	}
+}

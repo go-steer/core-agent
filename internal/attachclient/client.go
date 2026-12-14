@@ -70,6 +70,57 @@ type Client struct {
 //
 // Use NewWithCredentials to construct a Client with a non-Bearer auth
 // strategy (Cloud Run IAM, IAP, …).
+
+// maxSSELine bounds one SSE line the stream readers hold. Each event is
+// one `data:` line, and one user event can carry every inject the
+// agent's inbox coalesced into a turn — several at up to
+// attach.MaxInjectBytesCeiling each, grown up to six-fold by JSON
+// escaping. A line past the bound is skipped, not fatal
+// (sseLineReader): ending the stream there would make every reconnect
+// replay the same event and end again. The buffer grows only as far as
+// a line needs, so the bound costs nothing until used.
+const maxSSELine = 16 << 20
+
+// sseLineReader yields an SSE stream's lines without their line ending,
+// skipping any line longer than max: the frame it carried is lost to
+// this reader, and the stream goes on with the next one.
+type sseLineReader struct {
+	r   *bufio.Reader
+	max int
+}
+
+func newSSELineReader(r io.Reader, max int) *sseLineReader {
+	return &sseLineReader{r: bufio.NewReaderSize(r, 64*1024), max: max}
+}
+
+func (s *sseLineReader) next() (string, error) {
+	var buf []byte
+	over := false
+	for {
+		chunk, err := s.r.ReadSlice('\n')
+		if !over {
+			if len(buf)+len(chunk) > s.max+2 { // +2: the line ending
+				over, buf = true, nil
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+		switch {
+		case err == bufio.ErrBufferFull:
+			continue
+		case err != nil:
+			if err == io.EOF && len(buf) > 0 && !over {
+				return strings.TrimRight(string(buf), "\r\n"), nil
+			}
+			return "", err
+		case over:
+			over = false // skip the oversized line; read the next one
+			continue
+		}
+		return strings.TrimRight(string(buf), "\r\n"), nil
+	}
+}
+
 func New(parsed *ParsedURL, token string, timeout time.Duration) *Client {
 	c := NewWithCredentials(parsed, BearerCreds{Token: token}, timeout)
 	c.Token = token
@@ -764,15 +815,17 @@ func (c *Client) Stream(ctx context.Context, sessionPath string, since int64) (<
 	go func() {
 		defer close(out)
 		defer func() { _ = resp.Body.Close() }()
-		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		lines := newSSELineReader(resp.Body, maxSSELine)
 		// SSE wire format groups an event-type line (optional, defaults
 		// to "message") with the data line(s) until a blank-line
 		// separator. We track the in-progress event name and reset on
 		// the boundary so each data line lands with its matching type.
 		var eventType string
-		for scanner.Scan() {
-			line := scanner.Text()
+		for {
+			line, err := lines.next()
+			if err != nil {
+				return
+			}
 			switch {
 			case strings.HasPrefix(line, "event: "):
 				eventType = strings.TrimPrefix(line, "event: ")
@@ -908,10 +961,12 @@ func (c *Client) PromptStream(ctx context.Context, sessionPath string) (<-chan a
 	go func() {
 		defer close(out)
 		defer func() { _ = resp.Body.Close() }()
-		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
+		lines := newSSELineReader(resp.Body, maxSSELine)
+		for {
+			line, err := lines.next()
+			if err != nil {
+				return
+			}
 			if !strings.HasPrefix(line, "data: ") {
 				continue
 			}

@@ -62,6 +62,7 @@ attach.cost_rate_limit.burst
 attach.cost_rate_limit.disabled
 attach.cost_rate_limit.per_minute
 attach.listen
+attach.max_inject_bytes
 attach.multi_session.admin_identities
 attach.multi_session.allow_anonymous
 attach.multi_session.allow_non_admin_bash

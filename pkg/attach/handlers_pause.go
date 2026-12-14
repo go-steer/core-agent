@@ -35,12 +35,6 @@ import (
 // only flags and a short reason string.
 const pauseMaxBytes = 4 * 1024
 
-// resumeMaxBytes caps the POST /resume body. Sized like inject
-// (injectMaxBytes): the steer text IS an injected message, and an
-// operator who can /inject 8 KiB should be able to say the same thing
-// as a resume instruction.
-const resumeMaxBytes = injectMaxBytes
-
 // registerPause wires the hold surface onto the mux.
 //
 // /pause is NOT drain-gated: parking a loop during shutdown is
@@ -99,7 +93,11 @@ func (h *handlers) doResume(w http.ResponseWriter, r *http.Request, entry *Entry
 	// common disposition (the operator looked, decided nothing needed
 	// to change, and let it carry on).
 	if r.ContentLength > 0 {
-		if err := readJSON(r, &req, resumeMaxBytes); err != nil {
+		// Same cap as /inject (Options.MaxInjectBytes):
+		// the steer text IS an injected message, and a caller who can
+		// /inject a payload should be able to say the same thing as a
+		// resume instruction.
+		if err := readJSON(r, &req, h.maxInjectBytes()); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}

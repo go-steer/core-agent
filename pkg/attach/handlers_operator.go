@@ -401,8 +401,9 @@ func (h *handlers) doReload(w http.ResponseWriter, r *http.Request, entry *Entry
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// decodePOST reads a length-capped JSON body. Shares the 8 KiB cap
-// with /inject + /wake bodies — operator nudges should be small.
+// decodePOST reads a length-capped JSON body. Operator control bodies
+// are small, so they share /wake's fixed 8 KiB cap; /inject and
+// /resume carry message text and take Options.MaxInjectBytes instead.
 func decodePOST(r *http.Request, out any) error {
 	body := http.MaxBytesReader(nil, r.Body, operatorPostMaxBytes)
 	defer func() { _ = body.Close() }()

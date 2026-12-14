@@ -1777,6 +1777,7 @@ func (s *runState) bindAndServeAttachServer(attachReg *attach.SessionRegistry, a
 		UnixSocket:      s.opts.attach.UnixSocket,
 		CostRateLimit:   costLimit,
 		ShutdownTimeout: attachShutdownTimeout,
+		MaxInjectBytes:  s.cfg.Attach.MaxInjectBytes,
 		Auth: attach.AuthConfig{
 			TLSCertFile:  s.opts.attach.TLSCert,
 			TLSKeyFile:   s.opts.attach.TLSKey,

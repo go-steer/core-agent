@@ -169,7 +169,8 @@ func TestAttachConfig_MaxInjectBytes(t *testing.T) {
 		t.Errorf("default MaxInjectBytes = %d, want 0 (library default)", got)
 	}
 
-	// Validation: negative rejected; zero and positive accepted.
+	// Validation: negative and above the ceiling rejected; zero and
+	// positive up to the ceiling accepted.
 	for _, tc := range []struct {
 		n       int64
 		wantErr bool
@@ -177,7 +178,9 @@ func TestAttachConfig_MaxInjectBytes(t *testing.T) {
 		{-1, true},
 		{0, false},
 		{1024, false},
-		{1 << 20, false},
+		{AttachMaxInjectBytesCeiling, false},
+		{AttachMaxInjectBytesCeiling + 1, true},
+		{1 << 20, true},
 	} {
 		c := DefaultConfig()
 		c.Attach.MaxInjectBytes = tc.n

@@ -260,7 +260,8 @@ type Options struct {
 	// MaxInjectBytes caps the request body of POST /inject and
 	// POST /resume, in bytes (#1676). A larger body is refused with
 	// 400 "request body too large (max N bytes)". Zero means
-	// DefaultMaxInjectBytes (64 KiB); negative is a NewServer error.
+	// DefaultMaxInjectBytes (64 KiB); negative or above
+	// MaxInjectBytesCeiling (128 KiB) is a NewServer error.
 	// POST /wake keeps its own fixed 8 KiB cap.
 	//
 	// Operators set this via config.AttachConfig.MaxInjectBytes.
@@ -379,8 +380,8 @@ func NewServer(opts Options) (*Server, error) {
 	if opts.ShutdownTimeout == 0 {
 		opts.ShutdownTimeout = 5 * time.Second
 	}
-	if opts.MaxInjectBytes < 0 {
-		return nil, fmt.Errorf("attach: Server: Options.MaxInjectBytes=%d must be >= 0 (0 = default %d)", opts.MaxInjectBytes, DefaultMaxInjectBytes)
+	if opts.MaxInjectBytes < 0 || opts.MaxInjectBytes > MaxInjectBytesCeiling {
+		return nil, fmt.Errorf("attach: Server: Options.MaxInjectBytes=%d must be between 0 and %d (0 = default %d)", opts.MaxInjectBytes, MaxInjectBytesCeiling, DefaultMaxInjectBytes)
 	}
 	if opts.MaxInjectBytes == 0 {
 		opts.MaxInjectBytes = DefaultMaxInjectBytes

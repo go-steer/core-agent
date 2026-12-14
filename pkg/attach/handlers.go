@@ -44,6 +44,15 @@ import (
 // what one request can make the daemon buffer.
 const DefaultMaxInjectBytes int64 = 64 * 1024
 
+// MaxInjectBytesCeiling is the largest Options.MaxInjectBytes NewServer
+// accepts (config.AttachMaxInjectBytesCeiling, the same number). An
+// accepted inject comes back out of GET /events as one SSE data line,
+// and attachclient reads a line with a 1 MiB bufio.Scanner. JSON
+// encoding can grow text up to six-fold (`&`, `<`, `>` and control
+// bytes become \u00XX), so 128 KiB keeps the worst case, about 768 KiB
+// plus the frame envelope, under that limit.
+const MaxInjectBytesCeiling int64 = 128 * 1024
+
 // wakeMaxBytes caps the size of the POST /wake body. Wake bodies are
 // tiny (optional target + optional prompt) and a wake that carries
 // real context should be an inject, so /wake keeps its own fixed

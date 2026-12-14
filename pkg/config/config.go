@@ -2170,21 +2170,33 @@ type AttachConfig struct {
 
 	// MaxInjectBytes caps the request body of POST /inject and POST
 	// /resume, in bytes (#1676). Omitted/0 keeps the library default
-	// (attach.DefaultMaxInjectBytes, 64 KiB); negative fails
-	// validation. POST /wake keeps its fixed 8 KiB cap.
+	// (attach.DefaultMaxInjectBytes, 64 KiB); negative or above
+	// AttachMaxInjectBytesCeiling (128 KiB) fails validation. POST
+	// /wake keeps its fixed 8 KiB cap.
 	MaxInjectBytes int64 `json:"max_inject_bytes,omitempty"`
 }
 
+// AttachMaxInjectBytesCeiling is the largest attach.max_inject_bytes
+// accepted. An accepted inject comes back out of GET /events as one
+// SSE data line, and the attach client reads a line with a 1 MiB
+// bufio.Scanner (internal/attachclient). JSON encoding can grow text
+// up to six-fold (`&`, `<`, `>` and control bytes become \u00XX), so
+// 128 KiB keeps the worst case, about 768 KiB plus the frame envelope,
+// under that limit: a larger cap could accept a message that ends
+// every stream replaying it.
+const AttachMaxInjectBytesCeiling int64 = 128 * 1024
+
 // validateTuning checks the attach listener's numeric tuning fields.
-// Zero always means "library default", so only negatives are refused.
+// Zero always means "library default", so only negatives (and an
+// inject cap above AttachMaxInjectBytesCeiling) are refused.
 func (a *AttachConfig) validateTuning() error {
 	if rl := a.CostRateLimit; rl != nil {
 		if rl.PerMinute < 0 || rl.Burst < 0 {
 			return fmt.Errorf("config: attach.cost_rate_limit: per_minute (%d) and burst (%d) must be >= 0 (0 = library default; use disabled: true to turn enforcement off)", rl.PerMinute, rl.Burst)
 		}
 	}
-	if a.MaxInjectBytes < 0 {
-		return fmt.Errorf("config: attach.max_inject_bytes (%d) must be >= 0 (0 = library default, 64 KiB)", a.MaxInjectBytes)
+	if a.MaxInjectBytes < 0 || a.MaxInjectBytes > AttachMaxInjectBytesCeiling {
+		return fmt.Errorf("config: attach.max_inject_bytes (%d) must be between 0 and %d (0 = library default, 64 KiB)", a.MaxInjectBytes, AttachMaxInjectBytesCeiling)
 	}
 	return nil
 }

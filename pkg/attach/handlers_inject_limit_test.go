@@ -21,6 +21,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/go-steer/core-agent/v3/pkg/config"
 )
 
 // The POST /inject body cap is configurable (#1676). It was a fixed
@@ -107,7 +109,7 @@ func TestInjectLimit_DefaultIs64KiB(t *testing.T) {
 
 func TestInjectLimit_ConfiguredValueIsHonoured(t *testing.T) {
 	t.Parallel()
-	for _, limit := range []int64{1024, 256 * 1024} {
+	for _, limit := range []int64{1024, 96 * 1024} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {
 			t.Parallel()
 			ag := &stubRegistrant{app: "core-agent", user: "u", sid: "s1"}
@@ -150,7 +152,7 @@ func TestInjectLimit_WakeUnchanged(t *testing.T) {
 		opts Options
 	}{
 		{"default inject cap", Options{}},
-		{"raised inject cap", Options{MaxInjectBytes: 1 << 20}},
+		{"raised inject cap", Options{MaxInjectBytes: MaxInjectBytesCeiling}},
 		{"lowered inject cap", Options{MaxInjectBytes: 1024}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -160,6 +162,28 @@ func TestInjectLimit_WakeUnchanged(t *testing.T) {
 			assertCap(t, base+"/wake", "prompt", wakeMaxBytes)
 		})
 	}
+}
+
+// TestInjectLimit_Ceiling: a cap above MaxInjectBytesCeiling is refused,
+// because an accepted inject must fit one /events SSE line, which
+// attachclient reads with a 1 MiB scanner, even when JSON escaping
+// grows every byte six-fold. The config package bounds the field with
+// the same number.
+func TestInjectLimit_Ceiling(t *testing.T) {
+	t.Parallel()
+	if MaxInjectBytesCeiling != config.AttachMaxInjectBytesCeiling {
+		t.Fatalf("MaxInjectBytesCeiling = %d, config.AttachMaxInjectBytesCeiling = %d: they must match", MaxInjectBytesCeiling, config.AttachMaxInjectBytesCeiling)
+	}
+	const scannerMax, envelope = 1 << 20, 64 << 10
+	if 6*MaxInjectBytesCeiling+envelope > scannerMax {
+		t.Fatalf("worst-case encoded inject %d B plus envelope exceeds the client's %d B line limit", 6*MaxInjectBytesCeiling, scannerMax)
+	}
+	if _, err := NewServer(Options{Registry: NewSessionRegistry(), Addr: "127.0.0.1:0", MaxInjectBytes: MaxInjectBytesCeiling + 1}); err == nil {
+		t.Fatal("NewServer(MaxInjectBytes: ceiling+1): want error, got nil")
+	}
+	ag := &stubRegistrant{app: "core-agent", user: "u", sid: "s1"}
+	base := limitFixture(t, ag, Options{MaxInjectBytes: MaxInjectBytesCeiling})
+	assertCap(t, base+"/inject", "message", MaxInjectBytesCeiling)
 }
 
 func TestInjectLimit_NegativeIsRejected(t *testing.T) {

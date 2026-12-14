@@ -46,11 +46,12 @@ const DefaultMaxInjectBytes int64 = 64 * 1024
 
 // MaxInjectBytesCeiling is the largest Options.MaxInjectBytes NewServer
 // accepts (config.AttachMaxInjectBytesCeiling, the same number). An
-// accepted inject comes back out of GET /events as one SSE data line,
-// and attachclient reads a line with a 1 MiB bufio.Scanner. JSON
-// encoding can grow text up to six-fold (`&`, `<`, `>` and control
-// bytes become \u00XX), so 128 KiB keeps the worst case, about 768 KiB
-// plus the frame envelope, under that limit.
+// accepted inject comes back out of GET /events inside one SSE data
+// line, grown up to six-fold by JSON escaping (`&`, `<`, `>` and
+// control bytes become \u00XX), and the inbox can coalesce several
+// queued injects into one turn's event. 128 KiB bounds one request's
+// share; attachclient's line limit (maxSSELine, 16 MiB) leaves room for
+// a turn that carries many of them.
 const MaxInjectBytesCeiling int64 = 128 * 1024
 
 // wakeMaxBytes caps the size of the POST /wake body. Wake bodies are

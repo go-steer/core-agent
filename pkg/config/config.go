@@ -2178,12 +2178,11 @@ type AttachConfig struct {
 
 // AttachMaxInjectBytesCeiling is the largest attach.max_inject_bytes
 // accepted. An accepted inject comes back out of GET /events as one
-// SSE data line, and the attach client reads a line with a 1 MiB
-// bufio.Scanner (internal/attachclient). JSON encoding can grow text
-// up to six-fold (`&`, `<`, `>` and control bytes become \u00XX), so
-// 128 KiB keeps the worst case, about 768 KiB plus the frame envelope,
-// under that limit: a larger cap could accept a message that ends
-// every stream replaying it.
+// SSE data line, grown up to six-fold by JSON escaping (`&`, `<`, `>`
+// and control bytes become \u00XX), and the agent's inbox can coalesce
+// several queued injects into one turn's event. 128 KiB bounds one
+// request's share; the attach client's SSE line limit (16 MiB,
+// internal/attachclient) leaves room for a turn that carries many.
 const AttachMaxInjectBytesCeiling int64 = 128 * 1024
 
 // validateTuning checks the attach listener's numeric tuning fields.

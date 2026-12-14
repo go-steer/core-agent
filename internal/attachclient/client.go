@@ -70,6 +70,17 @@ type Client struct {
 //
 // Use NewWithCredentials to construct a Client with a non-Bearer auth
 // strategy (Cloud Run IAM, IAP, …).
+
+// maxSSELine bounds one SSE line the stream readers accept. Each event
+// is one `data:` line, and one user event can carry every inject the
+// agent's inbox coalesced into a turn — several at up to
+// attach.MaxInjectBytesCeiling each, grown up to six-fold by JSON
+// escaping. 1 MiB (the old bound) could be passed by a few queued
+// machine injects, and a line over the bound ends the stream on an
+// event that every reconnect replays. The scanner grows its buffer only
+// as far as a line needs, so the bound costs nothing until used.
+const maxSSELine = 16 << 20
+
 func New(parsed *ParsedURL, token string, timeout time.Duration) *Client {
 	c := NewWithCredentials(parsed, BearerCreds{Token: token}, timeout)
 	c.Token = token
@@ -765,7 +776,7 @@ func (c *Client) Stream(ctx context.Context, sessionPath string, since int64) (<
 		defer close(out)
 		defer func() { _ = resp.Body.Close() }()
 		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		scanner.Buffer(make([]byte, 0, 64*1024), maxSSELine)
 		// SSE wire format groups an event-type line (optional, defaults
 		// to "message") with the data line(s) until a blank-line
 		// separator. We track the in-progress event name and reset on
@@ -909,7 +920,7 @@ func (c *Client) PromptStream(ctx context.Context, sessionPath string) (<-chan a
 		defer close(out)
 		defer func() { _ = resp.Body.Close() }()
 		scanner := bufio.NewScanner(resp.Body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		scanner.Buffer(make([]byte, 0, 64*1024), maxSSELine)
 		for scanner.Scan() {
 			line := scanner.Text()
 			if !strings.HasPrefix(line, "data: ") {

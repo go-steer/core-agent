@@ -165,10 +165,10 @@ func TestInjectLimit_WakeUnchanged(t *testing.T) {
 }
 
 // TestInjectLimit_Ceiling: a cap above MaxInjectBytesCeiling is refused,
-// because an accepted inject must fit one /events SSE line, which
-// attachclient reads with a 1 MiB scanner, even when JSON escaping
-// grows every byte six-fold. The config package bounds the field with
-// the same number.
+// so one inject, even grown six-fold by JSON escaping, stays a small
+// share of the /events line attachclient reads (maxSSELine, 16 MiB) —
+// room for a turn whose event coalesces many queued injects. The
+// config package bounds the field with the same number.
 func TestInjectLimit_Ceiling(t *testing.T) {
 	t.Parallel()
 	if MaxInjectBytesCeiling != config.AttachMaxInjectBytesCeiling {

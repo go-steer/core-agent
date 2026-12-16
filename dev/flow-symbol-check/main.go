@@ -56,6 +56,7 @@ type pkgIndex struct {
 	modulePath string
 	byRelPath  map[string]string
 	byPkgName  map[string][]string
+	stdPkgs    map[string]bool
 }
 
 type symbolRef struct {
@@ -73,10 +74,16 @@ func (r symbolRef) target() string {
 
 var (
 	inlineCodeRe = regexp.MustCompile("`([^`]+)`")
+	// Strips URLs so web links inside inline code are never misparsed as Go import paths.
+	urlRe = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://\S+`)
+	// Normalizes pointer-receiver method expressions like (*agent.Agent).Run -> agent.Agent.Run.
+	ptrRecvRe = regexp.MustCompile(`\(\*\s*([A-Za-z0-9_./-]+)\s*\)\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)`)
 	// Matches full import-path qualified symbols, e.g. google.golang.org/adk/v2/runner.Runner.Run.
 	fullImportSymRe = regexp.MustCompile(`(?:[a-z0-9-]+\.)+[a-z0-9-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*`)
 	// Matches repo-relative package-path qualified symbols, e.g. pkg/permissions.FromConfig.
 	relPathSymRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_./-])((?:pkg|internal|cmd|dev|examples)(?:/[A-Za-z0-9_.-]+)+)\.([A-Z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)`)
+	// Matches non-repo multi-segment package paths such as Go stdlib subpackages (e.g. net/http.Client, io/fs.FS).
+	subpkgSymRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_./-])([a-z][a-z0-9_]*(?:/[a-z][a-z0-9_-]*)+)\.([A-Z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)`)
 	// Matches short package-name qualified symbols, e.g. permissions.FromConfig or agent.Agent.Run.
 	shortPkgSymRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_./-])([a-z][a-z0-9_]*)\.([A-Z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)`)
 )
@@ -164,10 +171,16 @@ func loadPackageIndex(dir string) (*pkgIndex, error) {
 		return nil, err
 	}
 
+	stdPkgs, err := listStdPackages(dir)
+	if err != nil {
+		return nil, err
+	}
+
 	idx := &pkgIndex{
 		modulePath: modPath,
 		byRelPath:  make(map[string]string, len(pkgs)),
 		byPkgName:  make(map[string][]string, len(pkgs)),
+		stdPkgs:    stdPkgs,
 	}
 	seenName := make(map[string]map[string]bool)
 	for _, p := range pkgs {
@@ -236,6 +249,31 @@ func listPackages(dir string) ([]listedPackage, error) {
 	return pkgs, nil
 }
 
+func listStdPackages(dir string) (map[string]bool, error) {
+	cmd := exec.Command("go", "list", "std")
+	cmd.Dir = dir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("go list std: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+
+	std := make(map[string]bool)
+	scanner := bufio.NewScanner(&stdout)
+	for scanner.Scan() {
+		p := strings.TrimSpace(scanner.Text())
+		if p == "" || strings.HasPrefix(p, "vendor/") || strings.HasPrefix(p, "internal/") || strings.Contains(p, "/internal/") {
+			continue
+		}
+		std[p] = true
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan go list std: %w", err)
+	}
+	return std, nil
+}
+
 func collectAllRefs(dir string, files []string, idx *pkgIndex) ([]symbolRef, []string, error) {
 	var all []symbolRef
 	var emptyFiles []string
@@ -300,8 +338,11 @@ func extractFileRefs(path, displayPath string, idx *pkgIndex) ([]symbolRef, erro
 }
 
 func extractSpanRefs(file string, line int, span string, idx *pkgIndex) []symbolRef {
+	cleaned := urlRe.ReplaceAllString(span, " ")
+	cleaned = ptrRecvRe.ReplaceAllString(cleaned, "$1.$2")
+
 	var refs []symbolRef
-	consumed := make([]bool, len(span))
+	consumed := make([]bool, len(cleaned))
 
 	markConsumed := func(start, end int) {
 		for i := start; i < end && i < len(consumed); i++ {
@@ -318,32 +359,29 @@ func extractSpanRefs(file string, line int, span string, idx *pkgIndex) []symbol
 	}
 
 	// 1. Full import-path qualified symbols (e.g. google.golang.org/adk/v2/runner.Runner.Run).
-	// Skip URL spans (containing "://") so web links are not misparsed as import paths.
-	if !strings.Contains(span, "://") {
-		for _, loc := range fullImportSymRe.FindAllStringIndex(span, -1) {
-			raw := span[loc[0]:loc[1]]
-			imp, sym, ok := splitImportAndSymbol(raw)
-			if !ok {
-				continue
-			}
-			markConsumed(loc[0], loc[1])
-			refs = append(refs, symbolRef{
-				File:       file,
-				Line:       line,
-				Raw:        raw,
-				ImportPath: imp,
-				Symbol:     sym,
-			})
+	for _, loc := range fullImportSymRe.FindAllStringIndex(cleaned, -1) {
+		raw := cleaned[loc[0]:loc[1]]
+		imp, sym, ok := splitImportAndSymbol(raw)
+		if !ok {
+			continue
 		}
+		markConsumed(loc[0], loc[1])
+		refs = append(refs, symbolRef{
+			File:       file,
+			Line:       line,
+			Raw:        raw,
+			ImportPath: imp,
+			Symbol:     sym,
+		})
 	}
 
 	// 2. Repo-relative package-path qualified symbols (e.g. pkg/permissions.FromConfig).
-	for _, loc := range relPathSymRe.FindAllStringSubmatchIndex(span, -1) {
+	for _, loc := range relPathSymRe.FindAllStringSubmatchIndex(cleaned, -1) {
 		if isConsumed(loc[2], loc[5]) {
 			continue
 		}
-		relPkg := span[loc[2]:loc[3]]
-		sym := span[loc[4]:loc[5]]
+		relPkg := cleaned[loc[2]:loc[3]]
+		sym := cleaned[loc[4]:loc[5]]
 		raw := relPkg + "." + sym
 		markConsumed(loc[2], loc[5])
 		imp, ok := idx.byRelPath[relPkg]
@@ -365,35 +403,21 @@ func extractSpanRefs(file string, line int, span string, idx *pkgIndex) []symbol
 		})
 	}
 
-	// 3. Short package-name qualified symbols (e.g. permissions.FromConfig).
-	// Unknown package names are passed through to `go doc` so stdlib symbols
-	// (e.g. context.WithoutCancel) resolve while renamed/removed packages or
-	// typos fail loudly instead of being silently skipped.
-	for _, loc := range shortPkgSymRe.FindAllStringSubmatchIndex(span, -1) {
+	// 3. Stdlib subpackage qualified symbols (e.g. net/http.Client, io/fs.FS).
+	for _, loc := range subpkgSymRe.FindAllStringSubmatchIndex(cleaned, -1) {
 		if isConsumed(loc[2], loc[5]) {
 			continue
 		}
-		pkgName := span[loc[2]:loc[3]]
-		sym := span[loc[4]:loc[5]]
-		raw := pkgName + "." + sym
+		pkgPath := cleaned[loc[2]:loc[3]]
+		sym := cleaned[loc[4]:loc[5]]
+		raw := pkgPath + "." + sym
 		markConsumed(loc[2], loc[5])
-		paths, ok := idx.byPkgName[pkgName]
-		if !ok {
-			refs = append(refs, symbolRef{
-				File:       file,
-				Line:       line,
-				Raw:        raw,
-				ImportPath: pkgName,
-				Symbol:     sym,
-			})
-			continue
-		}
-		if len(paths) > 1 {
+		if !idx.stdPkgs[pkgPath] {
 			refs = append(refs, symbolRef{
 				File: file,
 				Line: line,
 				Raw:  raw,
-				Err:  fmt.Sprintf("ambiguous package name %q (matches %s); qualify with its repo-relative path", pkgName, strings.Join(paths, ", ")),
+				Err:  fmt.Sprintf("unknown package path %q", pkgPath),
 			})
 			continue
 		}
@@ -401,12 +425,61 @@ func extractSpanRefs(file string, line int, span string, idx *pkgIndex) []symbol
 			File:       file,
 			Line:       line,
 			Raw:        raw,
-			ImportPath: paths[0],
+			ImportPath: pkgPath,
 			Symbol:     sym,
 		})
 	}
 
+	// 4. Short package-name qualified symbols (e.g. permissions.FromConfig, context.WithoutCancel).
+	// Resolved strictly against this module's packages and Go stdlib so a renamed
+	// or removed repo package cannot silently bind to a third-party dependency.
+	for _, loc := range shortPkgSymRe.FindAllStringSubmatchIndex(cleaned, -1) {
+		if isConsumed(loc[2], loc[5]) {
+			continue
+		}
+		pkgName := cleaned[loc[2]:loc[3]]
+		sym := cleaned[loc[4]:loc[5]]
+		raw := pkgName + "." + sym
+		markConsumed(loc[2], loc[5])
+		refs = append(refs, resolveShortPkgRef(file, line, pkgName, sym, raw, idx))
+	}
+
 	return refs
+}
+
+func resolveShortPkgRef(file string, line int, pkgName, sym, raw string, idx *pkgIndex) symbolRef {
+	if paths, ok := idx.byPkgName[pkgName]; ok {
+		if len(paths) > 1 {
+			return symbolRef{
+				File: file,
+				Line: line,
+				Raw:  raw,
+				Err:  fmt.Sprintf("ambiguous package name %q (matches %s); qualify with its repo-relative path", pkgName, strings.Join(paths, ", ")),
+			}
+		}
+		return symbolRef{
+			File:       file,
+			Line:       line,
+			Raw:        raw,
+			ImportPath: paths[0],
+			Symbol:     sym,
+		}
+	}
+	if idx.stdPkgs[pkgName] {
+		return symbolRef{
+			File:       file,
+			Line:       line,
+			Raw:        raw,
+			ImportPath: pkgName,
+			Symbol:     sym,
+		}
+	}
+	return symbolRef{
+		File: file,
+		Line: line,
+		Raw:  raw,
+		Err:  fmt.Sprintf("unknown package %q (not in this module or Go stdlib; qualify external packages with their full import path)", pkgName),
+	}
 }
 
 func splitImportAndSymbol(raw string) (string, string, bool) {
@@ -477,7 +550,7 @@ func verifyWithGoDoc(dir string, refs []symbolRef) map[string]string {
 }
 
 func runGoDoc(dir, target string) string {
-	cmd := exec.Command("go", "doc", target)
+	cmd := exec.Command("go", "doc", "-c", target)
 	cmd.Dir = dir
 	var stderr bytes.Buffer
 	cmd.Stdout = io.Discard

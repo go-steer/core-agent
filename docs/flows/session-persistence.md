@@ -19,7 +19,7 @@ This walkthrough traces how sessions are persisted to durable storage, tailed li
 - **Reads (`eventlog.Stream`):**
   - `eventlog.Stream.Since` queries `agent_eventlog` (`seq > fromSeq`, filtered by `eventlog.ForSession`, `eventlog.WithSessionTree`, `eventlog.WithBranchPrefix`, `eventlog.WithAuthor`, `eventlog.WithLimit`) and hydrates ADK events via `google.golang.org/adk/v2/session.Service.Get` on `eventlog.Handle.Service`.
   - `eventlog.Stream.Watch` polls SQL at `eventlog.WithWatchInterval` (default 200ms) or subscribes via `eventlog.Transcript.Subscribe` on external backends without polling.
-  - `pkg/attach` type-asserts optional extensions (`eventlog.BranchLister.Branches`, `LatestSeq`, `NthNewestSeq`) to bound replay tails and order terminal frames.
+  - `pkg/attach` type-asserts optional stream extensions (`eventlog.BranchLister.Branches` and `NthNewestSeq`) to bound replay tails and enforce terminal-frame ordering barriers (`LatestSeq` is used internally by `pkg/eventlog` for external transcripts).
 - **Spend ledger (`eventlog.SpendStore`):** `compose.DailySpendLedger.InstallOnTracker` appends priced turns via `eventlog.SpendStore.Append` / `eventlog.SpendStore.AppendBatch`. Queries include `eventlog.SpendStore.Fold`, `eventlog.SpendStore.FoldTree`, `eventlog.SpendStore.FoldSince` (process-wide rolling 24h cap for `--max-daily-cost-usd`), `eventlog.SpendStore.History`, and `eventlog.SpendStore.HistoryTree` (restoring a resumed session's `usage.Tracker` without re-pricing).
 
 ## 3. ACL persistence and lazy resume on daemon restart

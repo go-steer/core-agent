@@ -70,7 +70,8 @@ func TestRunValidWalkthroughPasses(t *testing.T) {
 	dir := setupFixtureModule(t)
 	writeFile(t, filepath.Join(dir, "docs", "flows", "sample.md"), `# Sample flow
 
-Calls `+"`alpha.FromConfig`"+`, then `+"`alpha.Gate.Check`"+`, checks `+"`alpha.Gate.Mode`"+`,
+Calls `+"`alpha.FromConfig`"+`, then `+"`alpha.Gate.Check`"+`, `+"`(*alpha.Gate).Check`"+`, checks `+"`alpha.Gate.Mode`"+`,
+uses `+"`net/http.Client`"+` and `+"`(*net/http.Client).Do`"+`,
 and qualifies `+"`pkg/dup1.One`"+` and `+"`pkg/dup2.Two`"+`.
 
 Ignores filenames like `+"`config.json`"+`, `+"`main.go`"+`, flags like `+"`--serve`"+`,
@@ -87,7 +88,7 @@ alpha.DoesNotExist()
 	if code != 0 {
 		t.Fatalf("expected exit 0, got %d\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "6 symbol references") {
+	if !strings.Contains(stdout.String(), "9 symbol references") {
 		t.Fatalf("unexpected stdout: %s", stdout.String())
 	}
 }
@@ -157,8 +158,38 @@ func TestRunFailsOnUnknownShortPackageName(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("expected exit 1, got %d\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "missingpkg.Func") {
-		t.Fatalf("expected missing short package in stderr, got:\n%s", stderr.String())
+	if !strings.Contains(stderr.String(), "unknown package") {
+		t.Fatalf("expected unknown package error in stderr, got:\n%s", stderr.String())
+	}
+}
+
+func TestRunFailsOnWrongCaseSymbol(t *testing.T) {
+	dir := setupFixtureModule(t)
+	writeFile(t, filepath.Join(dir, "docs", "flows", "wrongcase.md"), "Calls `alpha.Fromconfig` and `alpha.Gate.check`.\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-dir", dir}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "alpha.Fromconfig") || !strings.Contains(stderr.String(), "alpha.Gate.check") {
+		t.Fatalf("expected both wrong-case symbols in stderr, got:\n%s", stderr.String())
+	}
+}
+
+func TestRunFailsOnInvalidStdlibSubpackageAndPointerReceiver(t *testing.T) {
+	dir := setupFixtureModule(t)
+	writeFile(t, filepath.Join(dir, "docs", "flows", "subpkg.md"), "Calls `net/http.NonExistent`, `io/fs.Bogus`, `bogus/subpkg.Foo`, and `(*alpha.Gate).NonExistent`.\n")
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-dir", dir}, &stdout, &stderr)
+	if code != 1 {
+		t.Fatalf("expected exit 1, got %d\nstdout: %s\nstderr: %s", code, stdout.String(), stderr.String())
+	}
+	for _, want := range []string{"net/http.NonExistent", "io/fs.Bogus", "bogus/subpkg.Foo", "alpha.Gate.NonExistent"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("expected %q in stderr, got:\n%s", want, stderr.String())
+		}
 	}
 }
 

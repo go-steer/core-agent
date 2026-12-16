@@ -6,7 +6,7 @@ This walkthrough traces how a daemon serves sessions over HTTP/SSE (`--attach-li
 
 ## 1. Server wiring (`cmd/core-agent`, `pkg/compose`, `pkg/attachadapter`)
 
-1. `compose.BuildAttachOptions` merges CLI flags over `config.Config.Attach` into `attach.Options`.
+1. `compose.BuildAttachOptions` expands environment variables on `config.Config.Attach` into `compose.AttachOptions`; `cmd/core-agent` overlays CLI flags onto it and maps the result into `attach.Options`.
 2. `compose.BuildMultiSessionAuthnWithToken` constructs the `auth.Authenticator` (`auth.NewBearerTokenAuth` over `auth.LoadUsersFile` or single-token identity) and fallback `auth.Caller`.
 3. Each `*agent.Agent` is wrapped by `attachadapter.New` (with `attachadapter.WithPromptBroker`, `attachadapter.WithMemoryProvider`, `attachadapter.WithSkillsProvider`, `attachadapter.WithMCPProvider`, `attachadapter.WithPricingProvider`, `attachadapter.WithReloader`, `attachadapter.WithReplanner`) and registered in `attach.SessionRegistry` via `attach.SessionRegistry.Register` or `attach.SessionRegistry.RegisterOwnedWithCancel`.
 4. Multi-session daemons wire `compose.BuildSessionFactory` and `compose.BuildSessionResumer` onto `attach.Options`. Optional peer hubs construct `attach.NewPeerRegistry` / `attach.NewPeerRegistryWithState`; spoke daemons self-register via `attach.NewPeerClient`.

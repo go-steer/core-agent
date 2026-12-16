@@ -57,7 +57,7 @@ permissions:
 #                         terraform, release notes
 #   lint                  gofmt, golangci-lint, go vet
 #   go mod tidy is clean  go mod tidy, the offline GKE drill
-#   govulncheck           govulncheck, licenses, apidiff
+#   govulncheck           govulncheck, licenses, apidiff, flow-symbols
 #
 # A check is placed by where there is time for it, not by the lane's
 # name: every lane is a required check, so a step gates the merge
@@ -148,10 +148,6 @@ jobs:
       - name: Code map
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-code-map
-      # Every Go symbol named in docs/flows/*.md resolves via `go doc` (#1688).
-      - name: Flow walkthrough symbols
-        if: steps.classify.outputs.go_required != 'false'
-        run: dev/ci/presubmits/verify-flow-symbols
       - name: Test
         if: steps.classify.outputs.go_required != 'false'
         # Provider-gated tests (anthropic-vertex) skip cleanly in CI
@@ -300,6 +296,11 @@ jobs:
       - name: API compatibility (apidiff)
         if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true' || steps.classify.outputs.breaking_fragment_changed == 'true'
         run: dev/ci/presubmits/verify-apidiff
+      # Every Go symbol named in docs/flows/*.md resolves via `go doc -c` (#1688).
+      # Rides the shortest required lane (`govulncheck`) rather than lengthening `test`.
+      - name: Flow walkthrough symbols
+        if: steps.classify.outputs.go_required != 'false'
+        run: dev/ci/presubmits/verify-flow-symbols
       - name: Non-Go fast path
         if: steps.classify.outputs.go_required == 'false'
         run: echo "non-Go change — no Go to scan"

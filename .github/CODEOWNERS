@@ -1,0 +1,19 @@
+# Paths surveyor never approves: the files that define the merge gate.
+# A pull request touching one gets surveyor's review but not its approval,
+# so it's left for a person to look at. Branch protection doesn't require
+# approvals or code-owner review yet, so this only decides where surveyor's
+# approval appears; nothing here blocks a merge.
+#
+# The required checks are workflow steps that run dev/ci/presubmits/*,
+# which exec dev/tools/*, so those scripts are part of the gate too.
+#
+# GitHub reads this file from the base branch, so a pull request that
+# edits it is judged by the version already on main. GitHub Apps can't be
+# code owners, so no bot approval clears an entry here.
+
+/.github/CODEOWNERS     @mastersingh24
+/.github/workflows/     @mastersingh24
+/.github/actions/       @mastersingh24
+/.github/surveyor.yaml  @mastersingh24
+/dev/ci/                @mastersingh24
+/dev/tools/             @mastersingh24

@@ -269,7 +269,7 @@ gh api repos/go-steer/core-agent/branches/main/protection/required_status_checks
 ```
 
 At v3.0.0 that is `test`, `lint`, `go mod tidy is clean`, `govulncheck`,
-`version fallback`, `review-gate`, `go toolchain` and `agent attribution`.
+`version fallback`, `review-gate / adversarial review`, `go toolchain` and `agent attribution`.
 
 Non-Go PRs are routed inside `.github/workflows/ci.yml` itself via
 `./.github/actions/classify-changes` (`dev/tools/verify-ci-routing --classify`):

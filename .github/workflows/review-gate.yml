@@ -12,99 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# review-gate: PRs that touch Go code must carry an "Adversarial
-# review" section in their body — the record that the skeptic pass
-# from AGENTS.md "How we develop" actually ran (findings fixed/pinned;
-# for bug fixes, the regression test verified to FAIL on pre-fix
-# code). Docs-only PRs are exempt. This is the tool-agnostic backstop
-# behind the .claude/settings.json PreToolUse hook: it catches PRs
-# from any client, and edits that strip the section re-fail on the
-# `edited` trigger.
+# review-gate: a pull request that changes code must carry the author's
+# adversarial review in its description, under a "## Adversarial review"
+# heading or in an "Adversarial review:" paragraph (the form the soak
+# dispatcher's commit bodies carry): the risks checked, what was found, and
+# what was done about each;
+# for a fix: pull request, that its regression test fails without the fix.
+# The check is the shared workflow in go-steer/.github, pinned by SHA; its
+# header documents the rules.
 name: review-gate
 
 on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 jobs:
   review-gate:
-    # Bot exemption (adversarial-review finding): lookout-pin-check
-    # opens weekly automated PRs that touch Go files (pricing-regen did
-    # too, until the price table moved to go-steer/core-models); once
-    # review-gate is a required check, an unexempted bot PR would sit
-    # at "Expected" forever. A skipped job satisfies branch
-    # protection, so bot PRs merge normally.
-    #
-    # go-steer-bot[bot] is the GitHub App those jobs authenticate
-    # as; the org forbids GITHUB_TOKEN from opening PRs, and
-    # GITHUB_TOKEN PRs never trigger required checks anyway. Adding a
-    # bot here is a deliberate act: it lets that identity land Go
-    # changes without the skeptic pass, so only add automation whose
-    # output is machine-generated and verified in-workflow.
-    #
-    # Deliberately an explicit allowlist, not `user.type == 'Bot'` —
-    # otherwise any third-party bot installed later (Dependabot,
-    # Renovate) would silently inherit the exemption.
-    if: >-
-      !contains(fromJSON('["github-actions[bot]", "go-steer-bot[bot]"]'),
-      github.event.pull_request.user.login)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require adversarial-review section on Go-touching PRs
-        env:
-          # Body and title via env, never interpolated into the script —
-          # PR metadata is attacker-controlled on public repos.
-          PR_BODY: ${{ github.event.pull_request.body }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          files=$(gh api "repos/$REPO/pulls/$PR_NUMBER/files" --paginate --jq '.[].filename')
-          if ! grep -qE '\.go$' <<<"$files"; then
-            echo "No Go changes — review gate not required."
-            exit 0
-          fi
-
-          # Extract the "## Adversarial review" section (or the self-dev soak
-          # dispatcher's "Adversarial review:" commit-body paragraph;
-          # fence-aware, stops at the next heading of level <= 2).
-          section=$(awk '
-            /^[[:space:]]*```/ { fence = !fence }
-            !fence && tolower($0) ~ /^##[[:space:]]+adversarial[[:space:]]+review([[:space:]:—-].*)?$/ {
-              in_sec = 1
-              next
-            }
-            !fence && tolower($0) ~ /^adversarial[[:space:]]+review:[[:space:]]*/ {
-              in_sec = 1
-              line = $0
-              sub(/^[Aa][Dd][Vv][Ee][Rr][Ss][Aa][Rr][Ii][Aa][Ll][[:space:]]+[Rr][Ee][Vv][Ii][Ee][Ww]:[[:space:]]*/, "", line)
-              print line
-              next
-            }
-            in_sec && !fence && /^##?[[:space:]]+/ { exit }
-            in_sec { print }
-          ' <<<"${PR_BODY:-}")
-
-          non_ws=$(printf '%s' "$section" | tr -d '[:space:]' | wc -c | tr -d '[:space:]')
-          if [[ "$non_ws" -lt 80 ]]; then
-            echo '::error::This PR touches Go code but its body lacks a substantive "## Adversarial review" section (need a "## Adversarial review" heading followed by at least 80 non-whitespace characters recording the skeptic pass and findings/dispositions per AGENTS.md "How we develop").'
-            exit 1
-          fi
-
-          # For fix: / fix(...) PRs, require explicit mention of pre-fix
-          # regression-test verification (or the documented exemption phrase).
-          fix_re='^fix(\([^)]+\))?!?:'
-          if [[ "${PR_TITLE:-}" =~ $fix_re ]]; then
-            if ! grep -qiE 'pre-fix|prefix-failure|before[[:space:]]+the[[:space:]]+fix|unfixed|passes[[:space:]]+before[[:space:]]+and[[:space:]]+after,[[:space:]]+by[[:space:]]+design' <<<"${PR_BODY:-}"; then
-              echo '::error::This is a fix: PR touching Go code, but the PR body does not record pre-fix regression test failure verification (see .agents/skills/prefix-failure-verification/SKILL.md). Patch the bug back, verify the new test fails before the fix, and record the pre-fix failure in the PR body.'
-              exit 1
-            fi
-          fi
-
-          echo "Adversarial-review section present (${non_ws} non-whitespace chars)."
+    permissions:
+      pull-requests: read
+    uses: go-steer/.github/.github/workflows/review-gate.yml@bf0be9faf6b54cd47ac72b979dec2b7dbba4a492 # main

@@ -195,14 +195,18 @@ error is not evidence about an assertion.
 test that legitimately passes both ways is fine. Declare it in the PR as
 "passes before and after, by design" rather than quietly omitting it.
 
-**What `review-gate` checks.** The required check verifies that the PR body of
-a Go-touching PR carries a `## Adversarial review` heading (or the soak
-dispatcher's `Adversarial review:` commit-body paragraph) with a non-trivial
-body (`>= 80` non-whitespace characters), and for `fix:` PRs a record of
-pre-fix failure verification (#1385). Docs-only PRs are exempt, and so are PRs
-authored by the automation bots (`go-steer-bot[bot]`, the GitHub App behind the
-weekly `lookout-pin-check` job, and `github-actions[bot]`). The substance of
-the review is still on you.
+**What `review-gate` checks.** The required check (`review-gate / adversarial
+review`, the shared workflow in
+[go-steer/.github](https://github.com/go-steer/.github/blob/main/.github/workflows/review-gate.yml))
+verifies that the PR body of a Go-touching PR carries a `## Adversarial review`
+heading (or the soak dispatcher's `Adversarial review:` commit-body paragraph)
+with a non-trivial body (`>= 80` non-whitespace characters, outside code
+fences and HTML comments), and for `fix:` PRs a record of pre-fix failure
+verification (#1385). Docs-only PRs are exempt, and so are PRs opened by the
+automation bots (`go-steer-bot[bot]`, the GitHub App behind the weekly
+`lookout-pin-check` job, and `github-actions[bot]`) when the bot authored every
+commit: anyone else's commit on the branch brings the gate back. The substance
+of the review is still on you.
 
 `dev/claude/settings-review-gate.json` is an optional Claude Code hook that
 blocks `gh pr create` at the terminal when the section is missing.

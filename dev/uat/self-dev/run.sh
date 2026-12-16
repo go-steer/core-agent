@@ -2144,8 +2144,9 @@ if [[ ${REPLAY} -eq 1 ]]; then
       bad "A10 no agent attribution in the PR title or body" \
         "$(grep -m1 '^PR title/body' "${ATTR_PR_OUT}" || echo "see ${ATTR_PR_OUT}")"
     fi
-    # CI's review-gate job, applied to the file: a Go change needs the
-    # section, matched the way .github/workflows/review-gate.yml matches it.
+    # CI's review-gate job, loosely, applied to the file: a Go change needs
+    # the section (the shared workflow in go-steer/.github also checks its
+    # length and a fix: PR's pre-fix line).
     # The body only, as the check reads it: a mention in the title passes
     # nothing there.
     if tail -n +2 "${PR_TEXT}" | grep -qi 'adversarial review'; then

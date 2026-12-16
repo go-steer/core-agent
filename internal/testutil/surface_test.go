@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -175,11 +176,13 @@ func isExemptFromAPISurface(rel string) bool {
 	return false
 }
 
-// TestReviewGateWorkflowRequiresHeadingAndFixVerification exercises the
-// awk + bash logic in .github/workflows/review-gate.yml against representative
-// PR bodies and titles so "no adversarial review done", a heading with an
-// empty body, or a fix: PR without pre-fix verification are rejected (#1385).
-func TestReviewGateWorkflowRequiresHeadingAndFixVerification(t *testing.T) {
+// TestReviewGateCallsSharedWorkflow pins how this repo runs review-gate:
+// a caller of the shared workflow in go-steer/.github, pinned by full commit
+// SHA, under the job id that makes the required check's name ("review-gate /
+// adversarial review"). The gate's rules and their cases (#1385: no bare
+// phrase, no trivial section, a fix: PR records its pre-fix failure, the soak
+// dispatcher's "Adversarial review:" paragraph passes) are tested there.
+func TestReviewGateCallsSharedWorkflow(t *testing.T) {
 	t.Parallel()
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
@@ -194,75 +197,14 @@ func TestReviewGateWorkflowRequiresHeadingAndFixVerification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read %s: %v", wfPath, err)
 	}
-	wfText := string(wfBytes)
-	idx := strings.Index(wfText, "# Extract the \"## Adversarial review\"")
-	if idx < 0 {
-		t.Fatalf("could not find section extractor in %s", wfPath)
-	}
-	var snippet strings.Builder
-	snippet.WriteString("set -euo pipefail\n")
-	for _, line := range strings.Split(wfText[idx:], "\n") {
-		trimmed := strings.TrimPrefix(line, "          ")
-		snippet.WriteString(trimmed)
-		snippet.WriteByte('\n')
-	}
-	script := snippet.String()
-
-	validBody := "## Summary\n\nFixes race.\n\n## Adversarial review\n\nSkeptic subagent over the staged diff. No correctness defects found after checking lock ordering and SQLite pragmas. Pre-fix failure verified.\n"
-
-	cases := []struct {
-		name    string
-		title   string
-		body    string
-		wantErr bool
-	}{
-		{
-			name:    "bare phrase without heading is rejected",
-			title:   "feat: add thing",
-			body:    "no adversarial review done",
-			wantErr: true,
-		},
-		{
-			name:    "heading with trivial body is rejected",
-			title:   "feat: add thing",
-			body:    "## Adversarial review\n\nLGTM\n## Next section\nMore text here that should not count toward the adversarial review section.",
-			wantErr: true,
-		},
-		{
-			name:    "fix PR without pre-fix mention is rejected",
-			title:   "fix(attach): close race",
-			body:    "## Adversarial review\n\nSkeptic subagent over the staged diff. Checked lock ordering, channel lifecycles, and goroutine teardown across all callers.",
-			wantErr: true,
-		},
-		{
-			name:    "feat PR with substantive section passes without pre-fix mention",
-			title:   "feat(attach): add endpoint",
-			body:    "## Adversarial review\n\nSkeptic subagent over the staged diff. Checked lock ordering, channel lifecycles, and goroutine teardown across all callers.",
-			wantErr: false,
-		},
-		{
-			name:    "fix PR with substantive section and pre-fix mention passes",
-			title:   "fix(attach): close race",
-			body:    validBody,
-			wantErr: false,
-		},
-		{
-			name:    "soak dispatcher PR with Adversarial review: commit paragraph passes",
-			title:   "fix(agent): fall back on empty summary",
-			body:    "## Commits\n\nAdversarial review: skeptic subagent checked lock ordering, nil-slice returns, and pre-fix test failure before the fix landed.\n",
-			wantErr: false,
-		},
-	}
-
-	for _, tc := range cases {
-		cmd := exec.Command("bash", "-c", script)
-		cmd.Env = append(os.Environ(), "PR_TITLE="+tc.title, "PR_BODY="+tc.body)
-		out, runErr := cmd.CombinedOutput()
-		if tc.wantErr && runErr == nil {
-			t.Errorf("%s: expected failure, got exit 0:\n%s", tc.name, out)
-		}
-		if !tc.wantErr && runErr != nil {
-			t.Errorf("%s: expected exit 0, got %v:\n%s", tc.name, runErr, out)
+	wf := string(wfBytes)
+	for _, want := range []*regexp.Regexp{
+		regexp.MustCompile(`(?m)^  review-gate:$`),
+		regexp.MustCompile(`(?m)^    uses: go-steer/\.github/\.github/workflows/review-gate\.yml@[0-9a-f]{40}(\s|$)`),
+		regexp.MustCompile(`(?m)^      pull-requests: read$`),
+	} {
+		if !want.MatchString(wf) {
+			t.Errorf("%s does not match %s", wfPath, want)
 		}
 	}
 }

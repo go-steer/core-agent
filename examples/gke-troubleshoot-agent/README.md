@@ -64,7 +64,9 @@ apply here too.
    *list* pass, so with `get` alone that pass saw zero objects and
    every inject arrived carrying an `enrichment_error stage=resolve`
    trailer instead of a warm bundle. It now grants `list` on
-   seventeen of the eighteen kinds lookout's enrichment lists, plus
+   nineteen of the twenty kinds lookout's enrichment lists (plus
+   `persistentvolumeclaims` and `horizontalpodautoscalers` for the
+   bundle's stuck-deletion and autoscaler checks), plus
    `get` on `pods/log`. Exactly one requirement is withheld: `list`
    on **Secrets**, which returns secret values cluster-wide and is
    not a grant a propose-only demo recipe should ask for. That gap is

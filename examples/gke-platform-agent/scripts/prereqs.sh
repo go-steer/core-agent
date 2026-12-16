@@ -370,7 +370,7 @@ export CONTENT_TAG="${CONTENT_TAG:-v5}"
 #
 # Two things worth knowing if you go and edit those blocks. The GHCR tag
 # for this repo's own images has NO leading `v` ("2.9.0"); lookout's
-# does ("v0.23.0"). And an OLDER daemon does not fail on a newer recipe —
+# does (e.g. "v0.47.0"). And an OLDER daemon does not fail on a newer recipe —
 # pkg/config has no DisallowUnknownFields, so it boots clean, drops the
 # blocks it does not know, and runs a persona instructing the model to
 # call tools it never registered.

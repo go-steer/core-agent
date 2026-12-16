@@ -19,7 +19,7 @@
 #
 # NAME: suffixed `-gke-troubleshoot` (the convention kube-platform-agent
 # already uses) because this is a NARROWED copy of lookout's shipped
-# `deploy/12-clusterrole-watcher.yaml@v0.21.0`, not a vendored one, and
+# `deploy/base/12-clusterrole-watcher.yaml@v0.47.0`, not a vendored one, and
 # a ClusterRole has exactly one namespace — the cluster. Under the bare
 # `lookout-watch` name, `kubectl apply -k` against a cluster already
 # running lookout would silently overwrite that install's role with
@@ -62,7 +62,7 @@
 #        `--storm=off` pin.
 #
 # 2. `list` ON SECRETS IS WITHHELD, and it is the only one of lookout's
-#    18 enrichment list requirements that is. That grant returns secret
+#    20 enrichment list requirements that is. That grant returns secret
 #    VALUES cluster-wide; it is the broadest rule in lookout's shipped
 #    file, and it is not one a propose-only demo recipe should ask an
 #    operator to accept. The cost is bounded and documented upstream
@@ -75,12 +75,14 @@
 #    TestWatcherRBACMatchesEnrichLists in recipe_test.go, which is this
 #    tree's stand-in for upstream's own deploy/12-vs-requirements test.
 #
-# Every other enrichment list requirement IS granted, nodes,
-# endpointslices and serviceaccounts included. Withholding them bought
-# nothing: they are cheap metadata reads (node and endpoint topology is
-# effectively public in-cluster; `serviceaccounts` list returns names
-# and secret *references*, never values), and the only effect was a
-# bundle silently missing sections.
+# Every other enrichment list requirement IS granted — nodes,
+# endpointslices, serviceaccounts, ingressclasses and storageclasses
+# included — plus `list` (never `watch`) on persistentvolumeclaims and
+# horizontalpodautoscalers, which v0.47.0's bundle reads for stuck-deletion
+# and foreign-replica-writer checks. Withholding them bought nothing: they
+# are cheap metadata reads (node, endpoint, PVC and HPA metadata carry no
+# secret data; `serviceaccounts` list returns names and secret *references*,
+# never values), and the only effect was a bundle silently missing sections.
 #
 # ---- the one grant that does carry real risk ----
 #
@@ -92,10 +94,10 @@
 # not an oversight. If your clusters cannot accept it, scope the
 # watcher to a namespaced Role in your overlay.
 #
-# What is NOT granted at all: nodes/proxy, metrics.k8s.io, HPAs,
+# What is NOT granted at all: nodes/proxy, metrics.k8s.io,
 # poddisruptionbudgets, Gateway API, webhook configurations and
 # cert-manager. Those serve lookout's other sources only — they are not
-# enrichment list requirements — and this recipe points at that
+# enrichment or bundle list requirements — and this recipe points at that
 # capability set rather than adopting it.
 #
 # And, unconditionally: no patch/update/delete on anything.
@@ -131,16 +133,25 @@ rules:
     resources: ["jobs", "cronjobs"]
     verbs: ["get", "list"]
   - apiGroups: [""]
-    # The bundle's edges section (reference-integrity checks).
-    # `list` only — ConfigMap values never leave lookout's emitter
-    # unsanitized, and only metadata + content hashes are ingested.
-    resources: ["services", "configmaps", "serviceaccounts"]
+    # The bundle's edges and radius sections (reference-integrity and
+    # stuck-deletion checks). `list` only — ConfigMap values never leave
+    # lookout's emitter unsanitized, and PVCs carry claim-binding/finalizer
+    # metadata only.
+    resources: ["services", "configmaps", "serviceaccounts", "persistentvolumeclaims"]
     verbs: ["list"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["list"]
   - apiGroups: ["networking.k8s.io"]
-    resources: ["ingresses"]
+    resources: ["ingresses", "ingressclasses"]
+    verbs: ["list"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["list"]
+  - apiGroups: ["autoscaling"]
+    # v0.47.0 bundle lists namespace HPAs for scale.foreign_writer checks;
+    # `list` only (no `watch`), so the autoscaling informer source stays off.
+    resources: ["horizontalpodautoscalers"]
     verbs: ["list"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     # Edges again: subject / roleRef existence checks, names only.

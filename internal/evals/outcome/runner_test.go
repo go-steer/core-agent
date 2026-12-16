@@ -23,6 +23,8 @@ import (
 	"time"
 
 	adkmodel "google.golang.org/adk/v2/model"
+
+	"github.com/go-steer/core-agent/v3/internal/effects"
 )
 
 type stubModel struct{ name string }
@@ -116,6 +118,28 @@ func TestNewRunnerDefaults(t *testing.T) {
 	}
 	if r.note == nil {
 		t.Error("a nil Progress left a nil note, which the first progress line would panic on")
+	}
+}
+
+// Server-native tools reported by --list-tools (such as v0.47.0's
+// k8s_explain_fields) must be classified as read-only by the runner's
+// effect predicate even though they are not in Surface.Tools, while
+// genuinely unknown tools remain ClassMutating.
+func TestNewRunnerPredicateClassifiesAdvertisedToolsReadOnly(t *testing.T) {
+	cfg := wiring(t)
+	cfg.Surface.Advertised = append(append([]string(nil), cfg.Surface.Tools...), "k8s_explain_fields")
+	r, err := NewRunner(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.pred("k8s_explain_fields"); got != effects.ClassReadOnly {
+		t.Errorf("pred(k8s_explain_fields) = %v, want %v", got, effects.ClassReadOnly)
+	}
+	if got := r.pred("k8s_triage_workload"); got != effects.ClassReadOnly {
+		t.Errorf("pred(k8s_triage_workload) = %v, want %v", got, effects.ClassReadOnly)
+	}
+	if got := r.pred("unlisted_mutating_tool"); got != effects.ClassMutating {
+		t.Errorf("pred(unlisted_mutating_tool) = %v, want %v", got, effects.ClassMutating)
 	}
 }
 

@@ -239,13 +239,15 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	// lookout's MCP surface is read-path only by design, which is a fact
 	// about the surface rather than a convenience: effects.NewPredicate
 	// treats an unknown tool as mutating, and left at that the trace
-	// adapter would classify every read as an effect. Declared over the
-	// tools the model is shown rather than over the whole table, so the
-	// declaration cannot outlive the selection.
+	// adapter would classify every read as an effect. Declared over
+	// ReadOnlyTools (the selected tools plus server-native tools like
+	// k8s_explain_fields that --list-tools reports) rather than over the
+	// whole table, so the declaration cannot outlive the advertised surface.
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	no := false
-	policies := make([]effects.ToolPolicy, 0, len(cfg.Surface.Tools))
-	for _, name := range cfg.Surface.Tools {
+	readOnly := cfg.Surface.ReadOnlyTools()
+	policies := make([]effects.ToolPolicy, 0, len(readOnly))
+	for _, name := range readOnly {
 		policies = append(policies, effects.ToolPolicy{Name: name, Mutating: &no})
 	}
 

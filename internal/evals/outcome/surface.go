@@ -99,10 +99,43 @@ type Surface struct {
 	// is the first question about any outcome number.
 	Binary  string
 	Version string
-	// Tools are the tool names the model is shown, sorted.
+	// Tools are the selected tool names passed to `--tools=`, sorted.
 	Tools []string
+	// Advertised are all tool names `--list-tools` reported the server
+	// will advertise, sorted. This is a superset of Tools when lookout
+	// attaches server-native read-only tools such as `k8s_explain_fields`
+	// (introduced in v0.47.0), which are not registered commands and
+	// must not be passed to `--tools=` but must still be classified as
+	// read-only by the runner's effect predicate.
+	Advertised []string
 
 	kubeconfig string
+}
+
+// ReadOnlyTools returns the sorted, deduplicated union of Tools and
+// Advertised — every tool the lookout MCP child can advertise to the
+// model during a run.
+func (s *Surface) ReadOnlyTools() []string {
+	if s == nil {
+		return nil
+	}
+	seen := make(map[string]bool, len(s.Tools)+len(s.Advertised))
+	for _, name := range s.Tools {
+		if name != "" {
+			seen[name] = true
+		}
+	}
+	for _, name := range s.Advertised {
+		if name != "" {
+			seen[name] = true
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // SurfaceConfig configures [NewSurface].
@@ -164,7 +197,8 @@ func NewSurface(ctx context.Context, cfg SurfaceConfig) (*Surface, error) {
 	if err != nil {
 		return nil, fmt.Errorf("outcome: %s mcp --tools=%s --list-tools: %w", bin, sel, err)
 	}
-	if missing := notAdvertised(selected, listed); len(missing) > 0 {
+	advertised := parseListedTools(listed)
+	if missing := notAdvertised(selected, advertised); len(missing) > 0 {
 		return nil, fmt.Errorf("outcome: %s advertises no %s — the intent table names %d lookout tools and this build has %d of them, so those intents are unreachable and their checks would measure nothing",
 			filepath.Base(bin), strings.Join(missing, ", "), len(selected), len(selected)-len(missing))
 	}
@@ -173,6 +207,7 @@ func NewSurface(ctx context.Context, cfg SurfaceConfig) (*Surface, error) {
 		Binary:     bin,
 		Version:    strings.TrimSpace(firstLine(version)),
 		Tools:      selected,
+		Advertised: advertised,
 		kubeconfig: cfg.Cluster.Kubeconfig,
 	}, nil
 }
@@ -239,8 +274,9 @@ func selectTools(tbl evals.IntentTable) []string {
 	return out
 }
 
-// notAdvertised is the selected names `--list-tools` did not print back.
-func notAdvertised(selected []string, listed string) []string {
+// parseListedTools extracts the sorted tool names printed by
+// `lookout mcp --list-tools`.
+func parseListedTools(listed string) []string {
 	seen := map[string]bool{}
 	sc := bufio.NewScanner(strings.NewReader(listed))
 	for sc.Scan() {
@@ -249,14 +285,30 @@ func notAdvertised(selected []string, listed string) []string {
 		// numeric first field rather than the last line: a pre-flight
 		// that will accept anything the output happens to contain is a
 		// pre-flight that can be satisfied by a name no tool has.
-		f := firstField(sc.Text())
-		if f == "" {
+		fields := strings.Fields(sc.Text())
+		if len(fields) == 0 {
 			continue
 		}
+		f := fields[0]
 		if _, err := strconv.Atoi(f); err == nil {
 			continue
 		}
 		seen[f] = true
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// notAdvertised is the selected names absent from the parsed
+// `--list-tools` output.
+func notAdvertised(selected, advertised []string) []string {
+	seen := make(map[string]bool, len(advertised))
+	for _, name := range advertised {
+		seen[name] = true
 	}
 	var missing []string
 	for _, want := range selected {

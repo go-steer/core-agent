@@ -272,7 +272,7 @@ func run(ctx context.Context, opt options) error {
 	if err != nil {
 		return err
 	}
-	note("[surface] %s — %d tool(s) advertised", surface.Version, len(surface.Tools))
+	note("[surface] %s — %d tool(s) advertised", surface.Version, len(surface.ReadOnlyTools()))
 
 	prov, err := outcome.NewProvisioner(corpus, cl, corpusDir)
 	if err != nil {

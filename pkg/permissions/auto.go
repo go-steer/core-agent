@@ -343,7 +343,7 @@ func (g *Gate) approverStep(ctx context.Context, req *PromptRequest) (handled bo
 		// Decision 9: final for the turn. Neither the approver nor a
 		// person is asked about this exact request again.
 		g.rememberTurnRefusal(*req, refusedByApprover)
-		return true, fmt.Errorf("%s denied by the approver model %s: %s. The approver's reason: %q. %s",
+		return true, denial(ErrDeniedByApprover, "%s denied by the approver model %s: %s. The approver's reason: %q. %s",
 			req.ToolName, modelLabel(v.Model), req.Detail, v.Reason, denyGuidance)
 	}
 	// Decision 11: the prompt that follows says the approver passed it

@@ -1024,7 +1024,7 @@ func (g *Gate) planFirstDenial(toolName string, readOnly bool) error {
 	if recorded {
 		return nil
 	}
-	return fmt.Errorf("%s denied: plan-first mode requires record_plan to be called before any mutating tool. Call record_plan(plan: <your-markdown-plan>) first, then retry", toolName)
+	return denial(ErrPlanRequired, "%s denied: plan-first mode requires record_plan to be called before any mutating tool. Call record_plan(plan: <your-markdown-plan>) first, then retry", toolName)
 }
 
 // livePrompter is optionally implemented by Prompters whose interactive
@@ -1220,7 +1220,7 @@ func (g *Gate) CheckPolicyDeny(ctx context.Context, toolName, key string) error 
 		return fmt.Errorf("%s denied by config policy: %q", toolName, key)
 	}
 	if g.Mode() == ModePlan {
-		return fmt.Errorf("%s denied: tool execution disabled in 'plan' mode — cycle the permission chip (Shift+Tab) to leave plan mode", toolName)
+		return denial(ErrPlanMode, "%s denied: tool execution disabled in 'plan' mode — cycle the permission chip (Shift+Tab) to leave plan mode", toolName)
 	}
 	return nil
 }
@@ -1695,7 +1695,7 @@ func (g *Gate) gateRequest(ctx context.Context, kind PromptKind, toolName, key, 
 	case ModeAllow:
 		return fmt.Errorf("%s requires an allowlist entry in 'allow' mode: %q", toolName, key)
 	case ModePlan:
-		return fmt.Errorf("%s denied: tool execution disabled in 'plan' mode — cycle the permission chip (Shift+Tab) to leave plan mode", toolName)
+		return denial(ErrPlanMode, "%s denied: tool execution disabled in 'plan' mode — cycle the permission chip (Shift+Tab) to leave plan mode", toolName)
 	case ModeAcceptEdits:
 		// AcceptEdits auto-approves file-write tool calls (R-PERM-7
 		// "accept all edits" semantics). Everything else still goes
@@ -1742,10 +1742,10 @@ func (g *Gate) promptForPath(ctx context.Context, toolName, path string, op Acce
 		return nil
 	}
 	if mode == ModeAllow {
-		return fmt.Errorf("%s denied: path %q is outside scope and 'allow' mode does not prompt", toolName, path)
+		return denial(ErrOutsideScope, "%s denied: path %q is outside scope and 'allow' mode does not prompt", toolName, path)
 	}
 	if mode == ModePlan {
-		return fmt.Errorf("%s denied: tool execution disabled in 'plan' mode (path %q)", toolName, path)
+		return denial(ErrPlanMode, "%s denied: tool execution disabled in 'plan' mode (path %q)", toolName, path)
 	}
 	// AcceptEdits auto-allows in-workspace (and sandbox-permitted) writes
 	// without prompting. Out-of-workspace writes are confined by the execution
@@ -2027,7 +2027,7 @@ func (g *Gate) prompt(ctx context.Context, mode Mode, req PromptRequest) error {
 		// The operator said no to this exact request. Nobody is asked
 		// about it again this turn.
 		g.rememberTurnRefusal(req, refusedByDeny)
-		return fmt.Errorf("%s denied by user: %s.%s %s", req.ToolName, req.Detail, operatorReason(approval), denyGuidance)
+		return denial(ErrDeniedByUser, "%s denied by user: %s.%s %s", req.ToolName, req.Detail, operatorReason(approval), denyGuidance)
 	}
 }
 

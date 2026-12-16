@@ -22,6 +22,7 @@ live in [`archive/`](archive/).
 ## Architecture, policy & release
 
 - [`DESIGN.md`](DESIGN.md) — package layout, the Anthropic adapter, deliberate non-goals
+- [`PACKAGES.md`](PACKAGES.md) — generated package index (path, kind, API surface, synopsis) kept fresh by `dev/tools/verify-code-map` ([#1684](https://github.com/go-steer/core-agent/issues/1684))
 - [`north-star.md`](north-star.md) — **proposed**: north-star goals (`core-agent` runtime + `core-agent` + `core-tui` + `builtin:coder` daily-driver CLI) and open `v3.2+` strategic priorities ([#1388](https://github.com/go-steer/core-agent/issues/1388))
 - [`compatibility-policy.md`](compatibility-policy.md) — **shipped**: promised vs. unsupported `pkg/` surface (`dev/api-surface.txt`), the `verify-apidiff` CI gate against the latest GA tag, `Deprecated:` removal-version markers, and the v4.0 removal schedule ([#1368](https://github.com/go-steer/core-agent/issues/1368), [#1373](https://github.com/go-steer/core-agent/issues/1373), [#1398](https://github.com/go-steer/core-agent/issues/1398))
 - [`persona-library.md`](persona-library.md) — **shipped**: the first-party builtin personas (`@include builtin:core|coder|sre|propose-change`), the identity → equipment → conduct split, and the incident each rule came from ([#656](https://github.com/go-steer/core-agent/issues/656))

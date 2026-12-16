@@ -46,6 +46,7 @@ dev/
 │   ├── verify-apidiff     # promised pkg/ API compatibility vs latest GA tag
 │   ├── verify-harness-config-pinned # harness scripts pin config with -c
 │   ├── verify-package-comments # every Go package has an attached package comment
+│   ├── verify-code-map    # docs/PACKAGES.md freshness vs `go list ./...`
 │   ├── verify-no-agent-attribution # no agent co-author or attribution trailers
 │   ├── verify-release-notes # release notes composition + changelog.d/ fragment checks
 │   ├── verify-gke-drill   # offline GKE drill harness verification
@@ -74,6 +75,7 @@ dev/
         ├── verify-apidiff
         ├── verify-harness-config-pinned
         ├── verify-package-comments
+        ├── verify-code-map
         ├── verify-no-agent-attribution
         ├── verify-release-notes
         ├── verify-gke-drill

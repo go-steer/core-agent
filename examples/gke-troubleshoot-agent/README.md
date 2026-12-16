@@ -33,7 +33,7 @@ apply here too.
    session-resume-enabled) exposed as an in-cluster Service.
 2. A `lookout-watch` Deployment (sidecar; runs alongside the
    daemon in the same cluster) watching Events via client-go
-   informer. It runs `ghcr.io/go-steer/lookout:v0.46.0` — the
+   informer. It runs `ghcr.io/go-steer/lookout:v0.47.0` — the
    watcher's source lives in
    [go-steer/k8s-lookout](https://github.com/go-steer/k8s-lookout).
    Every Kubernetes object here reads as lookout: v0.17.0 retired the
@@ -64,7 +64,9 @@ apply here too.
    *list* pass, so with `get` alone that pass saw zero objects and
    every inject arrived carrying an `enrichment_error stage=resolve`
    trailer instead of a warm bundle. It now grants `list` on
-   seventeen of the eighteen kinds lookout's enrichment lists, plus
+   nineteen of the twenty kinds lookout's enrichment lists (plus
+   `persistentvolumeclaims` and `horizontalpodautoscalers` for the
+   bundle's stuck-deletion and autoscaler checks), plus
    `get` on `pods/log`. Exactly one requirement is withheld: `list`
    on **Secrets**, which returns secret values cluster-wide and is
    not a grant a propose-only demo recipe should ask for. That gap is

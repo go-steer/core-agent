@@ -14,7 +14,7 @@
 
 # Enrichment-complete ClusterRole for the lookout-watch (`lookout
 # watch`), VENDORED VERBATIM from go-steer/k8s-lookout
-# deploy/12-clusterrole-watcher.yaml @ v0.22.0 — the canonical,
+# deploy/base/12-clusterrole-watcher.yaml @ v0.47.0 — the canonical,
 # guardian-tested (pkg/checks/state/rbac_test.go) rule set. The ONLY
 # change from upstream is metadata.name (suffixed "-gke-platform-agent" so
 # this recipe's cluster-scoped objects don't collide with a bare upstream
@@ -205,12 +205,25 @@ rules:
     resources: ["jobs", "cronjobs"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
-    # Enrichment scoped-list continued: services + configmaps feed
-    # the bundle's edges section (reference-integrity checks). List
-    # only — ConfigMap VALUES never leave pkg/emit unsanitized, and
-    # the graph ingests metadata + content hashes only (§6.5).
-    resources: ["services", "configmaps"]
+    # Enrichment scoped-list continued: configmaps feed the bundle's
+    # edges section (reference-integrity checks). List only —
+    # ConfigMap VALUES never leave pkg/emit unsanitized, and the graph
+    # ingests metadata + content hashes only (§6.5).
+    resources: ["configmaps"]
     verbs: ["list"]
+  - apiGroups: [""]
+    # "list" for the enrichment scoped-list pass (above); "watch" for
+    # graph history (#507): with --store the topology graph watches
+    # Services so `--at` answers Selects/RoutesTo. Harmless without a
+    # store (no informer starts); denied, history names Service in
+    # unrecorded= rather than failing startup.
+    resources: ["services"]
+    verbs: ["list", "watch"]
+  - apiGroups: ["networking.k8s.io"]
+    # "list" for enrichment; "watch" for graph history's Ingress
+    # informer (#507), exactly as services above.
+    resources: ["ingresses"]
+    verbs: ["list", "watch"]
   - apiGroups: ["networking.k8s.io"]
     # ingressclasses answers "is any controller configured to serve
     # this Ingress" — an Ingress naming an absent class, or naming
@@ -218,8 +231,23 @@ rules:
     # server and then served by nothing, with no event to find.
     # Cluster-scoped and tiny: names and the is-default-class
     # annotation, nothing else is read.
-    resources: ["ingresses", "ingressclasses"]
+    resources: ["ingressclasses"]
     verbs: ["list"]
+  - apiGroups: ["networking.k8s.io"]
+    # Graph history (#507): with --store the topology graph records
+    # NetworkPolicy→Pod Governs edges, so `--at` can say which
+    # policies selected a pod at onset. Pod selectors only — no rule
+    # content leaves the graph. Same degrade-not-fail semantics as
+    # services above.
+    resources: ["networkpolicies"]
+    verbs: ["list", "watch"]
+  - apiGroups: [""]
+    # Read-path volume posture (`lookout health`, `lookout state volumes`,
+    # `lookout state storage`) and v0.47.0 bundle stuck-deletion radius:
+    # claim binding (spec.volumeName) and volume metadata only — neither
+    # object holds data or credentials.
+    resources: ["persistentvolumeclaims", "persistentvolumes"]
+    verbs: ["list", "watch"]
   - apiGroups: ["storage.k8s.io"]
     # storageclasses, likewise name-only: a StatefulSet's
     # volumeClaimTemplates naming a class that no longer exists leaves
@@ -301,6 +329,15 @@ rules:
   - apiGroups: ["cert-manager.io"]
     resources: ["certificates"]
     verbs: ["list"]
+  # cert-manager ACME Challenges/Orders (expiry source, #542): the
+  # cause behind a Certificate that is not being issued — a Challenge
+  # stuck pending or failed, a failed Order. Discovery-gated and inert
+  # without cert-manager like the rule above; declared OPTIONAL, so a
+  # sentinel without it still starts and logs that ACME stall
+  # detection is off. Status-only reads through an informer.
+  - apiGroups: ["acme.cert-manager.io"]
+    resources: ["challenges", "orders"]
+    verbs: ["list", "watch"]
   # Gateway API (gateway source, #168): the Gateway-API sibling of the
   # ingress source. Discovery-gated at runtime — these rules are inert
   # on clusters without the Gateway API CRDs (RBAC for an absent group
@@ -310,3 +347,14 @@ rules:
   - apiGroups: ["gateway.networking.k8s.io"]
     resources: ["gateways", "httproutes"]
     verbs: ["list", "watch"]
+  # GKE custom compute classes (`lookout audit computeclass`; live rank drift
+  # lives in github.com/go-steer/leeway). Inert on non-GKE clusters.
+  - apiGroups: ["cloud.google.com"]
+    resources: ["computeclasses"]
+    verbs: ["list", "watch"]
+  # VolumeAttachments (`state volumes`, #616): joins RWO Multi-Attach /
+  # FailedAttachVolume events to the holding node and pod; attachment
+  # status metadata only.
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattachments"]
+    verbs: ["list"]

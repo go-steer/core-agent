@@ -97,11 +97,44 @@ k8s_cluster_health            7009  health
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := notAdvertised(tc.selected, listed)
+			got := notAdvertised(tc.selected, parseListedTools(listed))
 			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
 				t.Errorf("notAdvertised = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// v0.47.0+ advertises k8s_explain_fields whenever any served tool
+// declares output fields, even under --tools=<selection>. parseListedTools
+// must capture it alongside the selected tools so ReadOnlyTools includes
+// it without putting it into --tools=.
+func TestParseListedToolsAndReadOnlyToolsIncludeServerNativeTools(t *testing.T) {
+	const listed = `
+k8s_explain_fields            1420  explain fields
+   
+k8s_triage_workload           9906  bundle
+k8s_cluster_health            7009  health
+3 tools                      18335  advertised on every model call
+
+`
+	adv := parseListedTools(listed)
+	wantAdv := []string{"k8s_cluster_health", "k8s_explain_fields", "k8s_triage_workload"}
+	if !slices.Equal(adv, wantAdv) {
+		t.Fatalf("parseListedTools = %v, want %v", adv, wantAdv)
+	}
+	s := &Surface{
+		Tools:      []string{"k8s_cluster_health", "k8s_triage_workload"},
+		Advertised: adv,
+	}
+	if got := s.ReadOnlyTools(); !slices.Equal(got, wantAdv) {
+		t.Errorf("ReadOnlyTools = %v, want %v", got, wantAdv)
+	}
+	if !slices.Equal(s.Tools, []string{"k8s_cluster_health", "k8s_triage_workload"}) {
+		t.Errorf("Tools mutated to %v; server-native tools must stay out of --tools=", s.Tools)
+	}
+	if got := (*Surface)(nil).ReadOnlyTools(); got != nil {
+		t.Errorf("nil ReadOnlyTools = %v, want nil", got)
 	}
 }
 

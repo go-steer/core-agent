@@ -611,7 +611,7 @@ func lineAt(text string, idx int) string {
 // deploy/base/, the `sa:lookout-watch` proxy identity, and the e2e's
 // `lookout_*` metric assertion all assume it. Bump this constant and
 // the four sites below together.
-const wantWatcherTag = "v0.46.0"
+const wantWatcherTag = "v0.47.0"
 
 // watcherImage is the sentinel this recipe deploys.
 var watcherImage = imagepin.Lookout.Family.Names()[0]
@@ -819,7 +819,7 @@ func kustomizeImageTag(t *testing.T, path, image string) string {
 
 // enrichmentListRequirements mirrors
 // state.LoadClusterListRequirements() in go-steer/k8s-lookout as of
-// v0.21.0 (pkg/checks/state/cluster.go) — every group/resource the
+// v0.47.0 (pkg/checks/state/cluster.go) — every group/resource the
 // scoped-list enrichment pass reads, in the naming form --enrich-lists
 // uses.
 //
@@ -841,6 +841,7 @@ var enrichmentListRequirements = []string{
 	"services",
 	"endpointslices.discovery.k8s.io",
 	"ingresses.networking.k8s.io",
+	"ingressclasses.networking.k8s.io",
 	"configmaps",
 	"secrets",
 	"serviceaccounts",
@@ -848,6 +849,16 @@ var enrichmentListRequirements = []string{
 	"roles.rbac.authorization.k8s.io",
 	"clusterrolebindings.rbac.authorization.k8s.io",
 	"clusterroles.rbac.authorization.k8s.io",
+	"storageclasses.storage.k8s.io",
+}
+
+// bundleConditionalLists are the namespace-scoped `list` reads v0.47.0's
+// enrichment bundle issues outside state.LoadClusterListRequirements() —
+// PVCs when a target pod mounts a claim (stuck-deletion radius) and HPAs
+// for scale.foreign_writer. None of them carry secrets or credentials.
+var bundleConditionalLists = []string{
+	"persistentvolumeclaims",
+	"horizontalpodautoscalers.autoscaling",
 }
 
 // withheldEnrichmentLists are the enrichment reads this recipe
@@ -875,6 +886,11 @@ func TestWatcherRBACMatchesEnrichLists(t *testing.T) {
 		case !withheld[req] && !hasList:
 			t.Errorf("ClusterRole does not grant list on %q, an enrichment list requirement: "+
 				"grant it, or add it to withheldEnrichmentLists AND to --enrich-lists", req)
+		}
+	}
+	for _, req := range bundleConditionalLists {
+		if !granted[req]["list"] {
+			t.Errorf("ClusterRole does not grant list on %q, a v0.47.0 bundle enrichment read: grant list (without watch)", req)
 		}
 	}
 

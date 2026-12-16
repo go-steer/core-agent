@@ -70,8 +70,9 @@ spec:
         runAsUser: 65532
       containers:
         - name: watcher
-          # ENTRYPOINT is `lookout watch`. This recipe tracks the current
-          # lookout release, v0.23.0. Naming came from v0.17.0, which
+          # ENTRYPOINT is `lookout watch`. This recipe tracks the pinned
+          # lookout release below (re-synced by the weekly pin-check job).
+          # Naming came from v0.17.0, which
           # retired the k8s-event-watcher transition naming
           # (lookout#205/#206) — every resource here is named
           # `lookout-watch` to match. Capability floors that still
@@ -149,18 +150,12 @@ spec:
           # fixed. `lookout scan` is new and opt-in; the sentinel does
           # not run it.
           #
-          # v0.22.0 → v0.23.0 IS a pure image swap: the only change in
-          # lookout's whole shipped deploy/ tree is this tag, so the
-          # vendored RBAC above is still byte-current and the `@ v0.22.0`
-          # provenance on 12/14/15/16 is accurate, not stale. Everything
-          # in v0.23.0 is CLI and MCP surface the sentinel does not
-          # touch — `scan`'s edge sweep, `state edges` from a Service,
-          # two `findings diff` fixes, and `target` accepted as an alias
-          # for `workload` across the MCP tools. That last one becomes
-          # interesting only if this recipe ever grows the lookout MCP
-          # sidecar (core-agent #620); today nothing here speaks MCP to
-          # the sentinel.
-          image: ghcr.io/go-steer/lookout:v0.46.0
+          # 12-clusterrole-watcher.yaml was re-synced to upstream v0.47.0
+          # (adding persistentvolumeclaims, persistentvolumes, networkpolicies,
+          # acme.cert-manager.io challenges/orders, cloud.google.com
+          # computeclasses, storage.k8s.io volumeattachments, and watch on
+          # services/ingresses).
+          image: ghcr.io/go-steer/lookout:v0.47.0
           imagePullPolicy: IfNotPresent
           args:
             - "--daemon-url=http://core-agent.gke-platform-agent.svc.cluster.local:7777"

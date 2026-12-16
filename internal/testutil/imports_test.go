@@ -89,11 +89,11 @@ func TestImportRules(t *testing.T) {
 
 	rules := []importRule{
 		{
-			name:         "permissions must not directly import ADK",
+			name:         "permissions must not import ADK",
 			fromPkg:      "pkg/permissions",
 			forbidPrefix: "google.golang.org/adk/v2",
-			scope:        scopeDirect,
-			source:       "docs/DESIGN.md (Package layout + dependency rules; transitive breach via pkg/config tracked in #1689)",
+			scope:        scopeTransitive,
+			source:       "docs/DESIGN.md (Package layout + dependency rules)",
 		},
 		{
 			name:         "mcp must not import skills",

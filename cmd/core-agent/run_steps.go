@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"golang.org/x/term"
 	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
 	adktool "google.golang.org/adk/v2/tool"
 
 	"github.com/go-steer/core-agent/v3/internal/approvalnotify"
@@ -1379,7 +1380,12 @@ func (s *runState) appendGuardrailCheckpointerAndHookOpts(opts []agent.Option) (
 	}
 	s.send(checkpointBootLine(ckpt))
 	if hookDispatcher := hooks.New(s.cfg.Hooks, "", os.Stderr, s.gate); !hookDispatcher.Empty() {
-		opts = append(opts, agent.WithEventHook(hookDispatcher.OnEvent, hookDispatcher.OnTurnEnd))
+		opts = append(opts, agent.WithEventHook(func(ev *session.Event) {
+			if ev == nil {
+				return
+			}
+			hookDispatcher.OnEvent(ev.Content, ev.Partial)
+		}, hookDispatcher.OnTurnEnd))
 		s.send(fmt.Sprintf("hooks: %d event(s) wired", len(s.cfg.Hooks)))
 	}
 	opts = append(opts, agent.WithPostConstruct(s.onPrimaryAgentPostConstruct))

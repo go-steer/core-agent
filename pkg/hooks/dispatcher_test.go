@@ -25,8 +25,6 @@ import (
 	"sync"
 	"testing"
 
-	adkmodel "google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 )
 
@@ -158,14 +156,12 @@ func allEventsCfg() Config {
 
 func TestOnEvent_ToolCallFiresToolStart(t *testing.T) {
 	d, rec := newDispatcher(t, allEventsCfg())
-	d.OnEvent(&session.Event{LLMResponse: adkmodel.LLMResponse{
-		Content: &genai.Content{Parts: []*genai.Part{{
-			FunctionCall: &genai.FunctionCall{
-				Name: "read_file",
-				Args: map[string]any{"path": "/tmp/x"},
-			},
-		}}},
-	}})
+	d.OnEvent(&genai.Content{Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{
+			Name: "read_file",
+			Args: map[string]any{"path": "/tmp/x"},
+		},
+	}}}, false)
 	if got := rec.events(); len(got) != 1 || got[0] != "tool-start" {
 		t.Fatalf("events = %v, want [tool-start]", got)
 	}
@@ -184,14 +180,12 @@ func TestOnEvent_ToolCallFiresToolStart(t *testing.T) {
 
 func TestOnEvent_FunctionResponseFiresToolEnd(t *testing.T) {
 	d, rec := newDispatcher(t, allEventsCfg())
-	d.OnEvent(&session.Event{LLMResponse: adkmodel.LLMResponse{
-		Content: &genai.Content{Parts: []*genai.Part{{
-			FunctionResponse: &genai.FunctionResponse{
-				Name:     "read_file",
-				Response: map[string]any{"bytes": 42},
-			},
-		}}},
-	}})
+	d.OnEvent(&genai.Content{Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{
+			Name:     "read_file",
+			Response: map[string]any{"bytes": 42},
+		},
+	}}}, false)
 	if got := rec.events(); len(got) != 1 || got[0] != "tool-end" {
 		t.Fatalf("events = %v, want [tool-end]", got)
 	}
@@ -214,16 +208,13 @@ func TestOnEvent_StreamedToolCallFiresToolStartOnce(t *testing.T) {
 	// at all. Firing on both runs an operator's tool-start hook twice
 	// per call — and the first run's tool_input is empty, so a hook
 	// that gates on arguments sees a call it cannot recognise (#926).
-	call := func(args map[string]any, partial bool) *session.Event {
-		return &session.Event{LLMResponse: adkmodel.LLMResponse{
-			Content: &genai.Content{Parts: []*genai.Part{{
-				FunctionCall: &genai.FunctionCall{Name: "read_file", Args: args},
-			}}},
-			Partial: partial,
-		}}
+	call := func(args map[string]any) *genai.Content {
+		return &genai.Content{Parts: []*genai.Part{{
+			FunctionCall: &genai.FunctionCall{Name: "read_file", Args: args},
+		}}}
 	}
-	d.OnEvent(call(nil, true)) // aggregator chunk: args not yet accumulated
-	d.OnEvent(call(map[string]any{"path": "/tmp/x"}, false))
+	d.OnEvent(call(nil), true) // aggregator chunk: args not yet accumulated
+	d.OnEvent(call(map[string]any{"path": "/tmp/x"}), false)
 	if got := rec.events(); len(got) != 1 || got[0] != "tool-start" {
 		t.Fatalf("events = %v, want a single tool-start", got)
 	}
@@ -239,12 +230,9 @@ func TestOnEvent_PartialFunctionResponseIsSilent(t *testing.T) {
 	// emits them directly, not through the aggregator). Guard the arm
 	// symmetrically anyway so a future ADK change can't re-introduce
 	// the doubling on the tool-end side alone.
-	d.OnEvent(&session.Event{LLMResponse: adkmodel.LLMResponse{
-		Content: &genai.Content{Parts: []*genai.Part{{
-			FunctionResponse: &genai.FunctionResponse{Name: "read_file"},
-		}}},
-		Partial: true,
-	}})
+	d.OnEvent(&genai.Content{Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{Name: "read_file"},
+	}}}, true)
 	if got := rec.events(); len(got) != 0 {
 		t.Fatalf("events = %v, want none for a partial tool result", got)
 	}
@@ -252,33 +240,26 @@ func TestOnEvent_PartialFunctionResponseIsSilent(t *testing.T) {
 
 func TestOnEvent_ModelStartFiresOncePerWindow(t *testing.T) {
 	d, rec := newDispatcher(t, allEventsCfg())
-	textEv := func(s string) *session.Event {
-		return &session.Event{LLMResponse: adkmodel.LLMResponse{
-			Content: &genai.Content{Parts: []*genai.Part{{Text: s}}},
-			Partial: true,
-		}}
+	textContent := func(s string) *genai.Content {
+		return &genai.Content{Parts: []*genai.Part{{Text: s}}}
 	}
 	// First model chunk of the turn → model-start.
-	d.OnEvent(textEv("he"))
+	d.OnEvent(textContent("he"), true)
 	// Follow-up chunks in the same window → nothing new.
-	d.OnEvent(textEv("llo"))
-	d.OnEvent(textEv(" world"))
+	d.OnEvent(textContent("llo"), true)
+	d.OnEvent(textContent(" world"), true)
 	if got := rec.events(); len(got) != 1 || got[0] != "model-start" {
 		t.Fatalf("events after streaming = %v, want single model-start", got)
 	}
 
 	// Tool boundary resets the window; the next text chunk fires model-start again.
-	d.OnEvent(&session.Event{LLMResponse: adkmodel.LLMResponse{
-		Content: &genai.Content{Parts: []*genai.Part{{
-			FunctionCall: &genai.FunctionCall{Name: "read_file"},
-		}}},
-	}})
-	d.OnEvent(&session.Event{LLMResponse: adkmodel.LLMResponse{
-		Content: &genai.Content{Parts: []*genai.Part{{
-			FunctionResponse: &genai.FunctionResponse{Name: "read_file"},
-		}}},
-	}})
-	d.OnEvent(textEv("post-tool"))
+	d.OnEvent(&genai.Content{Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{Name: "read_file"},
+	}}}, false)
+	d.OnEvent(&genai.Content{Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{Name: "read_file"},
+	}}}, false)
+	d.OnEvent(textContent("post-tool"), true)
 	got := rec.events()
 	want := []string{"model-start", "tool-start", "tool-end", "model-start"}
 	if !equal(got, want) {
@@ -288,15 +269,12 @@ func TestOnEvent_ModelStartFiresOncePerWindow(t *testing.T) {
 
 func TestOnTurnEnd_FiresAgentEndAndResetsState(t *testing.T) {
 	d, rec := newDispatcher(t, allEventsCfg())
-	textEv := &session.Event{LLMResponse: adkmodel.LLMResponse{
-		Content: &genai.Content{Parts: []*genai.Part{{Text: "hi"}}},
-		Partial: true,
-	}}
-	d.OnEvent(textEv)
+	textContent := &genai.Content{Parts: []*genai.Part{{Text: "hi"}}}
+	d.OnEvent(textContent, true)
 	d.OnTurnEnd()
 	// Model-start should fire again on the next turn's first text chunk,
 	// even though the flag was set within the previous turn.
-	d.OnEvent(textEv)
+	d.OnEvent(textContent, true)
 	got := rec.events()
 	want := []string{"model-start", "agent-end", "model-start"}
 	if !equal(got, want) {
@@ -308,15 +286,12 @@ func TestOnEvent_UnknownEventTypeIsSilent(t *testing.T) {
 	d, rec := newDispatcher(t, allEventsCfg())
 	// Non-partial text: model turn output past streaming, not a boundary
 	// we care about. Should not fire anything.
-	d.OnEvent(&session.Event{LLMResponse: adkmodel.LLMResponse{
-		Content: &genai.Content{Parts: []*genai.Part{{Text: "final answer"}}},
-	}})
-	// Nil parts, nil content, nil event.
-	d.OnEvent(&session.Event{LLMResponse: adkmodel.LLMResponse{
-		Content: &genai.Content{Parts: []*genai.Part{nil, {}}},
-	}})
-	d.OnEvent(&session.Event{})
-	d.OnEvent(nil)
+	d.OnEvent(&genai.Content{Parts: []*genai.Part{{Text: "final answer"}}}, false)
+	// Nil parts, empty content, nil content.
+	d.OnEvent(&genai.Content{Parts: []*genai.Part{nil, {}}}, false)
+	d.OnEvent(&genai.Content{}, false)
+	d.OnEvent(nil, false)
+	d.OnEvent(nil, true)
 	if got := rec.events(); len(got) != 0 {
 		t.Fatalf("events = %v, want none", got)
 	}
@@ -337,12 +312,10 @@ func TestFire_SkipsEventsWithoutHandlers(t *testing.T) {
 	// Only tool-start is configured; tool-end fires but should be silently
 	// dropped because no handler is registered for it.
 	d, rec := newDispatcher(t, Config{"tool-start": {{Command: "echo"}}})
-	d.OnEvent(&session.Event{LLMResponse: adkmodel.LLMResponse{
-		Content: &genai.Content{Parts: []*genai.Part{
-			{FunctionCall: &genai.FunctionCall{Name: "t"}},
-			{FunctionResponse: &genai.FunctionResponse{Name: "t"}},
-		}},
-	}})
+	d.OnEvent(&genai.Content{Parts: []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{Name: "t"}},
+		{FunctionResponse: &genai.FunctionResponse{Name: "t"}},
+	}}, false)
 	if got := rec.events(); len(got) != 1 || got[0] != "tool-start" {
 		t.Fatalf("events = %v, want [tool-start]", got)
 	}
@@ -357,11 +330,9 @@ func TestExecCommand_RunsRealShell(t *testing.T) {
 		"tool-start": {{Command: "cat > " + target}},
 	}
 	d := New(cfg, "sess-real", os.Stderr, allowGate{})
-	d.OnEvent(&session.Event{LLMResponse: adkmodel.LLMResponse{
-		Content: &genai.Content{Parts: []*genai.Part{{
-			FunctionCall: &genai.FunctionCall{Name: "read_file"},
-		}}},
-	}})
+	d.OnEvent(&genai.Content{Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{Name: "read_file"},
+	}}}, false)
 	body, err := os.ReadFile(target)
 	if err != nil {
 		t.Fatalf("read target: %v", err)

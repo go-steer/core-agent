@@ -104,6 +104,15 @@ In addition, `TestCrossBoundaryEdgeRatchet` in [`internal/testutil/imports_test.
 
 The `cmd/core-agent/main.go` is a *reference* composition. Production consumers write their own binary (or use `pkg/compose`) to pick which packages to wire up.
 
+For runtime call paths across package boundaries (such as `pkg/permissions` calling `pkg/approver` through an interface wired by `cmd/core-agent`), see the code-verified flow walkthroughs under [`flows/`](./flows/):
+
+- [one turn, end to end](./flows/one-turn.md)
+- [a permission decision](./flows/permission-decision.md)
+- [session persistence and resume](./flows/session-persistence.md)
+- [remote attach](./flows/remote-attach.md)
+- [subagent spawn](./flows/subagent-spawn.md)
+- [startup wiring (`cmd/core-agent` and `pkg/compose`)](./flows/startup-wiring.md)
+
 **Sign-off (draft — awaiting maintainer verification):** checked against `8569e378` (replace with `**Signed off:** @mastersingh24, YYYY-MM-DD, <short-sha>` on review).
 
 ---

@@ -38,7 +38,6 @@
 // tools.Build(); this design lets the caller pass exactly the
 // instances they want — same gate, same caps — without the
 // wrapper layer needing to re-build them.
-
 package agentic
 
 import (

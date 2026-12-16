@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package tools_test contains unit tests for the repository's dev/tools
+// verification and formatting scripts.
 package tools_test
 
 import (

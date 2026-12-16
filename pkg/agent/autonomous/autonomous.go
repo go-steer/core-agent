@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package autonomous drives a bounded, resumable multi-turn loop over an
+// agent.Agent until a completion tool or stop condition fires.
+//
+// Callers pass a builder closure to Run so each run constructs an isolated
+// Agent wired with a completion tool (report_done by default), cost/turn/time
+// budgets, approval-pause handling, and durable resume checkpoints.
 package autonomous
 
 import (

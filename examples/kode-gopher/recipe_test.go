@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package kodegopher_test validates the kode-gopher Code Mode MCP recipe's
+// configuration, instructions, and permission gating without live credentials.
 package kodegopher_test
 
 import (

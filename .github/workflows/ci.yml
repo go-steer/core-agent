@@ -138,6 +138,11 @@ jobs:
       - name: Harness config pins
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-harness-config-pinned
+      # Every Go package in `./...` carries an attached package comment
+      # (reading `_test.go` files for test-only packages, #1682).
+      - name: Package comments
+        if: steps.classify.outputs.go_required != 'false'
+        run: dev/ci/presubmits/verify-package-comments
       - name: Test
         if: steps.classify.outputs.go_required != 'false'
         # Provider-gated tests (anthropic-vertex) skip cleanly in CI

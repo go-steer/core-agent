@@ -12,17 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package agent wraps the Google ADK runner with sensible defaults
-// (streaming mode, in-memory session service, app name) so consumers
-// hit the same shape regardless of whether they're driving the agent
-// from a one-shot CLI, a REPL, or an HTTP handler.
+// Package agent is the core runtime hub built on the Google ADK runner,
+// coordinating multi-turn LLM execution, streaming, tool gating, compaction,
+// checkpoints, guardrails, usage/cost budgets, and durable sessions.
 //
-// Multi-turn conversation history is preserved automatically when
-// Run() is called repeatedly with the same userID + sessionID — by
-// default ADK's session.InMemoryService accumulates events. Pass
-// WithSessionService to plug in a durable backend (e.g. an
-// eventlog-backed Service for SQLite/Postgres persistence + audit
-// log + crash-resume).
+// Callers construct an Agent with New and drive turns via Run (with optional
+// durable eventlog-backed session services, permission gates, model/task
+// routing, and remote-attach event emission).
 package agent
 
 import (

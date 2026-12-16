@@ -25,7 +25,7 @@ import (
 // wake loop, the autonomous scheduler, the REPL, the embedded TUI —
 // honours it; this file is just the attach-side projection of it.
 //
-// See docs/operator-interrupt-design.md.
+// See docs/archive/operator-interrupt-design.md.
 
 // Compile-time checks that the adapter carries the v1.5.0 surface.
 var (

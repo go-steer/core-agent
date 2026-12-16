@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package agentic implements the agentic tool wrappers from
-// docs/context-management-design.md Mechanism B. Each wrapper is
+// docs/archive/context-management-design.md Mechanism B. Each wrapper is
 // a tool.Tool whose handler internally calls Agent.RunSubtask to
 // run the underlying operation (read_file, fetch_url, grep,
 // research) in an isolated subagent on a (typically smaller)

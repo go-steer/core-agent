@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package judge is the metered tier of the v0.3 parity eval suite
-// (docs/v0.3-plan.md W0.5): the 31-scenario corpus scored against a real
+// (go-steer/mast/docs/v0.3-plan.md W0.5): the 31-scenario corpus scored against a real
 // model, which is the only tier that produces a LangChain-comparable
 // number.
 //

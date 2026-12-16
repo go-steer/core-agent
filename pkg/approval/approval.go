@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package approval is the write gate: the seam where a mutating tool
-// call stops and waits for an operator (docs/durable-write-gate-design.md).
+// call stops and waits for an operator (docs/archive/durable-write-gate-design.md).
 //
 // It is deliberately two halves that meet here and nowhere else:
 //

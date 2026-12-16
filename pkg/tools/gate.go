@@ -204,7 +204,7 @@ func (gt *gatedTool) ProcessRequest(ctx agent.Context, req *model.LLMRequest) er
 // extractor, and the SubagentSource path. Previously this used
 // context.Background(), which silently stripped the Caller before
 // gate enforcement — a multi-session correctness bug found by γ
-// review. See docs/multi-session-design.md.
+// review. See docs/archive/multi-session-design.md.
 func (gt *gatedTool) Run(ctx agent.Context, args any) (map[string]any, error) {
 	rn, ok := gt.inner.(runnableTool)
 	if !ok {

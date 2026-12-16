@@ -14,11 +14,11 @@
 
 // Command dispatcher is the self-development soak's minimal dispatcher:
 // the A7 subset (steps 0–3 and 7) of "The dispatcher" in
-// docs/selfdev-soak-design.md. It hands a core-agent daemon one
+// docs/archive/selfdev-soak-design.md. It hands a core-agent daemon one
 // maintainer-queued issue from the private mirror at a time, then pushes
 // the agent's local commits and opens the PR with the writer GitHub
 // App's token, which never enters the daemon's pod. Its own design note
-// is docs/selfdev-soak-dispatcher-design.md.
+// is docs/archive/selfdev-soak-dispatcher-design.md.
 //
 //	dispatcher --attach-url URL --token-file F --app-id N --app-key-file F \
 //	    --worktrees-dir DIR --state-file F --commit-name NAME --commit-email EMAIL [--once]

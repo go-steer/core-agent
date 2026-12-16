@@ -16,7 +16,7 @@ package main
 
 // Metrics wiring for the daemon entrypoint. Kept in its own file so
 // main.go doesn't grow another 50-line block of telemetry setup.
-// The design doc is docs/metrics-design.md.
+// The design doc is docs/archive/metrics-design.md.
 
 import (
 	"sync"

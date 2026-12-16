@@ -66,7 +66,7 @@ var alertTemplateList = `"` + strings.Join(AlertTemplates, `", "`) + `"`
 //
 // The design rationale (SSRF-safe by construction, distroless-native
 // escalation, audit through the eventlog) lives in
-// docs/alert-tool-design.md.
+// docs/archive/alert-tool-design.md.
 type AlertsConfig struct {
 	// Targets is the operator-declared allow-list of escalation
 	// destinations. The agent fires a target by name; there is no

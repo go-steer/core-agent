@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Auto-continue triggers (#539, #558; docs/auto-continue-design.md).
+// Auto-continue triggers (#539, #558; docs/archive/auto-continue-design.md).
 // Three call sites share one lock/classify/inject core and one set of
 // boot-log-derived guards:
 //

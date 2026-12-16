@@ -26,7 +26,7 @@ import (
 )
 
 // The attach listener's credential policy beyond #376. The settled
-// decisions are in docs/local-listener-auth-design.md.
+// decisions are in docs/archive/local-listener-auth-design.md.
 
 // resolveAttachToken reads the daemon's attach bearer token exactly once,
 // from --attach-token-file or the env var --attach-token names, so the

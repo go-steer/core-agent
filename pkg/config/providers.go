@@ -23,7 +23,7 @@ import (
 	"github.com/go-steer/core-models/profile"
 )
 
-// Provider profiles (docs/model-support-design.md, core-models phase
+// Provider profiles (docs/archive/model-support-design.md, core-models phase
 // L3'): every model.provider beyond core-agent's own six names.
 //
 // A profile comes from one of two places. core-models ships built-ins

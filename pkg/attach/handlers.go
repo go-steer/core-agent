@@ -464,7 +464,7 @@ func (h *handlers) listSessions(w http.ResponseWriter, r *http.Request) {
 	// In-memory half — sessions currently registered. This is
 	// the pre-v2.5 behavior in isolation; the union with
 	// persisted rows below is what turns "list" into a full
-	// operator inventory (docs/session-resume-design.md OQ #1).
+	// operator inventory (docs/archive/session-resume-design.md OQ #1).
 	memEntries := h.reg.List()
 	c, _ := auth.CallerFromContext(r.Context())
 	if h.enforceACL {

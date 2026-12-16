@@ -34,7 +34,7 @@
 // away from being a disclosure, and a predicate everyone calls is worth
 // more than eight comments nobody has to read.
 //
-// Reasoning is not permanently unreachable. docs/ag-ui-design.md OQ 5 is
+// Reasoning is not permanently unreachable. go-steer/mast/docs/ag-ui-design.md OQ 5 is
 // resolved (#98, 2026-09-16) as an opt-in per bundle, agui.emit_reasoning,
 // and it is built the way this package's existence implies: the AG-UI
 // emitter reads Thought parts through Thought below, deliberately and by

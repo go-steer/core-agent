@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // UAT driver for the scheduled-monitoring feature
-// (docs/scheduled-monitoring-design.md). Stands up the full
+// (docs/archive/scheduled-monitoring-design.md). Stands up the full
 // supervisor topology — BackgroundAgentManager +
 // WithBackgroundDefaultScheduler(SleepScheduler()) + the spawn-tool
 // family + DefaultSchedulingInstruction + bash gated to read-only

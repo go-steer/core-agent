@@ -16,9 +16,9 @@
 # Docs freshness linter.
 #
 # Fails on the small set of drift patterns that have actually bitten us
-# in the past — invariant-sounding numeric counts and pinned versions
-# that go stale the moment code lands. Not a spell-checker; not a style
-# checker; not a link-checker. Just the four specific patterns.
+# in the past — invariant-sounding numeric counts, pinned versions, and
+# dead doc pointers that go stale the moment code or docs move. Not a
+# spell-checker; not a style checker; not a general link-checker.
 #
 # Checks:
 #   1. Numeric tool counts     — "13-tool", "Thirteen tools", "the 13 tools", ...
@@ -26,6 +26,7 @@
 #   3. Pinned @vX.Y.Z installs — `go get github.com/go-steer/core-agent@v2.0.0`
 #   4. Wrong-major version pins — "as of v1.5", "Current release: v1.8.0"
 #   5. Design doc status/index — Status: line, archive placement, docs/README.md index
+#   6. Doc references          — docs/*.md paths in non-test Go comments & AGENTS.md
 #
 # Scope:
 #   README.md + docs/site/src/content/**/*.{md,mdx} by default. docs/release-process.md
@@ -202,6 +203,188 @@ check_design_doc_status() {
   )
 }
 
+# Check 6: doc-reference gate (#1681, docs/code-map-design.md#CM-3).
+#
+# Every docs/*.md path cited in a non-test Go comment or in AGENTS.md must
+# resolve to an existing file. Runs here rather than in the Go-only CI lane
+# so docs-only archive PRs cannot leave dead Go/AGENTS.md pointers behind.
+#
+# Go comment lexing is done in POSIX/mawk-safe awk so string literals such as
+# `path == "docs/runner.md"` (external repo paths) are ignored while `//` and
+# `/* ... */` comments are scanned accurately.
+extract_go_comment_doc_refs() {
+  local root="$1"
+  shift
+  awk -v root="$root" '
+    function scan_text(rel, lineno, txt,    rem, start, len, before, after, m, p) {
+      rem = txt
+      while (match(rem, /(\.\/)?docs\/[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*\.md/)) {
+        start = RSTART
+        len = RLENGTH
+        before = (start > 1) ? substr(rem, start - 1, 1) : ""
+        after = substr(rem, start + len, 1)
+        m = substr(rem, start, len)
+        if ((before == "" || before !~ /[A-Za-z0-9_.\/-]/) &&
+            (after == "" || after !~ /[A-Za-z0-9_\/-]/)) {
+          p = m
+          if (substr(p, 1, 2) == "./") {
+            p = substr(p, 3)
+          }
+          printf "%s\t%d\t%s\n", rel, lineno, p
+        }
+        rem = substr(rem, start + len)
+      }
+    }
+    FNR == 1 {
+      in_block = 0
+      in_raw = 0
+      rel = FILENAME
+      prefix = root "/"
+      if (substr(rel, 1, length(prefix)) == prefix) {
+        rel = substr(rel, length(prefix) + 1)
+      }
+    }
+    {
+      if (!in_block && !in_raw && index($0, "docs/") == 0 && index($0, "/*") == 0 && index($0, "`") == 0) {
+        next
+      }
+      line = $0
+      n = length(line)
+      i = 1
+      in_str = 0
+      in_rune = 0
+      comment = ""
+      while (i <= n) {
+        c = substr(line, i, 1)
+        c2 = (i < n) ? substr(line, i, 2) : ""
+        if (in_block) {
+          if (c2 == "*/") {
+            in_block = 0
+            comment = comment " "
+            i += 2
+            continue
+          }
+          comment = comment c
+          i++
+        } else if (in_raw) {
+          if (c == "`") {
+            in_raw = 0
+          }
+          i++
+        } else if (in_str) {
+          if (c == "\\") {
+            i += 2
+            continue
+          }
+          if (c == "\"") {
+            in_str = 0
+          }
+          i++
+        } else if (in_rune) {
+          if (c == "\\") {
+            i += 2
+            continue
+          }
+          if (c == "\047") {
+            in_rune = 0
+          }
+          i++
+        } else {
+          if (c2 == "//") {
+            comment = comment " " substr(line, i + 2)
+            break
+          } else if (c2 == "/*") {
+            in_block = 1
+            comment = comment " "
+            i += 2
+            continue
+          } else if (c == "\"") {
+            in_str = 1
+            i++
+          } else if (c == "`") {
+            in_raw = 1
+            i++
+          } else if (c == "\047") {
+            in_rune = 1
+            i++
+          } else {
+            i++
+          }
+        }
+      }
+      if (comment != "") {
+        scan_text(rel, FNR, comment)
+      }
+    }
+  ' "$@"
+}
+
+extract_markdown_doc_refs() {
+  local root="$1"
+  local file="$2"
+  awk -v root="$root" '
+    FNR == 1 {
+      rel = FILENAME
+      prefix = root "/"
+      if (substr(rel, 1, length(prefix)) == prefix) {
+        rel = substr(rel, length(prefix) + 1)
+      }
+    }
+    {
+      rem = $0
+      while (match(rem, /(\.\/)?docs\/[A-Za-z0-9_.-]+(\/[A-Za-z0-9_.-]+)*\.md/)) {
+        start = RSTART
+        len = RLENGTH
+        before = (start > 1) ? substr(rem, start - 1, 1) : ""
+        after = substr(rem, start + len, 1)
+        m = substr(rem, start, len)
+        if ((before == "" || before !~ /[A-Za-z0-9_.\/-]/) &&
+            (after == "" || after !~ /[A-Za-z0-9_\/-]/)) {
+          p = m
+          if (substr(p, 1, 2) == "./") {
+            p = substr(p, 3)
+          }
+          printf "%s\t%d\t%s\n", rel, FNR, p
+        }
+        rem = substr(rem, start + len)
+      }
+    }
+  ' "$file"
+}
+
+check_doc_references() {
+  local root="${1:-.}"
+  local go_files=()
+  local f
+  while IFS= read -r f; do
+    [[ -n "$f" ]] && go_files+=("$f")
+  done < <(
+    find "$root" \
+      \( -name .git -o -name .worktrees -o -name node_modules -o -name vendor \) -prune \
+      -o -type f -name '*.go' ! -name '*_test.go' -print 2>/dev/null | sort
+  )
+
+  local rel lineno docpath base
+  while IFS=$'\t' read -r rel lineno docpath; do
+    [[ -z "$docpath" ]] && continue
+    if [[ ! -f "$root/$docpath" ]]; then
+      base=$(basename "$docpath")
+      if [[ -f "$root/docs/archive/$base" ]]; then
+        printf "%s:%s: dead doc reference %s — moved to docs/archive/%s\n" "$rel" "$lineno" "$docpath" "$base"
+      else
+        printf "%s:%s: dead doc reference %s — file does not exist\n" "$rel" "$lineno" "$docpath"
+      fi
+    fi
+  done < <(
+    if (( ${#go_files[@]} > 0 )); then
+      extract_go_comment_doc_refs "$root" "${go_files[@]}"
+    fi
+    if [[ -f "$root/AGENTS.md" ]]; then
+      extract_markdown_doc_refs "$root" "$root/AGENTS.md"
+    fi
+  )
+}
+
 # ---- driver -----------------------------------------------------------
 
 run_all_checks() {
@@ -226,6 +409,13 @@ run_all_checks() {
   if [[ -n "$doc_out" ]]; then
     printf '%s\n' "$doc_out"
     findings=$((findings + $(printf '%s\n' "$doc_out" | wc -l)))
+  fi
+
+  local ref_out
+  ref_out=$(check_doc_references ".")
+  if [[ -n "$ref_out" ]]; then
+    printf '%s\n' "$ref_out"
+    findings=$((findings + $(printf '%s\n' "$ref_out" | wc -l)))
   fi
 
   if (( findings > 0 )); then
@@ -298,8 +488,48 @@ EOF
   n=$(check_design_doc_status "$tmp" | wc -l)
   (( n >= 3 )) || { echo "self-test: check_design_doc_status fired $n times, expected ≥3"; out=1; }
 
+  cat > "$tmp/docs/alive.md" <<'EOF'
+# Alive
+EOF
+  mkdir -p "$tmp/pkg/sample"
+  cat > "$tmp/pkg/sample/sample.go" <<'EOF'
+package sample
+
+// Alive reference: docs/alive.md and external core-tui/docs/design.md.
+// Dead line comment: docs/missing-design.md.
+/* Dead block comment: docs/block-missing.md */
+var (
+	externalCode = "docs/not-a-comment.md"
+	urlInString  = "https://example.com/docs/in-string.md"
+	rawInString  = `/* docs/in-raw-string.md */`
+	runeBacktick = '`'
+)
+// Dead comment after backtick rune: docs/after-backtick-rune.md.
+EOF
+  cat > "$tmp/pkg/sample/sample_test.go" <<'EOF'
+package sample
+
+// Test files are out of scope: docs/test-only-missing.md.
+EOF
+  cat > "$tmp/AGENTS.md" <<'EOF'
+# Agents
+- Alive: [alive](./docs/alive.md)
+- Parent-relative: [parent](../docs/parent-only.md)
+- Placeholder: `docs/<feature>-design.md`
+- Dead backtick: `docs/stale-agents-ref.md`
+- Dead link: [stale](./docs/stale-rel-ref.md)
+EOF
+  local ref_lines
+  ref_lines=$(check_doc_references "$tmp")
+  n=$(printf '%s\n' "$ref_lines" | grep -c . || true)
+  if (( n != 5 )); then
+    echo "self-test: check_doc_references fired $n times, expected exactly 5:"
+    printf '%s\n' "$ref_lines"
+    out=1
+  fi
+
   if (( out == 0 )); then
-    echo "docs-lint self-test: OK (all 5 rules fired on the fixture)"
+    echo "docs-lint self-test: OK (all 6 rules fired on the fixture)"
   fi
   return $out
 }

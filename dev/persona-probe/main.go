@@ -15,7 +15,7 @@
 // persona-probe measures whether deleting the persona line ("You are
 // a helpful assistant. Be concise and accurate.") from the system
 // prompt regresses Gemini — the #459 merge gate (resolved question 1
-// in docs/system-prompt-layering-design.md). Same posture and
+// in docs/archive/system-prompt-layering-design.md). Same posture and
 // evidence standard as dev/parallel-probe: run a real tool workflow
 // under both prompt variants, emit per-run behavioral metrics, and
 // eyeball the delta before committing.

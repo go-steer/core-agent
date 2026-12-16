@@ -46,7 +46,7 @@ const agentCardDefaultName = "core-agent"
 // The card serves discovery metadata (e.g. Google Cloud Agent Registry
 // indexes the skills array for keyword search) — it does NOT imply
 // that the binary speaks the A2A JSON-RPC transport. See
-// docs/agent-card-design.md.
+// docs/archive/agent-card-design.md.
 type AgentCardConfig struct {
 	// Name is the human-readable agent name. Defaults to the first
 	// registered Registrant's AppName, else "core-agent".

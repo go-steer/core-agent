@@ -17,7 +17,7 @@ package telemetry
 // The OTel metrics pipeline is entirely separate from the traces
 // pipeline in otel.go. Setup suppresses ADK's implicit OTLP
 // MeterProvider so metrics init runs on its own, gated solely by
-// cfg.OTEL.Metrics / OTEL_METRICS_EXPORTER. See docs/metrics-design.md
+// cfg.OTEL.Metrics / OTEL_METRICS_EXPORTER. See docs/archive/metrics-design.md
 // for the full design.
 
 import (

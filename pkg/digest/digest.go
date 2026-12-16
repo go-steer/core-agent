@@ -27,14 +27,14 @@
 //   - CCR store — keep the raw payload locally keyed by tool-call
 //     ID so the model can fetch it back via a retrieve_raw built-in
 //     tool. (Skeleton PR: store interface + implementations land in
-//     the follow-up per docs/digest-design.md sequencing.)
+//     the follow-up per docs/archive/digest-design.md sequencing.)
 //
 // LLM-agnostic: this package digests payloads. It does not import
 // pkg/agent, does not know what an MCP tool is, does not reach for
 // the model loop. Callers pass an LLMFallback function if they want
 // one.
 //
-// Full design: docs/digest-design.md. Tracking issue: #128.
+// Full design: docs/archive/digest-design.md. Tracking issue: #128.
 package digest
 
 import (
@@ -49,7 +49,7 @@ import (
 // tracer is the OTel tracer used by Process. Resolved once at package
 // load — no-op when the global tracer provider is noop (telemetry off).
 // Name matches the design doc's span-namespace convention
-// (docs/agentic-mcp-design.md, "OTel spans + attributes" addendum).
+// (docs/archive/agentic-mcp-design.md, "OTel spans + attributes" addendum).
 var tracer = otel.Tracer("core-agent/digest")
 
 // Method values populated on Result.Method — the observable dispatch
@@ -71,7 +71,7 @@ const (
 // where OriginalBytes ≈ DigestBytes so savings are ~0) and gives
 // callers the per-call byte + token math they need to surface
 // operator-visible savings totals without recomputing from Digest /
-// RawBytes themselves. See docs/agentic-mcp-design.md
+// RawBytes themselves. See docs/archive/agentic-mcp-design.md
 // § "savings telemetry" for the full display + OTel wiring.
 type Result struct {
 	Digest   string         // compressed payload (caller hands this to the model)

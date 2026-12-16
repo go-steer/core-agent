@@ -23,7 +23,7 @@ import (
 )
 
 // POST /sessions/.../pause, /resume, and /agents/{name}/stop — the
-// v1.5.0 operator hold surface. See docs/operator-interrupt-design.md.
+// v1.5.0 operator hold surface. See docs/archive/operator-interrupt-design.md.
 //
 // The shape these serve is Claude Code's ESC: /interrupt (with the
 // default hold) stops the turn and PARKS the loop, the operator is

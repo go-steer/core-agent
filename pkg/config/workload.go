@@ -377,7 +377,7 @@ func (b *WorkloadBundle) validate() error {
 		return fmt.Errorf("unknown mode %q (want %q or %q)", b.Mode, WorkloadModeSingleSession, WorkloadModeMultiSession)
 	}
 	if b.Planner.Enabled {
-		return errors.New("planner.enabled is retired in core-agent (docs/mast-fold-design.md Out of scope)")
+		return errors.New("planner.enabled is retired in core-agent (docs/archive/mast-fold-design.md Out of scope)")
 	}
 	switch b.Dispatch {
 	case "", WorkloadDispatchCoordinator, WorkloadDispatchFanout, WorkloadDispatchBounded, WorkloadDispatchAuto:

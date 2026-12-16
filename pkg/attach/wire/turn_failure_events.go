@@ -27,7 +27,7 @@
 // already use: an eventlog append. The broadcaster tails the eventlog,
 // so the row reaches every attached client on the back-compat `agent`
 // frame, and being durable it is still there for a client that attaches
-// late and for a post-mortem. See docs/durable-turn-failures-design.md.
+// late and for a post-mortem. See docs/archive/durable-turn-failures-design.md.
 //
 // Three properties every row here keeps, because each is something a
 // reader elsewhere in the tree keys on:

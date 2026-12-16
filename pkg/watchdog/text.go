@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // The tools-without-text signal (#655), the last of the designed
-// detectors from docs/model-selection-design.md §"Piece 2".
+// detectors from docs/archive/model-selection-design.md §"Piece 2".
 //
 // Every other detector in this package asks a question ABOUT the
 // calls or spend: is this one identical to the last (repeat), does the

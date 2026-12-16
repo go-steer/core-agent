@@ -14,7 +14,7 @@
 
 // Package peer implements the `call_peer` built-in tool: named
 // delegation from one core-agent daemon to another over attach-mode
-// HTTP. It is Gap 2 of docs/kube-agents-platform-fit.md — the piece a
+// HTTP. It is Gap 2 of docs/archive/kube-agents-platform-fit.md — the piece a
 // fleet parent needs to route "what's going on in cluster prod-1?" to
 // the operator agent that actually lives in prod-1.
 //

@@ -22,7 +22,7 @@ import (
 
 // Wire shapes for the operator interrupt/steer surface introduced in
 // protocol v1.5.0 — POST /sessions/.../interrupt (extended), plus the
-// new /pause and /resume. See docs/operator-interrupt-design.md for
+// new /pause and /resume. See docs/archive/operator-interrupt-design.md for
 // the state machine these serialize.
 //
 // The target UX is Claude Code's ESC: stop the loop, hold it, ask the

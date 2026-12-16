@@ -42,7 +42,7 @@ const defaultReturnToolDescription = "Return your result to the agent that deleg
 // that funnel to the same signal.
 //
 // Why this exists (#728). The stock done tool is a lifecycle status
-// emitter — `report_done` was introduced in docs/autonomous-plan.md as
+// emitter — `report_done` was introduced in docs/archive/autonomous-plan.md as
 // one of the "report_done / set_status lifecycle tools", and its
 // payload field is called `detail` because pkg/tools.NewLifecycleTool
 // documents it as "an optional short human-readable note". That

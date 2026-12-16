@@ -34,7 +34,7 @@
 // keeping the control and per-session state tables on a local SQL
 // database. docs/external-state-design.md is the design.
 //
-// See docs/eventlog-plan.md and docs/eventlog-decisions.md for the
+// See docs/archive/eventlog-plan.md and docs/archive/eventlog-decisions.md for the
 // design rationale and milestone breakdown.
 package eventlog
 

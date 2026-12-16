@@ -16,7 +16,7 @@
 // on the first-party API and on Vertex AI.
 //
 // The adapter itself lives in core-models (dialect/anthropic,
-// docs/model-support-design.md): request conversion, streaming,
+// docs/archive/model-support-design.md): request conversion, streaming,
 // rolling and 1-hour prompt caching, thinking, the usage record. This
 // package is core-agent's facade over it — it maps config.Config onto
 // core-models' built-in anthropic and anthropic-vertex profiles, keeps

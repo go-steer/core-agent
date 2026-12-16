@@ -246,7 +246,7 @@ const (
 )
 
 // PauseEvent fires when the session's pause gate closes or opens —
-// docs/operator-interrupt-design.md. Consumers render a banner from it
+// docs/archive/operator-interrupt-design.md. Consumers render a banner from it
 // and (for a TUI) switch the input line into "what do you want me to do
 // instead?" mode.
 //

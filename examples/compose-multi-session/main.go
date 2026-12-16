@@ -273,7 +273,7 @@ func run() error {
 	}
 
 	// 3. Cross-access is a 404 — not 403 — so a stranger can't even
-	// learn the session exists (see docs/multi-session-design.md).
+	// learn the session exists (see docs/archive/multi-session-design.md).
 	code, err := getStatus(aliceSess.URL, demoBobToken)
 	if err != nil {
 		return err

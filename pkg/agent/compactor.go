@@ -41,7 +41,7 @@ import (
 // compaction summary. The history-slicing path in Run scans for the
 // most recent event carrying this marker and drops everything
 // before it from the LLM request. See
-// docs/context-management-design.md (Mechanism A) for the rationale.
+// docs/archive/context-management-design.md (Mechanism A) for the rationale.
 const CompactionEventTag = "summary"
 
 // CompactionMetadataKey is the key under which CompactionEventTag is
@@ -81,7 +81,7 @@ type Compactor interface {
 // pkg/modeltier.DefaultCompactionThresholds) and produces a
 // five-section "teammate handover" summary (current state, files
 // & changes, technical context, strategy & approach, exact next
-// steps) per docs/context-management-design.md §Mechanism A.
+// steps) per docs/archive/context-management-design.md §Mechanism A.
 //
 // Consumers needing a different prompt or trigger logic implement
 // Compactor themselves; this type is a sensible default, not a

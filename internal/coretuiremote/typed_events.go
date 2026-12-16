@@ -15,8 +15,8 @@
 // Typed event-stream subscriber for SSE protocol v1.1.0 — projects
 // attach.* payloads carried on attach.Frame.TypedData into
 // coretui.Event's push-mode fields. See
-// docs/site/content/docs/reference/attach-events.md and core-tui's
-// docs/sse-event-stream-protocol.md for the wire contract.
+// docs/site/src/content/docs/reference/attach-http.md and
+// core-tui/docs/sse-event-stream-protocol.md for the wire contract.
 //
 // Layering: attachclient is the transport layer (unmarshal SSE
 // frames into attach.* types); this file is the projection layer

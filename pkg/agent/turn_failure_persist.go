@@ -14,7 +14,7 @@
 
 // The agent side of the per-turn failure rows (#1258) — see
 // pkg/attach/wire/turn_failure_events.go for the rows themselves and
-// docs/durable-turn-failures-design.md for the decisions.
+// docs/archive/durable-turn-failures-design.md for the decisions.
 //
 // Two writers, each at the site that already reports the failure on the
 // other two surfaces, so a row cannot exist without its log line and

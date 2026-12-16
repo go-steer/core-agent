@@ -1240,7 +1240,7 @@ func WithDurableWriteGate() Option {
 // (sleeps the goroutine between turns), tools.ExitOnDeferScheduler()
 // for orchestrator-managed deployments (exits with
 // StopReasonDeferred + RunResult.NextWakeAt populated, Resume
-// picks up at the wake-time). See docs/scheduled-monitoring-design.md.
+// picks up at the wake-time). See docs/archive/scheduled-monitoring-design.md.
 func WithScheduler(s coretools.Scheduler) Option {
 	return func(c *autoConfig) { c.scheduler = s }
 }

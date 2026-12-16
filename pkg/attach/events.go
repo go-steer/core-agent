@@ -16,7 +16,7 @@ package attach
 
 // protocolVersion is the SSE event-stream protocol semver this
 // server speaks. Bumped on any change to the contract per
-// go-steer/core-tui's docs/sse-event-stream-protocol.md.
+// go-steer/core-tui/docs/sse-event-stream-protocol.md.
 //
 // Negotiation (#389): a client MAY declare the version it speaks on an
 // /events request via the ?protocol= query param or the
@@ -54,7 +54,7 @@ package attach
 // render without a code change per producer. Also spec'd an optional
 // `capabilities` merge field on status-update for future hot changes.
 //
-// v1.5.0 (operator interrupt/steer, docs/operator-interrupt-design.md):
+// v1.5.0 (operator interrupt/steer, docs/archive/operator-interrupt-design.md):
 // new `pause` event type reporting the session's pause gate opening and
 // closing; new POST /sessions/.../pause + /resume endpoints; POST
 // /interrupt gained an optional request body (`hold`, `stop_subagents`)

@@ -28,7 +28,7 @@ import (
 
 // SessionACLStore persists per-session ACL state across daemon
 // restarts. Backs Phase 1 of the session-resume-on-restart design
-// (docs/session-resume-design.md): RegisterOwned writes a row at
+// (docs/archive/session-resume-design.md): RegisterOwned writes a row at
 // session-creation time; the future Phase 2 SessionResumer reads it
 // to reconstruct evicted sessions on Lookup miss.
 //

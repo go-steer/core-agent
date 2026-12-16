@@ -30,7 +30,7 @@ import (
 
 // rosterTool wraps the spawn_agent function tool so the parent model
 // sees the configured-subagent roster in the tool's own schema, per
-// docs/unified-subagent-invocation-design.md §5 (#640).
+// docs/archive/unified-subagent-invocation-design.md §5 (#640).
 //
 // Without it, `agent` is free text and the model can only route to a
 // subagent its persona happens to name — which is why the

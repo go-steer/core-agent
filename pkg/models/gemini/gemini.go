@@ -16,7 +16,7 @@
 // Developer API ("gemini") and on Vertex AI ("vertex").
 //
 // The adapter lives in core-models (dialect/gemini,
-// docs/model-support-design.md): the genai-native model, the stream
+// docs/archive/model-support-design.md): the genai-native model, the stream
 // aggregation, built-in injection and its pre-3.0 skip, the
 // IncludeServerSideToolInvocations flag set from the backend, the
 // empty-response retry and the Vertex context-cache stamping with its

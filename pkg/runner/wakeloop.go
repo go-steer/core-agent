@@ -107,7 +107,7 @@ type WakeLoopOptions struct {
 // multi-session loop) behind pkg/runner, which already owns the
 // "drive the agent through a conversation" surface. Extracted as
 // part of the pkg/compose work (#386,
-// docs/compose-extraction-design.md).
+// docs/archive/compose-extraction-design.md).
 //
 // # Repeated failure (#978)
 //

@@ -37,7 +37,7 @@ const UsersFileSchemaVersion = 1
 
 // UsersFile is the on-disk shape of attach.multi_session.auth.table_file.
 // Operators populate this directly today; an OIDC / IDP-backed loader
-// is layered in later (see docs/multi-session-design.md §"Migration story").
+// is layered in later (see docs/archive/multi-session-design.md §"Migration story").
 type UsersFile struct {
 	Version int    `json:"version"`
 	Users   []User `json:"users"`
@@ -76,7 +76,7 @@ type User struct {
 // and a preimage search is the whole attack; a deliberately slow hash
 // would only add its cost to every authenticated request. A key would
 // have to live where the daemon can read it, which is where the agent
-// can read it too. See docs/hashed-bearer-tokens-design.md.
+// can read it too. See docs/archive/hashed-bearer-tokens-design.md.
 func HashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])

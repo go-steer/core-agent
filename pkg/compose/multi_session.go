@@ -273,7 +273,7 @@ type SessionFactoryDeps struct {
 	// into every per-session and attach-provider loader call so multi-
 	// session sessions see the same external content the daemon-wide
 	// startup load did. Empty = no external scopes (default). See
-	// docs/external-content-root-design.md.
+	// docs/archive/external-content-root-design.md.
 	ContentRoots []string
 	// EnvInterp is the ${env:VAR} interpolator wired from the daemon's
 	// env manifest (see pkg/agentenv, #322). May be nil when the
@@ -288,7 +288,7 @@ type SessionFactoryDeps struct {
 	Cfg        *config.Config
 	MCPServers []*mcp.Server
 	// ACLStore is the persistent ACL backing for session-resume
-	// (Phase 2 of docs/session-resume-design.md). The factory
+	// (Phase 2 of docs/archive/session-resume-design.md). The factory
 	// writes through it via RegisterOwned at session-creation time
 	// (handled by the registry, not directly); the resumer reads
 	// from it on Lookup miss to reconstruct evicted sessions. Nil
@@ -296,7 +296,7 @@ type SessionFactoryDeps struct {
 	ACLStore attach.SessionACLStore
 	// AutoContinueEnabled + AutoContinueFreshness switch on opt-in
 	// continuation of restart-interrupted turns on the lazy-resume
-	// path (#539, docs/auto-continue-design.md). Freshness 0 means
+	// path (#539, docs/archive/auto-continue-design.md). Freshness 0 means
 	// "no window" (always continue); the daemon parses and validates
 	// the config strings so these are ready-to-use values here.
 	// Requires EventlogHandle — with no durable eventlog there is
@@ -573,7 +573,7 @@ func ReproduceAgent(deps SessionFactoryDeps, caller auth.Caller, sid string, ori
 	// / mode / approvals / runtime allow+deny patterns from
 	// sibling sessions. Shares the configured Policy / PathScope /
 	// requirePlanArtifact via the template (see
-	// docs/multi-session-design.md). A resume after idle eviction
+	// docs/archive/multi-session-design.md). A resume after idle eviction
 	// derives a fresh gate, so runtime patterns do not survive it.
 	sessionGate := deps.Template.DeriveForSession(sid, broker)
 
@@ -876,7 +876,7 @@ func ReproduceAgent(deps SessionFactoryDeps, caller auth.Caller, sid string, ori
 // Resumer failures propagate to the registry; the registry's
 // resumeAndRegister handles ErrSessionACLNotFound → ErrSessionNotFound
 // translation. Other errors surface as 500 with the underlying
-// cause (per docs/session-resume-design.md OQ #2).
+// cause (per docs/archive/session-resume-design.md OQ #2).
 func BuildSessionResumer(deps SessionFactoryDeps) attach.SessionResumer {
 	if deps.ACLStore == nil {
 		return nil

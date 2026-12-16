@@ -20,7 +20,7 @@
 // status line, same slash dispatch, same chat view — driven by a
 // remote agent reachable over HTTP/SSE.
 //
-// See docs/remote-tui-on-core-tui.md for the design rationale.
+// See docs/archive/core-tui-adapter-design.md for the design rationale.
 package coretuiremote
 
 import (

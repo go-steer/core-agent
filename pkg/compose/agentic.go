@@ -28,7 +28,7 @@ import (
 )
 
 // BuildAgenticTools constructs the agentic_* tool wrappers from
-// docs/context-management-design.md Mechanism B. The wrappers
+// docs/archive/context-management-design.md Mechanism B. The wrappers
 // call Agent.RunSubtask so raw tool output stays in the subtask
 // and only the digest reaches the parent's context.
 //

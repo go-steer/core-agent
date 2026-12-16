@@ -15,7 +15,7 @@
 // Resolution helper for external content roots (config content_roots +
 // --agents-content-dir). Split out of main.go so the merge/resolve rules
 // can be tested without standing up a full run(). See
-// docs/external-content-root-design.md.
+// docs/archive/external-content-root-design.md.
 
 package main
 

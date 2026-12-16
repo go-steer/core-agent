@@ -32,7 +32,7 @@ import (
 // The descriptions already say it. The native grep's reads "PREFERRED
 // over `bash grep`/`bash rg`/`bash find` for code search"; bash's own
 // description opens by pointing at the structured tools. Measured
-// result, from docs/gemini-tier1-followup-plan.md: a Gemini variant
+// result, from docs/archive/gemini-tier1-followup-plan.md: a Gemini variant
 // picked bash for search 15 times out of 27 anyway. One observed
 // session opened with three bash-as-grep calls in its first four tool
 // calls, then ran 164 turns and $5.41 without producing a diagnosis.

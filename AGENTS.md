@@ -45,6 +45,7 @@ pkg/
   permissions/      ask/auto/acceptEdits/plan/allow/yolo gate, bash safety,
                     path scope, control-plane writes, plan-first.
   approver/         Model-backed approver behind permission mode `auto`.
+  approval/         Durable write gate for operator-approved mutating calls.
   tools/            Built-in tool suite + GateToolset (permissions → ADK).
   mcp/  skills/     mcp.json server lifecycle; SKILL.md discovery.
   models/           Provider interface + Resolve; gemini/, anthropic/, and
@@ -54,12 +55,15 @@ pkg/
                     upstream, then the pin is bumped).
   usage/  modeltier/  taskclass/   Cost tracker; model-tier + task routing.
   eventlog/         Durable sessions + audit log (SQLite/Postgres/MySQL).
+  statestore/       Pluggable session-state backends.
+  memory/           Multi-scope long-term memory + ADK memory.Service bridge.
   transcript/       Transcript files on exit (pkg/session is its deprecated
                     alias).
   attach/  attachadapter/  auth/   HTTP/SSE remote-attach server, the agent
                     bridge onto it, and its authentication.
   childenv/         Keeps daemon credentials out of child processes.
   digest/  watchdog/  hooks/  agentenv/  recording/  telemetry/
+  evals/            Session-trace extraction; trajectory/invariant evaluators.
   runner/           Headless (one-shot) + REPL drivers.
 internal/           Attach client, core-tui remote adapter, web UI, evals,
                     self-recipe tests, image pins, version, testutil.

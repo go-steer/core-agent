@@ -187,9 +187,11 @@ jobs:
       # lifecycle idempotently: if BRANCH already exists as an open PR,
       # it force-updates the branch and the PR head refreshes.
       #
-      # NB: the PR author is go-steer-bot[bot], which review-gate.yml
-      # exempts by name. Renaming the app means updating that allowlist
-      # too, or the gate hard-fails on this PR.
+      # NB: the PR author is go-steer-bot[bot], which the shared
+      # review-gate workflow (go-steer/.github) exempts by name while the
+      # bot authored every commit. Renaming the app means updating that
+      # allowlist (its exempt-bots input) too, or the gate hard-fails on
+      # this PR.
       #
       # author/committer are set explicitly because the action defaults
       # author to ${{ github.actor }} — on a schedule event that

@@ -239,8 +239,9 @@ There is one long-lived branch, `main`. Work happens on short-lived branches
   and
   [`prefix-failure-verification`](./.agents/skills/prefix-failure-verification/SKILL.md).
 
-  The required `review-gate` check verifies the `## Adversarial review`
-  heading has a non-trivial body (and for `fix:` PRs, a record of pre-fix
+  The required `review-gate / adversarial review` check (the shared workflow
+  in go-steer/.github) verifies the `## Adversarial review` heading has a
+  non-trivial body (and for `fix:` PRs, a record of pre-fix
   failure verification), but the substance of the review is still on you.
   Evidence that the gate pays: across the seven substantive PRs of the
   #537–#567 shutdown/resume train, it caught a P0/P1-class defect in nearly

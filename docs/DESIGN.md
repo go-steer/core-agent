@@ -21,7 +21,7 @@ It's intentionally opinionated and intentionally honest about what's unresolved.
 - **Not a finished agent.** No rich slash-command framework. No domain-specific tools beyond the generic file/shell/search/todo set. Those belong in the consumer. (An in-process TUI *does* ship now as the default TTY surface via `go-steer/core-tui` — see "Telemetry, usage, sessions" and the out-of-scope note below for why that line moved; the substrate still runs headless.)
 - **Not a multi-language polyglot.** Go only. We don't try to mirror the Python ADK or the TypeScript ADK behavior.
 - **Not a competitor to ADK.** We wrap ADK; we don't replace it. When ADK's `runner.Runner`, `llmagent.LlmAgent`, or `model.LLM` change shape, our adapter packages change too.
-- **Not a benchmarking surface.** No micro-bench infrastructure, no eval harness. Consumers wire those up.
+- **Not a general-purpose benchmarking suite.** No micro-bench infrastructure. Consumer-facing session evaluation *does* ship as `pkg/evals` and `pkg/evals/judge` (both `promised`) for trace extraction, trajectory/invariant checks, and LLM-as-judge grading over stored core-agent sessions; repository parity benchmarks remain internal under `internal/evals/`.
 - **Not a replacement for cogo.** Cogo is a finished agent with a TUI; core-agent is the ground layer that future cogos could be built on top of.
 
 ---
@@ -43,36 +43,68 @@ When fixing bugs, we should usually port between the two projects. The structure
 
 ## Package layout + dependency rules
 
+Arrows below mean **imports** (`A ──▶ B` means `A` imports `B`), verified against `go list ./...` at `8569e378`. Only the main packages and boundaries are shown here; for the complete generated index of every package in this repository — its kind (`library`, `main`, or `test-only`), API surface (`promised` vs `unsupported` from `dev/api-surface.txt`), and synopsis — see [`PACKAGES.md`](./PACKAGES.md).
+
+```text
+Layer 0 — Binaries (entrypoints)
+  cmd/core-agent ──────────────────────────────────────────┐
+    wires compose, runner, agent, attach, attachadapter,   │
+    mcp, skills, instruction, telemetry, transcript,       │
+    approver, tools, models, memory, statestore            │
+  cmd/core-agent-tui (remote attach TUI; no pkg/agent)     │
+                                                           ▼
+Layer 1 — Composition & drivers (import pkg/agent)
+  pkg/compose   pkg/runner   pkg/attachadapter   pkg/agent/{autonomous,background}
+                                    │
+                                    ▼
+Layer 2 — Core runtime hub (ADK runner)
+  pkg/agent
+    ├──▶ pkg/tools, pkg/models, pkg/usage, pkg/eventlog, pkg/approval
+    ├──▶ pkg/permissions, pkg/config, pkg/attach/wire, pkg/memory/memtools
+    └──▶ leaves: pkg/auth, pkg/memory, pkg/modeltier, pkg/pricing, pkg/watchdog
+  (does NOT import instruction, mcp, skills, telemetry, transcript, runner,
+   attach, approver, digest, or evals — hosts and pkg/compose wire those)
+
+Layer 3 — Capabilities & integrations
+  pkg/mcp ────┐                               pkg/approver ──▶ pkg/models
+              ├──▶ pkg/tools ──▶ pkg/digest ──▶ pkg/eventlog ──▶ pkg/approval
+  pkg/skills ─┘                                      ▲
+  (mcp ⊥ skills)            pkg/attach ──────────────┤
+                              ├──▶ pkg/attach/wire   │
+                              └──▶ pkg/auth          │
+                            pkg/statestore/* ────────┘
+
+  pkg/models/{anthropic,gemini,mock,profiles} ──▶ pkg/models ──▶ pkg/usage ──▶ pkg/pricing
+  pkg/evals/judge ──▶ pkg/evals ──▶ pkg/approval        pkg/memory/* ──▶ pkg/memory
+  pkg/instruction ──▶ pkg/childenv                      pkg/telemetry ──▶ pkg/config
+  (tools, mcp, skills, approval, approver, attach, models, usage, telemetry ──▶ Layer 4)
+                                                      │
+                                                      ▼
+Layer 4 — Policy & config foundation (no ADK, even transitively)
+  pkg/permissions ──────▶ pkg/config ──▶ pkg/hooks ──▶ pkg/childenv
+         │                    ├──▶ pkg/modeltier
+         └──▶ pkg/childenv    └──▶ pkg/taskclass
+
+Layer 5 — Zero-internal-import leaves
+  No ADK:  pkg/auth, pkg/childenv, pkg/modeltier, pkg/pricing,
+           pkg/taskclass, pkg/transcript (pkg/session deprecated alias), pkg/watchdog
+  ADK:     pkg/memory (enforced leaf), pkg/recording
 ```
-            agent ─────────────────────────────┐
-              │                                │
-              ├── instruction                  │
-              ├── config                       │
-              │                                ▼
-              ├── permissions ◀──── tools ──▶ ADK toolset
-              │                                ▲
-              ├── mcp ─────────────────────────┤
-              ├── skills ──────────────────────┘
-              ├── models
-              │     ├── gemini      ─▶ ADK / genai
-              │     └── anthropic   ─▶ Anthropic SDK
-              │                          (+ vertex/)
-              ├── telemetry
-              ├── usage
-              ├── session
-              └── runner ──────────────────────┐
-                                               ▼
-                                       cmd/core-agent
-```
 
-Two dependency rules worth pinning explicitly:
+Six architectural import rules are enforced in CI by `TestImportRules` in [`internal/testutil/imports_test.go`](../internal/testutil/imports_test.go) (all six checked **transitively** against `go list -json ./...`):
 
-1. **`permissions/` does not import any ADK package.** It's pure policy logic. The bridge between `permissions.Gate` and ADK's `tool.Toolset` lives in a separate `tools/` package (one file, `gate.go`) so the gate stays usable in non-ADK contexts and so the policy code stays testable without ADK.
-2. **`mcp/` and `skills/` import `tools/` for the gate wrapper** but do NOT depend on each other. They're independent capabilities; a consumer can use one without the other (or neither).
+1. **`pkg/permissions` does not import any ADK package (`google.golang.org/adk/v2/...`).** Policy logic stays usable in non-ADK contexts and testable without ADK; the ADK `tool.Toolset` bridge lives in `pkg/tools` (`gate.go`).
+2. **`pkg/mcp` and `pkg/skills` do not import each other.** Both import `pkg/tools` for the gate wrapper, but remain independent capabilities so a consumer can wire one without the other (or neither).
+3. **`pkg/permissions` does not import `pkg/models`.** The model-backed `auto` mode approver lives in `pkg/approver`, which implements `permissions.Approver` and is wired in by the host (`pkg/permissions/auto.go`, `docs/archive/auto-mode-design.md`).
+4. **`pkg/attach` does not import `pkg/usage`.** Keeps the HTTP/SSE attach server decoupled from token and cost accounting (`pkg/attach/metrics.go`).
+5. **`pkg/memory` stays a leaf with zero intra-module imports.** Storage backends (`pkg/memory/memorybank`, `pkg/memory/sqlfts`) and model-facing tools (`pkg/memory/memtools`) import `pkg/memory`, never the reverse (`pkg/memory/memtools/memtools.go`).
+6. **`pkg/digest` does not import `pkg/agent`.** Keeps tool-output digesting usable from `pkg/tools` and `pkg/mcp` without pulling in the runtime hub (`pkg/digest/digest.go`).
 
-The `cmd/core-agent/main.go` is a *reference* composition. Production consumers will write their own binary that picks which packages to wire up.
+In addition, `TestCrossBoundaryEdgeRatchet` in [`internal/testutil/imports_test.go`](../internal/testutil/imports_test.go) freezes existing `pkg/` → top-level `internal/` and `promised` → `unsupported` edges in [`dev/cross-boundary-edges.txt`](../dev/cross-boundary-edges.txt) so new cross-boundary imports require a stated reason and removed edges tighten the ratchet.
 
-For the complete generated index of every package in this repository — its kind (`library`, `main`, or `test-only`), API surface (`promised` vs `unsupported` from `dev/api-surface.txt`), and synopsis — see [`PACKAGES.md`](./PACKAGES.md).
+The `cmd/core-agent/main.go` is a *reference* composition. Production consumers write their own binary (or use `pkg/compose`) to pick which packages to wire up.
+
+**Sign-off (draft — awaiting maintainer verification):** checked against `8569e378` (replace with `**Signed off:** @mastersingh24, YYYY-MM-DD, <short-sha>` on review).
 
 ---
 

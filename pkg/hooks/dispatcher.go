@@ -24,7 +24,7 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/adk/v2/session"
+	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/pkg/childenv"
 )
@@ -42,9 +42,9 @@ type CommandGate interface {
 }
 
 // Dispatcher fires configured shell commands on agent event boundaries.
-// Construct one per agent (or per session) via New, pass OnEvent and
-// OnTurnEnd to agent.WithEventHook, and the agent tap loop drives the
-// rest.
+// Construct one per agent (or per session) via New and wire OnEvent and
+// OnTurnEnd into the agent tap loop (e.g. via agent.WithEventHook, adapting
+// ev.Content and ev.Partial so pkg/hooks stays free of ADK imports).
 //
 // Concurrency: OnEvent and OnTurnEnd are safe to call from a single
 // goroutine (the agent's event tap). Handlers run synchronously in
@@ -112,14 +112,19 @@ func (d *Dispatcher) Empty() bool {
 	return len(d.events) == 0
 }
 
-// OnEvent is the per-event callback. Walks ev's content parts and
-// fires the corresponding hook events:
+// OnEvent is the per-event callback. Walks content's parts and fires
+// the corresponding hook events:
 //
 //   - FunctionCall part     → "tool-start"
 //   - FunctionResponse part → "tool-end"
 //   - First Text+Partial after turn-start or tool-end → "model-start"
 //
-// Nil or empty events are no-ops, and so are the two tool arms on a
+// Taking (*genai.Content, bool) rather than *session.Event keeps pkg/hooks
+// (and transitively pkg/config and pkg/permissions) free of ADK imports
+// (#1689). Callers bridging an ADK agent.WithEventHook pass ev.Content
+// and ev.Partial.
+//
+// Nil or empty content is a no-op, and so are the two tool arms on a
 // partial event. ADK's streaming aggregator yields one partial event
 // per chunk and then one aggregated event carrying the whole model
 // call, so a streamed tool call reaches this callback twice — and
@@ -136,15 +141,15 @@ func (d *Dispatcher) Empty() bool {
 //
 // The model-start arm keeps reading partials on purpose — streaming
 // text is precisely what it announces.
-func (d *Dispatcher) OnEvent(ev *session.Event) {
-	if ev == nil || ev.Content == nil {
+func (d *Dispatcher) OnEvent(content *genai.Content, partial bool) {
+	if content == nil {
 		return
 	}
-	for _, p := range ev.Content.Parts {
+	for _, p := range content.Parts {
 		if p == nil {
 			continue
 		}
-		if ev.Partial && (p.FunctionCall != nil || p.FunctionResponse != nil) {
+		if partial && (p.FunctionCall != nil || p.FunctionResponse != nil) {
 			continue
 		}
 		switch {
@@ -162,7 +167,7 @@ func (d *Dispatcher) OnEvent(ev *session.Event) {
 				"tool_output": p.FunctionResponse.Response,
 			})
 			d.setModelStartFired(false)
-		case p.Text != "" && ev.Partial:
+		case p.Text != "" && partial:
 			if !d.setModelStartFiredOnce() {
 				d.fire("model-start", nil)
 			}

@@ -74,6 +74,7 @@ is_non_go_path() {
   # `go test ./...` or `verify-gke-drill`:
   #   - README.md                                                    (internal/imagepin/lookout.go -> TestWatcherTagInDocsIsCurrent)
   #   - docs/PACKAGES.md                                             (dev/tools/verify-code-map)
+  #   - docs/flows/*                                                 (dev/tools/verify-flow-symbols)
   #   - docs/compatibility-policy.md                                 (internal/testutil/surface_test.go)
   #   - docs/persona-library.md                                      (pkg/instruction/personas_test.go::TestPersonaLibraryIsDocumented)
   #   - docs/site/src/content/docs/concepts/metrics.md               (pkg/telemetry/dashboard_test.go)
@@ -86,6 +87,7 @@ is_non_go_path() {
   case "$p" in
     README.md|\
     docs/PACKAGES.md|\
+    docs/flows/*|\
     docs/compatibility-policy.md|\
     docs/persona-library.md|\
     docs/site/src/content/docs/concepts/metrics.md|\
@@ -2331,6 +2333,7 @@ PY
   expect_paths "self-dev recipe md" true false ".agents/AGENTS.md"
   expect_paths "eval fixture md" true false "dev/evals/fixtures/cluster-image-pull/workspace/NOTES.md"
   expect_paths "PACKAGES.md (verify-code-map)" true false "docs/PACKAGES.md"
+  expect_paths "flows walkthrough (verify-flow-symbols)" true false "docs/flows/one-turn.md"
   expect_paths "compatibility-policy.md (surface_test)" true false "docs/compatibility-policy.md"
   expect_paths "persona-library.md (personas_test)" true false "docs/persona-library.md"
   expect_paths "metrics.md (dashboard_test)" true false "docs/site/src/content/docs/concepts/metrics.md"

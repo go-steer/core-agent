@@ -60,6 +60,7 @@ STEPS=(
   "config-pins       dev/tools/verify-harness-config-pinned"
   "pkg-comments      dev/tools/verify-package-comments"
   "code-map          dev/tools/verify-code-map"
+  "flow-symbols      dev/tools/verify-flow-symbols"
   "lint              dev/tools/lint-go"
   "mod-tidy          dev/tools/verify-mod-tidy"
   "test              dev/tools/test-unit"

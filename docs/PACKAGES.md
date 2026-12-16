@@ -13,6 +13,7 @@ Regenerate with `dev/tools/verify-code-map --write`. For volatile metrics (direc
 | `dev/code-map` | `main` |  | Command code-map generates and verifies docs/PACKAGES.md from `go list ./...`, package comments, and dev/api-surface.txt, and prints volatile package graph metrics on demand. |
 | `dev/coretui-guard-check` | `main` |  | Command coretui-guard-check holds the capability-guard lists in cmd/core-agent/coretui_guards.go and internal/coretuiremote/guards.go exhaustive against the core-tui this repo actually pins. |
 | `dev/corevcs-pin-check` | `main` |  | Command corevcs-pin-check verifies that the go-steer/core-vcs pin in go.mod resolves cleanly, that every exported interface in github.com/go-steer/core-vcs/vcs and every provider package in github.com/go-steer/core-vcs/providers/* is accounted for by a compile-time `var _` guard in pkg/tools/vcs/guards.go, and that no `var _` guard against corevcs lives outside pkg/tools/vcs/guards.go (#1490). |
+| `dev/flow-symbol-check` | `main` |  | Command flow-symbol-check verifies that every Go symbol named in docs/flows/*.md resolves via `go doc`. |
 | `dev/harness-config-check` | `main` |  | Command harness-config-check fails when a harness script runs the core-agent binary without pinning its config with -c. |
 | `dev/lookout-pin-check` | `main` |  | Keeps this repo's pin of the upstream lookout watcher image current. |
 | `dev/parallel-probe` | `main` |  | Diagnostic: measure how often the model emits multiple tool calls per assistant turn. |

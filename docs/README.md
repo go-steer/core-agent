@@ -23,6 +23,13 @@ live in [`archive/`](archive/).
 
 - [`DESIGN.md`](DESIGN.md) — package layout, the Anthropic adapter, deliberate non-goals
 - [`PACKAGES.md`](PACKAGES.md) — generated package index (path, kind, API surface, synopsis) kept fresh by `dev/tools/verify-code-map` ([#1684](https://github.com/go-steer/core-agent/issues/1684))
+- [`flows/`](flows/) — code-verified runtime flow walkthroughs whose named Go symbols are checked by `dev/tools/verify-flow-symbols` ([#1688](https://github.com/go-steer/core-agent/issues/1688)):
+  - [`flows/one-turn.md`](flows/one-turn.md) — one turn, end to end
+  - [`flows/permission-decision.md`](flows/permission-decision.md) — permission gate, `auto`-mode approver inversion, and durable write gate
+  - [`flows/session-persistence.md`](flows/session-persistence.md) — durable event log, lazy resume, auto-continue, and exit transcripts
+  - [`flows/remote-attach.md`](flows/remote-attach.md) — HTTP/SSE attach daemon, `pkg/attach/wire` decoupling, and `core-agent-tui` round-trips
+  - [`flows/subagent-spawn.md`](flows/subagent-spawn.md) — declarative sync subagents, background `spawn_agent`, and remote A2A spawners
+  - [`flows/startup-wiring.md`](flows/startup-wiring.md) — `cmd/core-agent` startup pipeline, `pkg/compose` embedder surface, and lazy getters
 - [`north-star.md`](north-star.md) — **proposed**: north-star goals (`core-agent` runtime + `core-agent` + `core-tui` + `builtin:coder` daily-driver CLI) and open `v3.2+` strategic priorities ([#1388](https://github.com/go-steer/core-agent/issues/1388))
 - [`compatibility-policy.md`](compatibility-policy.md) — **shipped**: promised vs. unsupported `pkg/` surface (`dev/api-surface.txt`), the `verify-apidiff` CI gate against the latest GA tag, `Deprecated:` removal-version markers, and the v4.0 removal schedule ([#1368](https://github.com/go-steer/core-agent/issues/1368), [#1373](https://github.com/go-steer/core-agent/issues/1373), [#1398](https://github.com/go-steer/core-agent/issues/1398))
 - [`persona-library.md`](persona-library.md) — **shipped**: the first-party builtin personas (`@include builtin:core|coder|sre|propose-change`), the identity → equipment → conduct split, and the incident each rule came from ([#656](https://github.com/go-steer/core-agent/issues/656))

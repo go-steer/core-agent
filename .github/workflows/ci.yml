@@ -148,6 +148,10 @@ jobs:
       - name: Code map
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-code-map
+      # Every Go symbol named in docs/flows/*.md resolves via `go doc` (#1688).
+      - name: Flow walkthrough symbols
+        if: steps.classify.outputs.go_required != 'false'
+        run: dev/ci/presubmits/verify-flow-symbols
       - name: Test
         if: steps.classify.outputs.go_required != 'false'
         # Provider-gated tests (anthropic-vertex) skip cleanly in CI

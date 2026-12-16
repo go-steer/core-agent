@@ -1,0 +1,71 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Frozen cross-boundary import edges (docs/code-map-design.md#CM-6).
+#
+# Format:
+#   <category> <from-pkg> -> <to-pkg> # <verdict / reason>
+#
+# Categories:
+#   pkg-to-internal          Any pkg/... package importing a top-level
+#                            internal/... package (excluding intra-subtree
+#                            pkg/.../internal/... packages).
+#   promised-to-unsupported  Any promised package (per dev/api-surface.txt)
+#                            importing an unsupported package.
+#
+# Every entry MUST carry a non-empty `# <reason>` comment so adding a new
+# edge records why it is needed (docs/code-map-design.md, settled decision 17).
+# Baseline edges are marked `unclassified` until triaged in CM-8 (#1687).
+#
+# Enforced bidirectionally by internal/testutil/imports_test.go
+# (TestCrossBoundaryEdgeRatchet):
+#   - An unlisted cross-boundary edge fails CI.
+#   - A listed edge that no longer exists fails CI (delete it to tighten
+#     the ratchet).
+
+# --- pkg/ -> top-level internal/ (10 edges) ---
+pkg-to-internal pkg/agent -> internal/effects # unclassified (baseline; triage in #1687)
+pkg-to-internal pkg/attach -> internal/subagentlog # unclassified (baseline; triage in #1687)
+pkg-to-internal pkg/attach -> internal/version # unclassified (baseline; triage in #1687)
+pkg-to-internal pkg/compose -> internal/effects # unclassified (baseline; triage in #1687)
+pkg-to-internal pkg/compose -> internal/monitor # unclassified (baseline; triage in #1687)
+pkg-to-internal pkg/compose -> internal/notify # unclassified (baseline; triage in #1687)
+pkg-to-internal pkg/evals -> internal/effects # unclassified (baseline; triage in #1687)
+pkg-to-internal pkg/evals -> internal/modeltext # unclassified (baseline; triage in #1687)
+pkg-to-internal pkg/evals/judge -> internal/modeltext # unclassified (baseline; triage in #1687)
+pkg-to-internal pkg/tools/peer -> internal/attachclient # unclassified (baseline; triage in #1687)
+
+# --- promised -> unsupported (22 edges, per dev/api-surface.txt) ---
+promised-to-unsupported pkg/agent -> pkg/approval # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/agent -> pkg/auth # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/agent -> pkg/memory/memtools # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/agent -> pkg/modeltier # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/agent/autonomous -> pkg/auth # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/agent/background -> pkg/approval # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/config -> pkg/hooks # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/config -> pkg/modeltier # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/config -> pkg/taskclass # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/evals -> pkg/approval # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/eventlog -> pkg/approval # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/instruction -> pkg/childenv # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/mcp -> pkg/agentenv # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/mcp -> pkg/childenv # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/mcp -> pkg/digest # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/models -> pkg/agentenv # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/models/profiles -> pkg/agentenv # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/permissions -> pkg/childenv # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/runner -> pkg/attach # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/tools -> pkg/childenv # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/tools -> pkg/digest # unclassified (baseline; triage in #1687)
+promised-to-unsupported pkg/tools -> pkg/tools/alert # unclassified (baseline; triage in #1687)

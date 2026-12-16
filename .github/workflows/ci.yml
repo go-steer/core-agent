@@ -143,6 +143,11 @@ jobs:
       - name: Package comments
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-package-comments
+      # docs/PACKAGES.md matches `go list ./...`, package comments, and
+      # dev/api-surface.txt (#1684).
+      - name: Code map
+        if: steps.classify.outputs.go_required != 'false'
+        run: dev/ci/presubmits/verify-code-map
       - name: Test
         if: steps.classify.outputs.go_required != 'false'
         # Provider-gated tests (anthropic-vertex) skip cleanly in CI

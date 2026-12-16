@@ -73,6 +73,7 @@ is_non_go_path() {
   # Explicit Go-tested and presubmit-tested docs asserted directly by
   # `go test ./...` or `verify-gke-drill`:
   #   - README.md                                                    (internal/imagepin/lookout.go -> TestWatcherTagInDocsIsCurrent)
+  #   - docs/PACKAGES.md                                             (dev/tools/verify-code-map)
   #   - docs/compatibility-policy.md                                 (internal/testutil/surface_test.go)
   #   - docs/persona-library.md                                      (pkg/instruction/personas_test.go::TestPersonaLibraryIsDocumented)
   #   - docs/site/src/content/docs/concepts/metrics.md               (pkg/telemetry/dashboard_test.go)
@@ -84,6 +85,7 @@ is_non_go_path() {
   #   - dev/uat/gke-drill/runs/*                                     (examples/gke-platform-agent/gated_apply_test.go)
   case "$p" in
     README.md|\
+    docs/PACKAGES.md|\
     docs/compatibility-policy.md|\
     docs/persona-library.md|\
     docs/site/src/content/docs/concepts/metrics.md|\
@@ -2328,6 +2330,7 @@ PY
   expect_paths "example skill md" true false "examples/kube-platform-agent/cluster/skills/gke-reliability/SKILL.md"
   expect_paths "self-dev recipe md" true false ".agents/AGENTS.md"
   expect_paths "eval fixture md" true false "dev/evals/fixtures/cluster-image-pull/workspace/NOTES.md"
+  expect_paths "PACKAGES.md (verify-code-map)" true false "docs/PACKAGES.md"
   expect_paths "compatibility-policy.md (surface_test)" true false "docs/compatibility-policy.md"
   expect_paths "persona-library.md (personas_test)" true false "docs/persona-library.md"
   expect_paths "metrics.md (dashboard_test)" true false "docs/site/src/content/docs/concepts/metrics.md"

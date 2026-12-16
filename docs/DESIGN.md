@@ -72,6 +72,8 @@ Two dependency rules worth pinning explicitly:
 
 The `cmd/core-agent/main.go` is a *reference* composition. Production consumers will write their own binary that picks which packages to wire up.
 
+For the complete generated index of every package in this repository — its kind (`library`, `main`, or `test-only`), API surface (`promised` vs `unsupported` from `dev/api-surface.txt`), and synopsis — see [`PACKAGES.md`](./PACKAGES.md).
+
 ---
 
 ## Multi-turn handling

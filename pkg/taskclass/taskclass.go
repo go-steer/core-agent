@@ -47,7 +47,6 @@
 //   - Tier-to-model when a new model ships: bump the per-provider
 //     table here. The model-tier classifier in pkg/modeltier handles
 //     the reverse (model → tier) and gets bumped separately.
-
 package taskclass
 
 // Canonical task-class names. Use these constants rather than string

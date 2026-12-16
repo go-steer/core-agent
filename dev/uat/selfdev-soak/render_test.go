@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package selfdevsoak validates the self-development soak test harness,
+// deployment manifests, image digests, seed data, and task oracles.
 package selfdevsoak
 
 import (

@@ -12,6 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Package background manages in-process and remote (A2A) background subagents
+// spawned at runtime by a parent agent.
+//
+// A Manager owns subagent lifecycle, session-branch isolation, roster caps,
+// parallel-write coordination, and the spawn_agent tool family exposed to the
+// parent model.
 package background
 
 import (

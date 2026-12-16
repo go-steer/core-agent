@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Command core-agent is a thin CLI wrapper around the core-agent
-// library. With -p PROMPT it runs a single turn and exits; without
-// -p it drops into a stdin REPL that preserves conversation history
-// across turns.
+// Command core-agent is the reference CLI and daemon host for the core-agent
+// runtime, wiring configuration, model providers, built-in and MCP tools,
+// permissions, durable sessions, and remote attach.
+//
+// On a TTY it launches the in-process TUI by default (or a line-oriented stdin
+// REPL with --no-tui); with -p PROMPT it runs a single headless turn and exits;
+// with --attach-listen (and --no-repl or attach.multi_session.enabled in
+// config) it runs as an HTTP/SSE remote-attach daemon.
 package main
 
 import (

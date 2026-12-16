@@ -58,6 +58,7 @@ STEPS=(
   "slim-deps         dev/tools/verify-slim-deps"
   "apidiff           dev/tools/verify-apidiff"
   "config-pins       dev/tools/verify-harness-config-pinned"
+  "pkg-comments      dev/tools/verify-package-comments"
   "lint              dev/tools/lint-go"
   "mod-tidy          dev/tools/verify-mod-tidy"
   "test              dev/tools/test-unit"

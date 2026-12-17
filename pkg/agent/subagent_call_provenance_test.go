@@ -546,6 +546,13 @@ func TestSubagentTool_MidToolWallclockCancelRecordsCallAsInterrupted(t *testing.
 	if !strings.Contains(errText, "interrupted before response") || !strings.Contains(errText, "may have executed") {
 		t.Errorf("calls[0].error = %q, want interrupted-before-response error", errText)
 	}
+	note, _ := resp["calls_note"].(string)
+	if !strings.Contains(note, "Do not cite") || !strings.Contains(note, "may already have executed") {
+		t.Errorf("calls_note = %q, want interrupted caveat", note)
+	}
+	if strings.Contains(note, "Cite them as evidence") {
+		t.Errorf("calls_note = %q, must not tell parent to cite an interrupted call as confirmed evidence", note)
+	}
 }
 
 // TestSubagentTool_ASilentChildReturnsTheOldShape. A subagent that

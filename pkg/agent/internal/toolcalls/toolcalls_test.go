@@ -483,6 +483,7 @@ func TestMarkPendingInterruptedRecordsInFlightCallsInOrderWithError(t *testing.T
 	r.Observe(callEvent(
 		&genai.FunctionCall{ID: "conf", Name: toolconfirmation.FunctionCallName},
 		&genai.FunctionCall{ID: "cred", Name: toolauth.RequestCredentialFunctionCallName},
+		&genai.FunctionCall{ID: "inp", Name: adkRequestInputFunctionCallName},
 	))
 	// In-flight batch whose response never reaches the stream because ctx cancels.
 	r.Observe(callEvent(
@@ -526,5 +527,39 @@ func TestMarkPendingInterruptedRespectsMaxCallsAndCountsDropped(t *testing.T) {
 	}
 	if r.Dropped() != 1 {
 		t.Fatalf("Dropped() = %d, want 1 (interrupted call past MaxCalls must be counted)", r.Dropped())
+	}
+}
+
+func TestNoteForCallsHandlesCompletedMixedAndInterruptedCalls(t *testing.T) {
+	completed := Call{Tool: "kubectl_get"}
+	interrupted := Call{Tool: "kubectl_patch", Error: formatInterruptedError("context deadline exceeded")}
+
+	if got := NoteForCalls(nil, 0); got != "" {
+		t.Errorf("NoteForCalls(nil, 0) = %q, want empty", got)
+	}
+
+	// No interrupted calls: exact existing Note wording.
+	clean := NoteForCalls([]Call{completed}, 0)
+	if want := Note(1, 0); clean != want {
+		t.Errorf("NoteForCalls(clean) = %q, want %q", clean, want)
+	}
+
+	// All calls interrupted: must warn not to cite as confirmed observations.
+	allInt := NoteForCalls([]Call{interrupted}, 0)
+	for _, want := range []string{"1 call(s)", "in flight", "Do not cite", "may already have executed"} {
+		if !strings.Contains(allInt, want) {
+			t.Errorf("all-interrupted NoteForCalls missing %q: %q", want, allInt)
+		}
+	}
+	if strings.Contains(allInt, "Cite them as evidence") {
+		t.Errorf("all-interrupted NoteForCalls tells parent to cite unconfirmed calls: %q", allInt)
+	}
+
+	// Mixed completed + interrupted calls (with truncation): distinguishes both.
+	mixed := NoteForCalls([]Call{completed, interrupted}, 2)
+	for _, want := range []string{"2 call(s)", "1 completed", "1 marked", "interrupted before response", "do not cite those", "2 further call(s)"} {
+		if !strings.Contains(mixed, want) {
+			t.Errorf("mixed NoteForCalls missing %q: %q", want, mixed)
+		}
 	}
 }

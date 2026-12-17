@@ -83,6 +83,15 @@ const DefaultMaxArgBytes = 256
 // a truncated argument from a tool that genuinely returned an ellipsis.
 const truncationMarker = "…[truncated by toolcalls]"
 
+// interruptedErrorPrefix tags Call.Error values synthesized by
+// [Recorder.MarkPendingInterrupted] when a stream cancels mid-tool.
+const interruptedErrorPrefix = "interrupted before response"
+
+// adkRequestInputFunctionCallName matches ADK's
+// workflow.WorkflowInputFunctionCallName without pulling the workflow
+// package into this leaf package.
+const adkRequestInputFunctionCallName = "adk_request_input"
+
 // Call is one tool invocation, as observed rather than as reported.
 type Call struct {
 	// Tool is the tool's registered name.
@@ -198,7 +207,8 @@ func isDeferredPlaceholder(ev *session.Event, frID string) bool {
 
 func isSyntheticADKCall(name string) bool {
 	return strings.EqualFold(name, toolconfirmation.FunctionCallName) ||
-		strings.EqualFold(name, toolauth.RequestCredentialFunctionCallName)
+		strings.EqualFold(name, toolauth.RequestCredentialFunctionCallName) ||
+		strings.EqualFold(name, adkRequestInputFunctionCallName)
 }
 
 func (r *Recorder) recordCall(id, name string, args map[string]any) {
@@ -352,9 +362,15 @@ func (r *Recorder) MarkPendingInterrupted(reason string) {
 func formatInterruptedError(reason string) string {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
-		return "interrupted before response; call may have executed"
+		return interruptedErrorPrefix + "; call may have executed"
 	}
-	return fmt.Sprintf("interrupted before response (%s); call may have executed", truncate(reason, DefaultMaxArgBytes))
+	return fmt.Sprintf("%s (%s); call may have executed", interruptedErrorPrefix, truncate(reason, DefaultMaxArgBytes))
+}
+
+// isInterruptedCall reports whether c was synthesized by
+// [Recorder.MarkPendingInterrupted] rather than completed with a response.
+func isInterruptedCall(c Call) bool {
+	return strings.HasPrefix(c.Error, interruptedErrorPrefix)
 }
 
 // trimArgs copies args, shortening any value whose serialized form is
@@ -451,12 +467,42 @@ func Append(dst, src []Call, max int) (out []Call, dropped int) {
 // something subtly different depending on which door a recipe wired is
 // worse than no note.
 func Note(n, truncated int) string {
+	return noteText(n, truncated, 0)
+}
+
+// NoteForCalls builds the provenance note for calls, adding a caveat
+// whenever any entry was marked interrupted before a response arrived so
+// the parent does not cite an unconfirmed in-flight call as evidence.
+func NoteForCalls(calls []Call, truncated int) string {
+	interrupted := 0
+	for _, c := range calls {
+		if isInterruptedCall(c) {
+			interrupted++
+		}
+	}
+	return noteText(len(calls), truncated, interrupted)
+}
+
+func noteText(n, truncated, interrupted int) string {
 	if n <= 0 {
 		return ""
 	}
-	note := fmt.Sprintf("The %d call(s) above are what the subagent actually ran, recorded by the runtime rather than reported by the subagent. "+
-		"Cite them as evidence for what was observed. "+
-		"Re-run one only if you need its CURRENT value; re-running it to obtain a citation you already have is redundant.", n)
+	var note string
+	switch {
+	case interrupted <= 0:
+		note = fmt.Sprintf("The %d call(s) above are what the subagent actually ran, recorded by the runtime rather than reported by the subagent. "+
+			"Cite them as evidence for what was observed. "+
+			"Re-run one only if you need its CURRENT value; re-running it to obtain a citation you already have is redundant.", n)
+	case interrupted >= n:
+		note = fmt.Sprintf("The %d call(s) above were in flight when the subagent was interrupted before a response arrived, recorded by the runtime rather than reported by the subagent. "+
+			"Do not cite them as confirmed observations, and verify state before re-issuing any mutation — they may already have executed.", n)
+	default:
+		completed := n - interrupted
+		note = fmt.Sprintf("The %d call(s) above were recorded by the runtime rather than reported by the subagent: "+
+			"%d completed and may be cited as evidence for what was observed (re-run one only if you need its CURRENT value), "+
+			"while %d marked %q were in flight when cancelled — do not cite those as confirmed results, and verify state before re-issuing any mutation since they may already have executed.",
+			n, completed, interrupted, interruptedErrorPrefix)
+	}
 	if truncated > 0 {
 		note += fmt.Sprintf(" %d further call(s) were made but not recorded — absence from this list does not mean it did not happen.", truncated)
 	}

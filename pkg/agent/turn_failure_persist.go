@@ -51,9 +51,9 @@ func (a *Agent) persistFailureRow(row *session.Event) string {
 
 // recordTurnError persists te as a turn-error row and returns te with
 // its EventID set, ready to go out as the typed frame. promptID is the
-// turn's correlation handle (empty for a pre-turn refusal, which never
-// got one); cutBy is the guardrail kind whose cut produced the error, as
-// consumeGuardrailHalt reports it, or empty.
+// turn's correlation handle (empty for a pre-flight refusal above
+// drain-inbox, which never got one); cutBy is the guardrail kind whose
+// cut produced the error, as consumeGuardrailHalt reports it, or empty.
 func (a *Agent) recordTurnError(te wire.TurnError, promptID, cutBy string) wire.TurnError {
 	te.EventID = a.persistFailureRow(wire.NewTurnErrorEvent(te, promptID, cutBy))
 	return te

@@ -33,8 +33,8 @@ import (
 // push time. The prompt_id is the correlation handle threaded through
 // the SSE event-stream protocol's `inbox` event (queued / dequeued)
 // so an operator-typed prompt can be linked to its downstream
-// turn-complete or turn-error. Internal-only — public DrainInbox()
-// keeps the legacy []string shape.
+// turn-complete frame or durable turn-error row. Internal-only —
+// public DrainInbox() keeps the legacy []string shape.
 //
 // caller is the per-message turn originator stamped at Inject /
 // InjectAs time. Zero value (Identity == "") means the message
@@ -819,17 +819,19 @@ func (a *Agent) injectAs(ctx context.Context, message string, caller auth.Caller
 // with the earlier queued event.
 //
 // Callers that need the per-message originator identity (multi-session
-// turn threading) should use drainInboxFull instead (internal). The
-// public DrainInbox shape is preserved for external harnesses that
+// turn threading) or batch prompt_id correlation (#943) let Agent.Run
+// call drainInboxFull directly: draining externally via DrainInbox
+// leaves the inbox empty for Run, which then mints a fresh prompt_id.
+// The public DrainInbox shape is preserved for external harnesses that
 // only care about the text payloads.
 func (a *Agent) DrainInbox() []string {
 	return a.drainInboxFull().texts
 }
 
 // inboxDrain is one pre-turn inbox drain, as Agent.Run consumes it.
-// A struct rather than a widening tuple: the drain already carries
-// three independent facts about the batch and the turn-span links
-// made it four.
+// A struct rather than a widening tuple: the drain carries the message
+// texts, per-message provenance, turn originator, correlation prompt_id,
+// and turn-span links.
 type inboxDrain struct {
 	// texts are the drained message bodies in arrival order.
 	texts []string
@@ -856,6 +858,12 @@ type inboxDrain struct {
 	// identity. Deferred messages (#698) yield to waking ones; see
 	// drainInboxFull.
 	originator auth.Caller
+	// promptID is the correlation handle for the turn that drained this
+	// batch, selected by the same waking-beats-deferred, last-write-wins
+	// rule as originator (#943). Independent of caller identity — single-user
+	// and anonymous injects still carry a prompt_id. Empty when the batch
+	// is empty or no drained message carried an id.
+	promptID string
 	// links are the span links for the turn span, at most
 	// maxTurnSpanLinks of them (see inboxTraceLinks).
 	links []trace.Link
@@ -865,21 +873,35 @@ type inboxDrain struct {
 	linkedInjects int
 }
 
+// turnPromptID returns the correlation handle for a turn that drained d:
+// the drained batch's chosen prompt_id when non-empty, or a freshly
+// minted one for turns that drained no inbox message (direct Run,
+// RunContent).
+func (d inboxDrain) turnPromptID() string {
+	if d.promptID != "" {
+		return d.promptID
+	}
+	return newPromptID()
+}
+
 // drainInboxFull is the internal drain variant used by Agent.Run to
-// pick up the turn originator alongside the message texts. Returns
-// the last non-empty caller in the drained batch (per
-// docs/archive/multi-session-design.md, "the turn answers the most recent
-// ask"). Zero originator when no message carried an identity — the
-// caller then runs the turn without wrapping the context.
+// pick up the turn originator and correlation prompt_id alongside the
+// message texts. Returns the last non-empty caller and prompt_id in the
+// drained batch (per docs/archive/multi-session-design.md, "the turn
+// answers the most recent ask"; #943). Zero originator when no message
+// carried an identity — the caller then runs the turn without wrapping
+// the context. promptID is selected independently of caller identity, so
+// anonymous and single-user injects still name their turn.
 //
 // Deferred messages (#698) lose to waking ones regardless of arrival
 // order, because they are not asks. Without that, a watcher quietly
 // filing context in the seconds between an operator's inject and the
-// turn it caused would take over as originator — and the originator is
-// what stamps eventlog attribution and picks the per-caller MCP
-// credentials, so the operator's turn would run as the watcher. A
-// batch that is entirely deferred still attributes to its last
-// identity: there, the machine producer IS the only ask.
+// turn it caused would take over as originator and steal the turn's
+// prompt_id — the originator stamps eventlog attribution and picks
+// per-caller MCP credentials, and prompt_id correlates turn-complete
+// back to the operator's inject. A batch that is entirely deferred
+// still attributes to its last identity and prompt_id: there, the
+// machine producer IS the only ask.
 //
 // Also returns the turn-span links derived from the batch's captured
 // trace contexts (see inboxTraceLinks). Empty for a batch where
@@ -918,7 +940,10 @@ func (a *Agent) drainInboxFull() inboxDrain {
 		taskCallers: make([]string, len(msgs)),
 		taskTexts:   make([]string, len(msgs)),
 	}
-	var deferredCaller auth.Caller
+	var (
+		deferredCaller   auth.Caller
+		deferredPromptID string
+	)
 	for i, m := range msgs {
 		ids[i] = m.id
 		a.Emit(wire.EventInbox, wire.InboxEvent{
@@ -937,9 +962,19 @@ func (a *Agent) drainInboxFull() inboxDrain {
 		default:
 			d.originator = m.caller // last-write-wins
 		}
+		switch {
+		case m.id == "":
+		case m.quiet:
+			deferredPromptID = m.id // only used if nothing woke
+		default:
+			d.promptID = m.id // last-write-wins
+		}
 	}
 	if d.originator.Identity == "" {
 		d.originator = deferredCaller
+	}
+	if d.promptID == "" {
+		d.promptID = deferredPromptID
 	}
 	a.setLastDrainedIDs(ids)
 	d.links, d.linkedInjects = inboxTraceLinks(msgs)

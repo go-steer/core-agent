@@ -2003,8 +2003,11 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 			// A refused turn is a turn error the driver logs, so it
 			// gets a transcript row too (#1258). Still no frame: the
 			// refusal never opened a turn, so there is nothing for a
-			// terminal frame to terminate.
-			a.recordTurnError(wire.ClassifyTurnError(err), "", "")
+			// terminal frame to terminate. tp.drained.promptID is empty
+			// on pre-flight refusals (above drain-inbox), and carries
+			// the drained id only if a post-drain step failed after
+			// emitting inbox/dequeued.
+			a.recordTurnError(wire.ClassifyTurnError(err), tp.drained.promptID, "")
 			yield(nil, err)
 		}
 	}
@@ -2014,11 +2017,11 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 		msg = genai.NewContentFromText(prompt, genai.RoleUser)
 	}
 
-	// Per-turn correlation handle: fresh prompt_id assigned at turn
-	// start, threaded into the terminal turn-complete / turn-error
-	// event so SSE consumers can correlate the terminal event back
-	// to whatever (operator prompt, inbox message) triggered the turn.
-	promptID := newPromptID()
+	// Per-turn correlation handle: reuse the drained inbox batch's
+	// prompt_id so turn-complete and the durable turn-error row
+	// correlate back to POST /inject and inbox/queued|dequeued (#943).
+	// Direct turns that drained no inbox message mint a fresh id.
+	promptID := drained.turnPromptID()
 	started := time.Now()
 	// Fresh per-turn guardrail-halt marker (#818), in-turn context
 	// backstop (#975), and gate refusal-storm arm (#1081).

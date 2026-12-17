@@ -594,6 +594,44 @@ func TestFlattenTrailingToolLoop_CoalescingAndAuditRows(t *testing.T) {
 			t.Errorf("input priorModel was mutated: len(Parts) = %d, want 1", len(priorModel.Parts))
 		}
 	})
+
+	t.Run("preserves literal angle brackets and ampersands without HTML escaping", func(t *testing.T) {
+		t.Parallel()
+		in := []*genai.Content{
+			textContent(genai.RoleUser, "run shell check"),
+			{Role: genai.RoleModel, Parts: []*genai.Part{{
+				FunctionCall: &genai.FunctionCall{
+					ID:   "c1",
+					Name: "bash",
+					Args: map[string]any{"cmd": "curl 'https://ex.test/?a=1&b=2' > out.txt 2>&1"},
+				},
+			}}},
+			{Role: genai.RoleUser, Parts: []*genai.Part{{
+				FunctionResponse: &genai.FunctionResponse{
+					ID:       "c1",
+					Name:     "bash",
+					Response: map[string]any{"output": "<ok> a < b && c > d"},
+				},
+			}}},
+		}
+		got := flattenTrailingToolLoop(in)
+		if len(got) != 3 {
+			t.Fatalf("len = %d, want 3", len(got))
+		}
+		callText := got[1].Parts[0].Text
+		respText := got[2].Parts[0].Text
+		if !strings.Contains(callText, "a=1&b=2' > out.txt 2>&1") {
+			t.Errorf("flattened call text = %q, want literal >, &", callText)
+		}
+		if !strings.Contains(respText, "<ok> a < b && c > d") {
+			t.Errorf("flattened response text = %q, want literal <, >, &", respText)
+		}
+		for _, bad := range []string{`\u003c`, `\u003e`, `\u0026`, "\n]"} {
+			if strings.Contains(callText, bad) || strings.Contains(respText, bad) {
+				t.Errorf("flattened text contains %q:\n call: %q\n resp: %q", bad, callText, respText)
+			}
+		}
+	})
 }
 
 func contentRoles(cs []*genai.Content) []string {

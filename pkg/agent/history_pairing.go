@@ -15,6 +15,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -431,11 +432,13 @@ func marshalToolMap(m map[string]any) string {
 	if len(m) == 0 {
 		return "{}"
 	}
-	raw, err := json.Marshal(m)
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
 		return fmt.Sprint(m)
 	}
-	return string(raw)
+	return string(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}))
 }
 
 // appendUserText appends a user text part to contents without mutating

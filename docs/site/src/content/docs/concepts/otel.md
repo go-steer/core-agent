@@ -119,7 +119,7 @@ Details worth knowing:
 
 - Injects that carry no trace context — the CLI, library callers, `core-agent-tui`, auto-continue's own notes, anything queued while tracing was off — contribute no link. The turn span is still there; it just has none.
 - Links are capped at **32 per turn** (the inbox itself holds up to 256). The most recent injects win, since the last caller in a batch is the turn's originator. `core_agent.inbox.linked_injects` records the pre-cap count.
-- `POST /wake` with a `prompt` is an inject and behaves identically. `POST /resume` with a steer message does **not** link today — its API takes no context.
+- `POST /wake` with a `prompt` and `POST /resume` with a steer or continue message both queue into the inbox with the request context (`ResumeWithContext` / `attach.ContextPauseController`) and link spans identically (`POST /resume` with `mode=abandon` queues nothing, and direct Go callers of the legacy `Agent.ResumeWith` still carry no context).
 
 ### End-to-end span tree
 

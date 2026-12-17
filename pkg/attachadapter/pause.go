@@ -15,6 +15,8 @@
 package attachadapter
 
 import (
+	"context"
+
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/attach"
 	"github.com/go-steer/core-agent/v3/pkg/auth"
@@ -27,11 +29,13 @@ import (
 //
 // See docs/archive/operator-interrupt-design.md.
 
-// Compile-time checks that the adapter carries the v1.5.0 surface.
+// Compile-time checks that the adapter carries the v1.5.0 surface
+// plus its context-carrying extension (#860).
 var (
-	_ attach.PauseController   = (*Adapter)(nil)
-	_ attach.AgentStopper      = (*Adapter)(nil)
-	_ attach.AgentStopReporter = (*Adapter)(nil)
+	_ attach.PauseController        = (*Adapter)(nil)
+	_ attach.ContextPauseController = (*Adapter)(nil)
+	_ attach.AgentStopper           = (*Adapter)(nil)
+	_ attach.AgentStopReporter      = (*Adapter)(nil)
 )
 
 // AttachPause implements attach.PauseController. Parks the loop
@@ -66,6 +70,14 @@ func (ad *Adapter) AttachPauseState() attach.PauseInfo {
 // there isn't — so the common client can send just {"steer": "..."}
 // or an empty body.
 func (ad *Adapter) AttachResume(req attach.ResumeRequest, caller auth.Caller) (attach.ResumeResponse, error) {
+	return ad.AttachResumeContext(context.Background(), req, caller)
+}
+
+// AttachResumeContext implements attach.ContextPauseController:
+// AttachResume carrying the request context so steer/continue messages
+// keep their trace context and auth.ProxyByFromContext ("(via <proxy>)"
+// inbox label, #860) through agent.ResumeWithContext.
+func (ad *Adapter) AttachResumeContext(ctx context.Context, req attach.ResumeRequest, caller auth.Caller) (attach.ResumeResponse, error) {
 	a := ad.Agent()
 	mode := req.Mode
 	if mode == "" {
@@ -88,7 +100,7 @@ func (ad *Adapter) AttachResume(req attach.ResumeRequest, caller auth.Caller) (a
 		// Nothing injected, nothing woken: the gate opens and the
 		// agent goes quiet until something else drives it.
 	}
-	resumed, err := a.ResumeWith(mode, message, caller)
+	resumed, err := a.ResumeWithContext(ctx, mode, message, caller)
 	if err != nil {
 		return attach.ResumeResponse{}, err
 	}

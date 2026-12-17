@@ -88,7 +88,7 @@ External consumers (such as `kube-agents`) that import only `promised` packages 
 
 | `promised` package | Exported symbol(s) | Exposed `unsupported` type(s) |
 |---|---|---|
-| `pkg/agent` | `(*Agent).InjectAs`, `InjectAsContext`, `InjectAsContextWithID`, `QueueAsContext`, `QueueAsContextWithID`, `ResumeWith` | `pkg/auth.Caller` |
+| `pkg/agent` | `(*Agent).InjectAs`, `InjectAsContext`, `InjectAsContextWithID`, `QueueAsContext`, `QueueAsContextWithID`, `ResumeWith`, `ResumeWithContext` | `pkg/auth.Caller` |
 | `pkg/agent/autonomous` | `(*Handle).InjectAs` | `pkg/auth.Caller` |
 | `pkg/config` | `Config.Hooks` | `pkg/hooks.Config` |
 | `pkg/evals` | `ProposedChange` (type alias) | `pkg/approval.ProposedChange` |
@@ -144,4 +144,4 @@ When a symbol or package in `pkg/` is superseded:
 In addition to the 33 deprecated symbols above (including `pkg/runner.REPL*`, which already forward to `runner.Run(ctx, runner.RunOptions{...})`), two multi-method entry-point families on `pkg/agent.Agent` are tracked under [#1373](https://github.com/go-steer/core-agent/issues/1373) for option-struct consolidation before `v4.0`:
 
 - **Message injection (`Agent.Inject`, `Agent.InjectAs`, `Agent.InjectAsContext`, `Agent.InjectAsContextWithID`, `Agent.QueueAsContext`, `Agent.QueueAsContextWithID`)**: six methods differing on caller attribution, context cancellation, prompt-ID return, and immediate-wake vs. queue-only delivery.
-- **Operator-hold resumption (`Agent.Resume`, `Agent.ResumeWithMode`, `Agent.ResumeWith`)**: three methods differing on whether a resume mode (`steer` / `continue` / `abandon`) and an atomic steering message + caller identity are supplied when releasing the pause gate.
+- **Operator-hold resumption (`Agent.Resume`, `Agent.ResumeWithMode`, `Agent.ResumeWith`, `Agent.ResumeWithContext`)**: four methods differing on whether a resume mode (`steer` / `continue` / `abandon`), an atomic steering message + caller identity, and request context are supplied when releasing the pause gate.

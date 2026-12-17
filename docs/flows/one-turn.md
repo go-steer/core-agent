@@ -17,7 +17,7 @@ Every surface converges on `agent.Agent.Run`, which returns a streaming `iter.Se
 
 `agent.Agent.Run` runs an ordered pre-turn pipeline before touching the model:
 
-1. **Pause-hold:** Blocks if the operator closed the pause gate via `agent.Agent.Pause` or `agent.Agent.InterruptAndHold`, resuming when `agent.Agent.Resume`, `agent.Agent.ResumeWithMode`, or `agent.Agent.ResumeWith` opens it (or refusing if the context cancels).
+1. **Pause-hold:** Blocks if the operator closed the pause gate via `agent.Agent.Pause` or `agent.Agent.InterruptAndHold`, resuming when `agent.Agent.Resume`, `agent.Agent.ResumeWithMode`, `agent.Agent.ResumeWith`, or `agent.Agent.ResumeWithContext` opens it (or refusing if the context cancels).
 2. **Guardrail restore and preflight:** Restores durable guardrail state from `eventlog.GuardrailStore`, settles late-billed spend against `agent.CostCeiling` and `watchdog.Watchdog`, and refuses immediately if a prior turn tripped the cost ceiling or enforce-mode watchdog (classified for callers by `agent.IsCostCeilingExceeded` and `agent.IsWatchdogTripped`).
 3. **Turn boundary and history maintenance:** Notifies `watchdog.Watchdog` and `permissions.Gate` of the turn boundary, repairs dangling tool calls, and drains any pending checkpoint (`agent.WithCheckpointer`) or compaction (`agent.WithCompactor`, `agent.DefaultCompactor.ShouldCompact`).
 4. **Prompt assembly:** Prepends pending background subagent alerts via `agent.SubagentManager`, drains the queued inbox, captures the operator task for `auto`-mode approval, triggers session titling, preloads memory, and prepends watchdog feedback (`agent.WithWatchdogFeedback`).

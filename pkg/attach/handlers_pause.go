@@ -120,7 +120,15 @@ func (h *handlers) doResume(w http.ResponseWriter, r *http.Request, entry *Entry
 		return
 	}
 	caller, _ := auth.CallerFromContext(r.Context())
-	resp, err := pc.AttachResume(req, caller)
+	var (
+		resp ResumeResponse
+		err  error
+	)
+	if cpc, ok := entry.Agent.(ContextPauseController); ok {
+		resp, err = cpc.AttachResumeContext(h.turnContext(r.Context()), req, caller)
+	} else {
+		resp, err = pc.AttachResume(req, caller)
+	}
 	if err != nil {
 		http.Error(w, fmt.Sprintf("resume: %v", err), http.StatusInternalServerError)
 		return

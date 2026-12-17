@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/auth"
 )
 
@@ -408,5 +409,83 @@ func TestRun_ProxiedWatcherAndDirectOperatorAreDistinguishable(t *testing.T) {
 				t.Errorf("self-proxied message rendered redundant via clause; got %q", saw)
 			}
 		})
+	}
+}
+
+// TestRun_ProxiedResumeWithContextCarriesProxyLabel: #860 — ResumeWithContext
+// carries auth.ProxyByFromContext onto queued steer/continue messages so a
+// proxied resume cannot masquerade as a direct operator resume, while still
+// skipping wire.DirectCaller so host-framed resume text never becomes the
+// auto-mode approver's task (#1175 decision 6).
+func TestRun_ProxiedResumeWithContextCarriesProxyLabel(t *testing.T) {
+	t.Parallel()
+
+	a := newDeferredTestAgent(t)
+	a.Pause("hold")
+
+	proxiedCtx := auth.WithProxyBy(context.Background(), "sa:lookout-watch")
+	resumed, err := a.ResumeWithContext(
+		proxiedCtx,
+		wire.ResumeModeSteer,
+		FormatInterruptSteer("focus on node-3"),
+		auth.Caller{Identity: "platform-oncall@example.com"},
+	)
+	if err != nil {
+		t.Fatalf("ResumeWithContext (proxied): %v", err)
+	}
+	if !resumed {
+		t.Fatalf("ResumeWithContext reported resumed=false against paused agent")
+	}
+
+	// Direct resume carrying wire.DirectCaller must stay bare and must not
+	// stamp taskCaller (#1175 decision 6).
+	directCtx := wire.WithDirectCaller(context.Background(), "platform-oncall@example.com")
+	if _, err := a.ResumeWithContext(
+		directCtx,
+		wire.ResumeModeSteer,
+		FormatInterruptSteer("check pod logs"),
+		auth.Caller{Identity: "platform-oncall@example.com"},
+	); err != nil {
+		t.Fatalf("ResumeWithContext (direct): %v", err)
+	}
+
+	// Inspect the drained batch directly on a fresh agent to verify skipTask
+	// leaves taskCaller/taskText empty even with DirectCaller on ctx.
+	b := newDeferredTestAgent(t)
+	if _, err := b.ResumeWithContext(
+		directCtx,
+		wire.ResumeModeSteer,
+		FormatInterruptSteer("direct steer"),
+		auth.Caller{Identity: "platform-oncall@example.com"},
+	); err != nil {
+		t.Fatalf("ResumeWithContext (task check): %v", err)
+	}
+	drained := b.drainInboxFull()
+	if len(drained.taskCallers) != 1 || drained.taskCallers[0] != "" {
+		t.Errorf("ResumeWithContext must not record taskCaller (#1175 decision 6); got %v", drained.taskCallers)
+	}
+
+	var saw string
+	for ev, err := range a.Run(context.Background(), "") {
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if ev == nil || ev.Content == nil || ev.Partial {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p != nil {
+				saw += p.Text
+			}
+		}
+	}
+
+	wantProxied := "- from platform-oncall@example.com (via sa:lookout-watch): " + FormatInterruptSteer("focus on node-3")
+	if !strings.Contains(saw, wantProxied) {
+		t.Errorf("proxied ResumeWithContext missing (via ...) label;\n got: %q\nwant substring: %q", saw, wantProxied)
+	}
+	wantDirect := "- from platform-oncall@example.com: " + FormatInterruptSteer("check pod logs")
+	if !strings.Contains(saw, wantDirect) {
+		t.Errorf("direct ResumeWithContext changed shape;\n got: %q\nwant substring: %q", saw, wantDirect)
 	}
 }

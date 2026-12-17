@@ -677,17 +677,10 @@ func (a *Agent) QueueAsContextWithID(ctx context.Context, message string, caller
 	return a.injectAs(ctx, message, caller, injectMode{})
 }
 
-// injectMode carries the axis on which the queue-and-notify core
+// injectMode carries the axes on which the queue-and-notify core
 // varies. It defaults to the quiet, non-preemptive setting so a zero
 // value is the QueueAsContext behavior; the ordinary inject path opts
 // in.
-//
-// It carried a second axis, releaseHold, until #878 — whether the
-// message should also open a pause gate. Nothing sets it now: opening
-// the gate is Resume's job, and a message arriving is not an operator
-// asking for one. A struct with one field survives the removal because
-// injectMode{wake: true} at a call site says what a bare true does
-// not.
 type injectMode struct {
 	// wake fires the wake signal so the message preempts a sleep.
 	// False for QueueAsContext (#698).
@@ -697,6 +690,13 @@ type injectMode struct {
 	// awaitResume, and the latched wake is what stops the message
 	// being stranded once an operator resumes.
 	wake bool
+	// skipTask suppresses recording the message as the auto-mode
+	// approver's task (#1175 decision 6). Set by ResumeWithContext:
+	// resume-steer and resume-continue messages are host-framed rather
+	// than raw operator words, so carrying the request context for
+	// proxy attribution (#860) and trace links must not promote them
+	// into the approver's task.
+	skipTask bool
 }
 
 // injectAs is the queue-and-notify core. It returns the prompt_id the
@@ -718,9 +718,13 @@ func (a *Agent) injectAs(ctx context.Context, message string, caller auth.Caller
 		// do, for example) we don't want to panic.
 		return "", errors.New("agent: inbox not initialised (construct via agent.New)")
 	}
-	taskText := message
-	if t, ok := wire.InjectTask(ctx); ok {
-		taskText = t
+	var taskCaller, taskText string
+	if !mode.skipTask {
+		taskCaller = wire.DirectCaller(ctx)
+		taskText = message
+		if t, ok := wire.InjectTask(ctx); ok {
+			taskText = t
+		}
 	}
 	proxyBy, _ := auth.ProxyByFromContext(ctx)
 	id, err := a.inbox.enqueue(inboxMessage{
@@ -729,7 +733,7 @@ func (a *Agent) injectAs(ctx context.Context, message string, caller auth.Caller
 		proxyBy:    proxyBy,
 		spanCtx:    trace.SpanContextFromContext(ctx),
 		quiet:      !mode.wake,
-		taskCaller: wire.DirectCaller(ctx),
+		taskCaller: taskCaller,
 		taskText:   taskText,
 	})
 	if err != nil {

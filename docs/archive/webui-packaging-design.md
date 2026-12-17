@@ -1,10 +1,10 @@
 # Reassessing `mast-web` Packaging in `core-agent`
 
-**Status:** proposed (reassessment triggered during TUI/Web sync after `mast-web` PR #157)
+**Status:** shipped (Option C approved and implemented in [#1711](https://github.com/go-steer/core-agent/issues/1711))
 
 ## TL;DR
 
-**Stop embedding `mast-web` into `core-agent` binaries and container images (Option A).**
+**Stop embedding `mast-web` and remove all static UI serving (`--ui`, `--ui-dir`, `attach.Options.UI`, `/ui/*`) from `core-agent` binaries and container images (Option C).**
 
 Embedding `mast-web` via `//go:embed` + `.mast-web-version` + `dev/tools/fetch-mast-web` was designed when `mast-web` was a static SPA tarball and `core-agent` had no default listener auth. Today:
 
@@ -12,7 +12,7 @@ Embedding `mast-web` via `//go:embed` + `.mast-web-version` + `dev/tools/fetch-m
 2. **`mast-web` has outgrown static embedding.** `ghcr.io/go-steer/mast-web` (~10 MB distroless multi-arch image) ships `mast-web-server`, which provides same-origin reverse proxying (`BACKEND_URL`), server-side credential injection (`BACKEND_TOKEN`, `google-oauth`, `google-id-token`), IAP/OIDC edge auth (`AUTH_MODE`, `X-Asserted-Caller`), and SSE lifetime caps — capabilities an embedded static SPA cannot offer.
 3. **The embed creates ongoing build, supply-chain, and release-train friction for a path nobody smoke-tests.** `go install` and local `go build` ship an empty placeholder that fails at runtime; release builds download tarballs and `.sha256` sidecars from the same remote URL (TOFU, no pinned digest); `core-agent-slim` (`-tags no_tui`) still embeds `mast-web`; `Dockerfile` and `dev/tools/save-licenses` carry bespoke license plumbing; and `.mast-web-version` sat blank for 5 months (Jun–Nov 2026) and is already behind `mast-web` `main` (PR #157, attach protocol v1.21–v1.22).
 
-**Recommendation:** Adopt **Option A** — remove the embedded bundle (`.mast-web-version`, `dev/tools/fetch-mast-web`, `internal/webui/`, release-pipeline hooks, and bespoke license plumbing), deprecate `--ui` with a clear migration pointer to `ghcr.io/go-steer/mast-web` (removing the flag in `v4.0`), and keep `--ui-dir` / `attach.Options.UI` as a minimal local-dev / embedder mount (fixing `/ui/*` auth bypass and adding a `dev/smoke/` test). If the team prefers zero static-file serving on the attach listener, **Option C** removes `--ui-dir` and `attach.Options.UI` as well.
+**Decision (approved):** Adopt **Option C** — remove the embedded bundle (`.mast-web-version`, `dev/tools/fetch-mast-web`, `internal/webui/`, release-pipeline hooks, and bespoke license plumbing) **and** remove `--ui`, `--ui-dir`, `pkg/attach/handlers_ui.go`, `attach.Options.UI`, and `compose.AttachOptions.{UI,UIDir}` completely, keeping `core-agent`'s attach listener strictly API-only with its exact-path-only `Server.public` invariant intact. Operators deploy `ghcr.io/go-steer/mast-web` or standalone `mast-web-server` / `make dev` with `BACKEND_URL`.
 
 ---
 
@@ -50,40 +50,39 @@ Binary size is **not** the primary problem: `mast-web-v0.7.0.tar.gz` is 355 KB c
 
 ---
 
-## Proposed implementation plan (Option A)
+## Implementation plan (Option C — shipped)
 
 ### Retire embedded `mast-web` bundle and release fetch {#WUI-1}
 
 - Remove `.mast-web-version`, `dev/tools/fetch-mast-web`, `internal/webui/`, and the `.gitignore` / `.github/surveyor.yaml` entries for them.
 - Remove `./dev/tools/fetch-mast-web` from `.goreleaser.yml` (`before.hooks`) and `.github/workflows/release-images.yml`.
 - Remove the `internal/webui/dist/vendor/THIRD_PARTY_LICENSES.txt` special cases from `Dockerfile` and `dev/tools/save-licenses`.
-- Update `examples/embed/slim/README.md`, `dev/tools/verify-slim-deps` (remove `webui` from the `internal/` denylist regex), `AGENTS.md` (layout tree `internal/` entry), `pkg/attach/server.go` (`Options.UI` doc comment), and `pkg/compose/attach_options.go` (`AttachOptions.UI` doc comment), and regenerate `docs/PACKAGES.md`.
+- Update `examples/embed/slim/README.md`, `dev/tools/verify-slim-deps` (remove `webui` from the `internal/` denylist regex), `AGENTS.md` (layout tree `internal/` entry), and regenerate `docs/PACKAGES.md`.
 
-### Deprecate `--ui` with migration guidance {#WUI-2}
+### Remove `--ui`, `--ui-dir`, and static UI serving from `core-agent` {#WUI-2}
 
-- Keep `--ui` registered in `cmd/core-agent` for the remainder of `v3.x` so existing scripts do not fail with an opaque unknown-flag error.
-- Passing `--ui` without `--ui-dir` exits with `runner.ExitConfigError` and prints a concise migration message pointing to `ghcr.io/go-steer/mast-web` (`BACKEND_URL`), standalone `mast-web-server`, and `--ui-dir <path>`.
-- Mark `--ui` deprecated in `cmd/core-agent/cli_help.go` and schedule removal for `v4.0`.
+- Delete `pkg/attach/handlers_ui.go` and `pkg/attach/handlers_ui_test.go`.
+- Remove `UI fs.FS` from `pkg/attach.Options` and `/ui` + `/ui/*` route registration from `pkg/attach/server.go`, preserving `Server.public`'s exact-path-only invariant so the attach listener is strictly API-only.
+- Remove `UI` and `UIDir` from `pkg/compose.AttachOptions` (`pkg/attach` and `pkg/compose` are both `unsupported` in `dev/api-surface.txt`).
+- Remove `--ui` and `--ui-dir` flag registrations, startup wiring (`resolveAttachUIAssets`), and `--help` entries from `cmd/core-agent`.
 
-### Fix `--ui-dir` auth boundary and add smoke coverage {#WUI-3}
+### Fix `--ui-dir` auth boundary and add smoke coverage {#WUI-3} *(retired under Option C)*
 
-- `Server.public` (`pkg/attach/server.go:651-654`) intentionally uses exact-path matching only; do not widen `Server.public` to accept prefixes. Instead, when `Options.UI != nil`, add a dedicated read-only (`GET`/`HEAD` only, returning `405 Method Not Allowed` otherwise) `/ui` + `/ui/` prefix bypass ahead of `Auth.Middleware` — staying *inside* `loopbackHostGuard` (`pkg/attach/server.go:574-576`) and canonicalizing `r.URL.Path` (rejecting/not matching `..` escapes like `/ui/../sessions`) — so a browser can load static SPA assets on a token-authenticated attach listener while every attach API endpoint (`/sessions`, `/capabilities`, `/whoami`, `/events`, `/inject`, etc.) remains authenticated.
-- Add a hermetic smoke test in `dev/smoke/` verifying that `core-agent --attach-listen 127.0.0.1:<port> --attach-token-file ... --ui-dir <tmp>` serves `GET /ui/` with `200 OK`, rejects `POST /ui/` with `405`, and rejects unauthenticated `GET /sessions` and `GET /ui/../sessions` with `401 Unauthorized`.
+- Retired when Option C was approved: because `--ui-dir` and `/ui/*` serving are removed completely, no `/ui/*` auth bypass or `--ui-dir` smoke test is needed.
 
 ### Update published Web UI documentation {#WUI-4}
 
-- Rewrite `docs/site/src/content/docs/reference/web-ui.md` to lead with the supported `mast-web` deployment paths (`ghcr.io/go-steer/mast-web` container with `BACKEND_URL` + `BACKEND_TOKEN` / IAP, and local `make dev` / `mast-web-server`), and update `docs/site/src/content/docs/reference/attach-http.md` (`GET /ui/*` auth column) to match the read-only public static-asset bypass (or remove the row under Option C).
-- Fix the inaccurate `/attach` relative-path note (clarify `/` for direct attach listeners vs. `/attach` for `mast-web-server` proxy mode).
-- Document `--ui` deprecation and `--ui-dir` local static-bundle serving, and add a `changelog.d/` fragment in the implementation PR.
+- Rewrite `docs/site/src/content/docs/reference/web-ui.md` to lead with the supported `mast-web` deployment paths (`ghcr.io/go-steer/mast-web` container with `BACKEND_URL` + `BACKEND_TOKEN` / OAuth / IAP, and local `make dev` / `mast-web-server`), note that `--ui` and `--ui-dir` were removed, and fix the `/` vs. `/attach` backend endpoint explanation.
+- Remove the `GET /ui/*` and `301` redirect rows from `docs/site/src/content/docs/reference/attach-http.md`.
+- Add a `changelog.d/` fragment in the implementation PR.
 
 ---
 
-## Settled decisions (do not relitigate — once approved)
+## Settled decisions (do not relitigate)
 
 1. **`core-agent` binaries and container images do not bundle `mast-web` assets.** Web UI distribution lives in `go-steer/mast-web` (`ghcr.io/go-steer/mast-web`, release tarballs, and `mast-web-server`).
 2. **Release builds of `core-agent` do not fetch external UI tarballs at build time.** All build inputs come from the git tree and Go module graph (`go.sum`).
-3. **Static UI routes, when mounted via `--ui-dir` / `attach.Options.UI`, are served publicly while API routes remain authenticated.** Never gate `GET /ui/` behind bearer-token middleware that browsers cannot send on initial navigation.
-4. **Every supported UI flag has hermetic smoke coverage in `dev/smoke/`.**
+3. **`core-agent`'s attach listener is strictly API-only (no static UI serving).** `--ui`, `--ui-dir`, and `attach.Options.UI` are removed, keeping `Server.public` exact-path-only (`/healthz` and `/.well-known/agent-card.json`).
 
 ---
 
@@ -92,10 +91,9 @@ Binary size is **not** the primary problem: `mast-web-v0.7.0.tar.gz` is 355 KB c
 - Changes inside `go-steer/mast-web` (such as cutting `v0.8.0` after PR #157, renaming the `mast-web` repository, or hosting `go-steer.github.io/mast-web/app/`).
 - Removing or changing the embedded Bubble Tea TUI (`core-tui`) or `cmd/core-agent-tui`.
 - Changing the attach wire protocol (`pkg/attach/wire`).
-- Implementing `#WUI-1` through `#WUI-4` in this PR — this PR records the assessment and proposed decision for human approval before modifying release workflows, `Dockerfile`, or CLI flags.
 
 ---
 
-## Open decision for review
+## Decision outcome
 
-Approve **Option A** (retire embedded bundle, deprecate `--ui`, keep & fix `--ui-dir`), or direct follow-up implementation toward **Option C** (remove `--ui-dir` and `attach.Options.UI` as well) or **Option B** (keep embedding and harden SHA-256 pinning, `no_ui` tag, and `/ui/*` auth).
+**Option C approved** — retired the embedded `mast-web` bundle, release fetch hooks, `--ui`, `--ui-dir`, `attach.Options.UI`, and `compose.AttachOptions.{UI,UIDir}` in [#1711](https://github.com/go-steer/core-agent/issues/1711).

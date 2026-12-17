@@ -17,7 +17,6 @@ project_name: core-agent
 before:
   hooks:
     - go mod tidy
-    - ./dev/tools/fetch-mast-web
     - ./dev/tools/save-licenses --out THIRD_PARTY_LICENSES --goos linux,darwin ./cmd/core-agent ./cmd/core-agent-tui
 
 builds:

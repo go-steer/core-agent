@@ -80,7 +80,6 @@ Regenerate with `dev/tools/verify-code-map --write`. For volatile metrics (direc
 | `internal/subagentlog` | `library` |  | Package subagentlog reads one subagent's inner turns back out of the parent session's event log. |
 | `internal/testutil` | `library` |  | Package testutil provides shared test helpers for Cogo, most notably FakeModel — a deterministic implementation of google.golang.org/adk/v2/model.LLM that lets us drive end-to-end agent tests without burning real tokens. |
 | `internal/version` | `library` |  | Package version centralizes build-identity reporting for both cmd/core-agent and cmd/core-agent-tui. |
-| `internal/webui` | `library` |  | Package webui embeds a pinned release of the mast-web operator UI (github.com/go-steer/mast-web) so the agent binary can serve it at /ui/* on its attach listener when the --ui flag is set. |
 | `pkg/agent` | `library` | `promised` | Package agent is the core runtime hub built on the Google ADK runner, coordinating multi-turn LLM execution, streaming, tool gating, compaction, checkpoints, guardrails, usage/cost budgets, and durable sessions. |
 | `pkg/agent/autonomous` | `library` | `promised` | Package autonomous drives a bounded, resumable multi-turn loop over an agent.Agent until a completion tool or stop condition fires. |
 | `pkg/agent/background` | `library` | `promised` | Package background manages in-process and remote (A2A) background subagents spawned at runtime by a parent agent. |

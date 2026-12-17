@@ -35,12 +35,6 @@ profile.cov
 # (`goreleaser release --snapshot --clean`).
 /RELEASE_NOTES.md
 
-# Mast-web embed bundle — populated by dev/tools/fetch-mast-web at
-# build time, kept out of git so we don't carry a binary copy of
-# another repo's release.
-/internal/webui/dist/*
-!/internal/webui/dist/.gitkeep
-
 # AI assistant working state — never committed to this repo.
 # (Includes .claude/settings.json: assistant harness config is
 # personal tooling. The review-gate hook lives in

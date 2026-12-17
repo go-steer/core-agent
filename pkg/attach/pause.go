@@ -15,6 +15,7 @@
 package attach
 
 import (
+	"context"
 	"time"
 
 	"github.com/go-steer/core-agent/v3/pkg/auth"
@@ -167,6 +168,24 @@ type PauseController interface {
 	AttachResume(req ResumeRequest, caller auth.Caller) (ResumeResponse, error)
 	// AttachPauseState projects the gate for /status and the handlers.
 	AttachPauseState() PauseInfo
+}
+
+// ContextPauseController is the optional capability a PauseController
+// implements when AttachResume can carry the resuming request's context
+// — its OpenTelemetry span context and auth.ProxyByFromContext (#860) —
+// onto the queued steer or continue message.
+//
+// Optional rather than a changed signature on PauseController so
+// out-of-tree PauseController implementations keep compiling and fall
+// back to AttachResume (losing trace links and "(via ...)" proxy labels
+// on resumed messages).
+type ContextPauseController interface {
+	PauseController
+
+	// AttachResumeContext is AttachResume carrying ctx so queued steer
+	// or continue text retains trace context and
+	// auth.ProxyByFromContext.
+	AttachResumeContext(ctx context.Context, req ResumeRequest, caller auth.Caller) (ResumeResponse, error)
 }
 
 // AgentStopper is the optional capability behind POST

@@ -237,8 +237,8 @@ func (ad *Adapter) InjectAs(message string, caller auth.Caller) error {
 }
 
 // InjectAsContext implements attach.ContextInjector — InjectAs plus
-// the injecting request's context, so the turn that drains the message
-// can link back to the span that queued it.
+// the injecting request's context (trace span, auth.ProxyByFromContext,
+// and wire.DirectCaller / wire.InjectTask).
 func (ad *Adapter) InjectAsContext(ctx context.Context, message string, caller auth.Caller) error {
 	return ad.Agent().InjectAsContext(ctx, message, caller)
 }

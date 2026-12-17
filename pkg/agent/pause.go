@@ -167,12 +167,24 @@ func (a *Agent) ResumeWithMode(mode string) bool {
 // woken in that case: an operator whose resume raced someone else's
 // still gets their instruction delivered.
 //
-// ResumeWith takes no context, so a resume-steer message carries no
-// trace context and contributes no link to the turn it shapes (unlike
-// InjectAsContext). Deliberate for now: changing this exported
-// signature would break every caller, and the resume path is not the
-// one the cross-process watcher→daemon story runs through.
+// ResumeWith takes no context, so a resume message carries no trace
+// context and no auth.ProxyByFromContext ("(via <proxy>)" inbox label);
+// callers on an HTTP/RPC request path should use ResumeWithContext.
 func (a *Agent) ResumeWith(mode, message string, caller auth.Caller) (bool, error) {
+	return a.ResumeWithContext(context.Background(), mode, message, caller)
+}
+
+// ResumeWithContext is ResumeWith plus the resuming call's context, so
+// a queued steer or continue message carries the request's trace
+// context and auth.ProxyByFromContext ("(via <proxy>)" inbox label,
+// #860). It deliberately skips wire.DirectCaller / wire.InjectTask so
+// host-framed resume text never becomes the auto-mode approver's task
+// (#1175 decision 6).
+//
+// A sibling rather than a changed signature: pkg/agent is inside the
+// stability promise, and widening ResumeWith would break every
+// out-of-tree caller.
+func (a *Agent) ResumeWithContext(ctx context.Context, mode, message string, caller auth.Caller) (bool, error) {
 	if a == nil {
 		return false, errors.New("agent: nil receiver")
 	}
@@ -183,7 +195,7 @@ func (a *Agent) ResumeWith(mode, message string, caller auth.Caller) (bool, erro
 		// no field for it. A caller that needs the id can inject the
 		// framed text itself with InjectAsContextWithID and then
 		// resume.
-		if _, err := a.injectAs(context.Background(), message, caller, injectMode{wake: true}); err != nil {
+		if _, err := a.injectAs(ctx, message, caller, injectMode{wake: true, skipTask: true}); err != nil {
 			return false, err
 		}
 	}

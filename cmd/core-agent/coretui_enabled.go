@@ -658,14 +658,15 @@ type coreAgentAdapter struct {
 	// can stamp its own context.
 	turnInput func(context.Context) (coretui.TurnInput, bool)
 
-	// For the auto-mode approver's task (#1175): which inbox texts
-	// this TUI's own keyboard queued, and whether the next Run is the
-	// auto-continue turn core-tui builds from a drain. See
-	// operatorTaskFor.
-	approverMu      sync.Mutex
-	typedQueued     map[string]int
-	autoTurnPending bool
-	autoTurnTask    string
+	// For the auto-mode approver's task (#1175) and inbox prompt_id
+	// correlation (#943): which inbox texts this TUI's own keyboard
+	// queued, and whether the next Run is the auto-continue turn
+	// core-tui builds from a drain. See turnMetaFor.
+	approverMu       sync.Mutex
+	typedQueued      map[string]int
+	autoTurnPending  bool
+	autoTurnTask     string
+	autoTurnPromptID string
 	// attachAd carries the attach capability surface (AttachTools /
 	// AttachStatus / AttachUsage / AttachReplan / AttachReload) that
 	// moved off *agent.Agent with the pkg/agent split (#388 phase 4).
@@ -802,9 +803,14 @@ func (a *coreAgentAdapter) Run(ctx context.Context, prompt string) iter.Seq2[cor
 		// so future adapters get it right by default.
 		var tap usage.TurnTap
 		// What the operator typed is the auto-mode approver's task
-		// (#1175); an auto-continue turn's prompt is not. See
-		// operatorTaskFor.
-		for ev, err := range a.inner.Run(agent.WithOperatorTask(ctx, a.operatorTaskFor(ctx)), prompt) {
+		// (#1175); an auto-continue turn's prompt is not, and carries
+		// the drained batch's prompt_id (#943). See turnMetaFor.
+		task, promptID := a.turnMetaFor(ctx)
+		runCtx := agent.WithOperatorTask(ctx, task)
+		if promptID != "" {
+			runCtx = agent.WithPromptID(runCtx, promptID)
+		}
+		for ev, err := range a.inner.Run(runCtx, prompt) {
 			if err != nil {
 				yield(coretui.Event{}, err)
 				return
@@ -952,27 +958,31 @@ func (a *coreAgentAdapter) forgetTyped(message string) {
 	a.typedQueued[message]--
 }
 
-// operatorTaskFor is the text the operator wrote for the turn ctx
-// belongs to, for the auto-mode approver (#1175 decision 6). core-tui
-// says which turn that is on Run's context (coretui.TurnInputFrom,
-// core-tui#359), so nothing here parses the prompt.
+// turnMetaFor resolves the per-turn metadata Run threads into
+// a.inner.Run: the operator's task for the auto-mode approver (#1175
+// decision 6), and for an auto-continue turn the prompt_id drained by
+// DrainInbox (#943). core-tui says which turn that is on Run's context
+// (coretui.TurnInputFrom, core-tui#359), so nothing here parses the
+// prompt.
 //
 // An ordinary turn's task is TurnInput.Typed: the operator's text
 // before core-tui inlined any @-referenced file, whose content is not
-// their words and is exactly where an injection would sit.
+// their words and is exactly where an injection would sit. Its promptID
+// is empty so Run uses its own drain or mints a fresh UUID.
 //
 // An auto-continue turn's prompt is the drained inbox batch, which
 // holds whatever reached the inbox while the turn ran: the operator's
 // own typing, but also a watcher's wake payload relayed over
 // --attach-listen or an anonymous inject. So its task is only the
-// drained texts this TUI's Inject queued, which DrainInbox worked out.
-// A pending drain that no auto-continue turn followed (core-tui skips
-// the turn when the formatted batch is blank) is dropped, so it can
-// never stand in for a later typed turn's task.
+// drained texts this TUI's Inject queued, while its promptID is the
+// drained batch's correlation handle from DrainInboxWithID. A pending
+// drain that no auto-continue turn followed (core-tui skips the turn
+// when the formatted batch is blank) is dropped, so neither the task
+// nor the prompt_id can ever stand in for a later typed turn.
 //
-// A Run core-tui did not stamp has no task: the approver then sends
-// every call it would judge to a person.
-func (a *coreAgentAdapter) operatorTaskFor(ctx context.Context) string {
+// A Run core-tui did not stamp has no task and no carried prompt_id:
+// the approver then sends every call it would judge to a person.
+func (a *coreAgentAdapter) turnMetaFor(ctx context.Context) (task, promptID string) {
 	from := a.turnInput
 	if from == nil {
 		from = coretui.TurnInputFrom
@@ -980,18 +990,18 @@ func (a *coreAgentAdapter) operatorTaskFor(ctx context.Context) string {
 	in, ok := from(ctx)
 	a.approverMu.Lock()
 	defer a.approverMu.Unlock()
-	pending, task := a.autoTurnPending, a.autoTurnTask
-	a.autoTurnPending, a.autoTurnTask = false, ""
+	pending, autoTask, autoPromptID := a.autoTurnPending, a.autoTurnTask, a.autoTurnPromptID
+	a.autoTurnPending, a.autoTurnTask, a.autoTurnPromptID = false, "", ""
 	switch {
 	case !ok:
-		return ""
+		return "", ""
 	case in.AutoContinue:
 		if !pending {
-			return ""
+			return "", ""
 		}
-		return task
+		return autoTask, autoPromptID
 	default:
-		return in.Typed
+		return in.Typed, ""
 	}
 }
 
@@ -1004,10 +1014,11 @@ func (a *coreAgentAdapter) operatorTaskFor(ctx context.Context) string {
 // formats it via AutoContinueFormatter and fires a synthetic
 // follow-up turn with the ↻ marker.
 //
-// A non-empty drain arms operatorTaskFor for the auto-continue turn
-// that follows, with the drained texts this TUI's own Inject queued.
+// A non-empty drain arms turnMetaFor for the auto-continue turn that
+// follows, with the drained texts this TUI's own Inject queued and the
+// batch's correlation prompt_id (#943).
 func (a *coreAgentAdapter) DrainInbox() []string {
-	texts := a.inner.DrainInbox()
+	texts, promptID := a.inner.DrainInboxWithID()
 	a.approverMu.Lock()
 	defer a.approverMu.Unlock()
 	var typed []string
@@ -1022,9 +1033,11 @@ func (a *coreAgentAdapter) DrainInbox() []string {
 			typed = append(typed, t)
 		}
 	}
+	a.autoTurnPending, a.autoTurnTask, a.autoTurnPromptID = false, "", ""
 	if drained {
 		a.autoTurnPending = true
 		a.autoTurnTask = strings.Join(typed, "\n\n")
+		a.autoTurnPromptID = promptID
 	}
 	return texts
 }

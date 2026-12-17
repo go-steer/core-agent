@@ -17,10 +17,12 @@ package agent
 import (
 	"context"
 	"errors"
+	"iter"
 	"slices"
 	"sync"
 	"testing"
 
+	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
@@ -526,5 +528,201 @@ func TestRunContent_DoesNotClaimQueuedInboxPromptID(t *testing.T) {
 	}
 	if got := cap.completes(); len(got) != 2 || got[1].PromptID != id {
 		t.Errorf("subsequent Run turn-complete = %+v, want second PromptID = %q", got, id)
+	}
+}
+
+// promptIDCheckLLM records promptIDFrom(ctx) seen inside GenerateContent so
+// tests can assert WithPromptID is stripped before reaching model/tool calls
+// and nested Runs (#943).
+type promptIDCheckLLM struct {
+	mu    sync.Mutex
+	sawID []string
+}
+
+func (*promptIDCheckLLM) Name() string { return "prompt-id-check" }
+
+func (l *promptIDCheckLLM) GenerateContent(ctx context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	l.mu.Lock()
+	l.sawID = append(l.sawID, promptIDFrom(ctx))
+	l.mu.Unlock()
+	return func(yield func(*adkmodel.LLMResponse, error) bool) {
+		yield(&adkmodel.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ok"}}},
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func (*promptIDCheckLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
+// #943 external-drain seam: harnesses that drain the inbox before Run to
+// apply custom framing (such as core-tui's AutoContinueFromInbox loop)
+// use DrainInboxWithID + WithPromptID so turn-complete and durable
+// turn-error rows still correlate with POST /inject, while newer in-Run
+// injects still win and nested Runs do not inherit WithPromptID.
+func TestDrainInboxWithID_AndWithPromptID(t *testing.T) {
+	t.Parallel()
+
+	t.Run("DrainInboxWithID + WithPromptID correlates turn-complete and strips runCtx", func(t *testing.T) {
+		t.Parallel()
+		llm := &promptIDCheckLLM{}
+		a, err := New(llm)
+		if err != nil {
+			t.Fatalf("agent.New: %v", err)
+		}
+		var cap promptIDCapture
+		cap.attach(a)
+
+		w1, err := a.InjectAsContextWithID(context.Background(), "check pods", auth.Caller{Identity: "alice"})
+		if err != nil {
+			t.Fatalf("InjectAsContextWithID: %v", err)
+		}
+		if _, err := a.QueueAsContextWithID(context.Background(), "fyi context", auth.Caller{Identity: "watcher"}); err != nil {
+			t.Fatalf("QueueAsContextWithID: %v", err)
+		}
+
+		texts, pid := a.DrainInboxWithID()
+		if len(texts) != 2 || pid != w1 {
+			t.Fatalf("DrainInboxWithID = (%v, %q), want 2 texts and %q", texts, pid, w1)
+		}
+		for _, runErr := range a.Run(WithPromptID(context.Background(), pid), FormatAutoContinueInbox(texts)) {
+			if runErr != nil {
+				t.Fatalf("Run: %v", runErr)
+			}
+		}
+		if got := cap.completes(); len(got) != 1 || got[0].PromptID != w1 {
+			t.Errorf("turn-complete = %+v, want PromptID = %q", got, w1)
+		}
+		if len(llm.sawID) != 1 || llm.sawID[0] != "" {
+			t.Errorf("model saw promptIDFrom(runCtx) = %q, want empty (stripped from runCtx)", llm.sawID)
+		}
+	})
+
+	t.Run("newer inbox inject drained by Run overrides carried WithPromptID", func(t *testing.T) {
+		t.Parallel()
+		a := newDeferredTestAgent(t)
+		var cap promptIDCapture
+		cap.attach(a)
+
+		id1, err := a.InjectAsContextWithID(context.Background(), "first", auth.Caller{Identity: "alice"})
+		if err != nil {
+			t.Fatalf("inject 1: %v", err)
+		}
+		texts, pid := a.DrainInboxWithID()
+		if pid != id1 {
+			t.Fatalf("DrainInboxWithID pid = %q, want %q", pid, id1)
+		}
+		// Second inject arrives between external drain and Run.
+		id2, err := a.InjectAsContextWithID(context.Background(), "second", auth.Caller{Identity: "bob"})
+		if err != nil {
+			t.Fatalf("inject 2: %v", err)
+		}
+		for _, runErr := range a.Run(WithPromptID(context.Background(), pid), FormatAutoContinueInbox(texts)) {
+			if runErr != nil {
+				t.Fatalf("Run: %v", runErr)
+			}
+		}
+		if got := cap.completes(); len(got) != 1 || got[0].PromptID != id2 {
+			t.Errorf("turn-complete = %+v, want newer drained PromptID = %q", got, id2)
+		}
+	})
+
+	t.Run("DrainInboxWithID + WithPromptID correlates durable turn-error row", func(t *testing.T) {
+		t.Parallel()
+		h, cleanup := openTestEventLog(t)
+		defer cleanup()
+		createTestSession(t, h, DefaultAppName, "u", "s-943-withid-err")
+
+		llm := &errThenRecordLLM{err: errors.New("Error 429, RESOURCE_EXHAUSTED: quota")}
+		a, err := New(llm, WithEventLog(h), WithSession("u", "s-943-withid-err"))
+		if err != nil {
+			t.Fatalf("agent.New: %v", err)
+		}
+		id, err := a.InjectAsContextWithID(context.Background(), "failing ask", auth.Caller{Identity: "alice"})
+		if err != nil {
+			t.Fatalf("InjectAsContextWithID: %v", err)
+		}
+		texts, pid := a.DrainInboxWithID()
+		if pid != id {
+			t.Fatalf("DrainInboxWithID pid = %q, want %q", pid, id)
+		}
+		for range a.Run(WithPromptID(context.Background(), pid), FormatAutoContinueInbox(texts)) { //nolint:revive // draining failed turn
+		}
+		errs := rowsBy(sessionEvents(t, a), wire.TurnErrorEventAuthor)
+		if len(errs) != 1 {
+			t.Fatalf("turn-error rows = %d, want 1", len(errs))
+		}
+		if got, _ := errs[0].CustomMetadata["prompt_id"].(string); got != id {
+			t.Errorf("turn-error row prompt_id = %q, want %q", got, id)
+		}
+	})
+}
+
+// A passive deferred (wake: false) message arriving in the window between
+// DrainInboxWithID and Run's drain-inbox (e.g., while pre-turn compaction
+// runs) must not steal prompt_id from the waking inject carried on ctx (#943).
+func TestDrainInboxWithID_DeferredBetweenDrainAndRunDoesNotStealPromptID(t *testing.T) {
+	t.Parallel()
+	a := newDeferredTestAgent(t)
+	var cap promptIDCapture
+	cap.attach(a)
+
+	w1, err := a.InjectAsContextWithID(context.Background(), "check pods", auth.Caller{Identity: "alice"})
+	if err != nil {
+		t.Fatalf("InjectAsContextWithID: %v", err)
+	}
+	texts, pid := a.DrainInboxWithID()
+	if pid != w1 {
+		t.Fatalf("DrainInboxWithID pid = %q, want %q", pid, w1)
+	}
+	// Deferred watcher note lands after external drain, before Run reaches drain-inbox.
+	q2, err := a.QueueAsContextWithID(context.Background(), "metric context", auth.Caller{Identity: "watcher"})
+	if err != nil {
+		t.Fatalf("QueueAsContextWithID: %v", err)
+	}
+	for _, runErr := range a.Run(WithPromptID(context.Background(), pid), FormatAutoContinueInbox(texts)) {
+		if runErr != nil {
+			t.Fatalf("Run: %v", runErr)
+		}
+	}
+	if got := cap.completes(); len(got) != 1 || got[0].PromptID != w1 {
+		t.Errorf("turn-complete = %+v, want carried waking PromptID %q (not deferred %q)", got, w1, q2)
+	}
+}
+
+// When an external caller already drained via DrainInboxWithID (emitting
+// inbox/dequeued) and passed WithPromptID, a pre-flight refusal on that
+// Run records the carried prompt_id on the durable turn-error row (#943).
+func TestDrainInboxWithID_PreflightRefusalRecordsCarriedPromptID(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+	createTestSession(t, h, DefaultAppName, "u", "s-943-withid-refused")
+
+	a, err := New(oneShotLLM{}, WithEventLog(h), WithSession("u", "s-943-withid-refused"),
+		WithCostCeiling(CostCeiling{MaxSessionUSD: 1}))
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	a.mu.Lock()
+	a.costCeilingExceeded, a.costCeilingReason = true, "per-session cost ceiling exceeded"
+	a.mu.Unlock()
+
+	id, err := a.InjectAsContextWithID(context.Background(), "already dequeued", auth.Caller{Identity: "alice"})
+	if err != nil {
+		t.Fatalf("InjectAsContextWithID: %v", err)
+	}
+	texts, pid := a.DrainInboxWithID()
+	if pid != id {
+		t.Fatalf("DrainInboxWithID pid = %q, want %q", pid, id)
+	}
+	for range a.Run(WithPromptID(context.Background(), pid), FormatAutoContinueInbox(texts)) { //nolint:revive // draining refused turn
+	}
+	errs := rowsBy(sessionEvents(t, a), wire.TurnErrorEventAuthor)
+	if len(errs) != 1 {
+		t.Fatalf("turn-error rows = %d, want 1", len(errs))
+	}
+	if got, _ := errs[0].CustomMetadata["prompt_id"].(string); got != id {
+		t.Errorf("refusal turn-error row prompt_id = %q, want carried %q", got, id)
 	}
 }

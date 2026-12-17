@@ -18,19 +18,27 @@ package main
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"math"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	coretui "github.com/go-steer/core-tui/tui"
 
 	adkmodel "google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/internal/testutil"
 	"github.com/go-steer/core-agent/v3/pkg/agent"
+	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
+	"github.com/go-steer/core-agent/v3/pkg/auth"
 	"github.com/go-steer/core-agent/v3/pkg/config"
+	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
@@ -352,5 +360,197 @@ func TestCoreAgentAdapterRun_PricesOnServedModelVersion(t *testing.T) {
 	}
 	if lastEvent.Model != "gemini-4-carbon" || math.Abs(lastEvent.CostUSD-wantCarbon) > 1e-9 {
 		t.Errorf("TUI event = (Model=%q CostUSD=%.6f), want (gemini-4-carbon, %.6f)", lastEvent.Model, lastEvent.CostUSD, wantCarbon)
+	}
+}
+
+// #943: in-process --tui --attach-listen auto-continue drains the inbox
+// through coreAgentAdapter.DrainInbox before calling Run with custom
+// framing. The drained batch's prompt_id must flow into turn-complete
+// instead of minting an unrelated UUID, and must never leak onto a
+// subsequent typed turn or survive a stale drain.
+func TestCoreAgentAdapterRun_AutoContinuePreservesInjectPromptID(t *testing.T) {
+	inner, err := agent.New(&cumulativeUsageLLM{finalIn: 10, finalOut: 5}, agent.WithName("test"))
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	var mu sync.Mutex
+	var completes []wire.TurnComplete
+	inner.SetOperatorEventEmitter(func(eventType string, payload any) {
+		if eventType == wire.EventTurnComplete {
+			if tc, ok := payload.(wire.TurnComplete); ok {
+				mu.Lock()
+				completes = append(completes, tc)
+				mu.Unlock()
+			}
+		}
+	})
+	snapshotCompletes := func() []wire.TurnComplete {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]wire.TurnComplete(nil), completes...)
+	}
+
+	adapter := &coreAgentAdapter{
+		inner:     inner,
+		deps:      tuiDeps{Cfg: &config.Config{}, Tracker: usage.NewTracker()},
+		turnInput: readStampedTurn,
+	}
+	run := func(prompt string, in coretui.TurnInput) {
+		t.Helper()
+		for _, runErr := range adapter.Run(stampTurn(context.Background(), in), prompt) {
+			if runErr != nil {
+				t.Fatalf("adapter.Run: %v", runErr)
+			}
+		}
+	}
+
+	// Simulate POST /inject (waking) + trailing deferred inject arriving
+	// while a local TUI turn was streaming.
+	injectID, err := inner.InjectAsContextWithID(context.Background(), "check pods", auth.Caller{Identity: "alice"})
+	if err != nil {
+		t.Fatalf("InjectAsContextWithID: %v", err)
+	}
+	if _, err := inner.QueueAsContextWithID(context.Background(), "passive context", auth.Caller{Identity: "watcher"}); err != nil {
+		t.Fatalf("QueueAsContextWithID: %v", err)
+	}
+
+	drained := adapter.DrainInbox()
+	if len(drained) != 2 {
+		t.Fatalf("DrainInbox returned %d messages, want 2", len(drained))
+	}
+	// A deferred watcher message arriving between DrainInbox and Run must
+	// not steal prompt_id from the waking inject drained above.
+	lateDeferredID, err := inner.QueueAsContextWithID(context.Background(), "late passive context", auth.Caller{Identity: "watcher"})
+	if err != nil {
+		t.Fatalf("QueueAsContextWithID (late): %v", err)
+	}
+	run(agent.FormatAutoContinueInbox(drained), coretui.TurnInput{AutoContinue: true, Drained: drained})
+
+	got := snapshotCompletes()
+	if len(got) != 1 || got[0].PromptID != injectID {
+		t.Fatalf("auto-continue turn-complete = %+v, want PromptID = %q (not late deferred %q)", got, injectID, lateDeferredID)
+	}
+
+	// Subsequent typed turn mints a fresh prompt_id (no leak from prior auto-continue).
+	run("next typed question", coretui.TurnInput{Typed: "next typed question"})
+	got = snapshotCompletes()
+	if len(got) != 2 || got[1].PromptID == "" || got[1].PromptID == injectID {
+		t.Fatalf("subsequent typed turn-complete = %+v, want fresh PromptID != %q", got, injectID)
+	}
+
+	// Stale drain followed by an empty DrainInbox clears pending auto-continue
+	// state, and a regular typed turn mints a fresh prompt_id.
+	staleID, err := inner.InjectAsContextWithID(context.Background(), "stale note", auth.Caller{Identity: "alice"})
+	if err != nil {
+		t.Fatalf("InjectAsContextWithID (stale): %v", err)
+	}
+	_ = adapter.DrainInbox()
+	_ = adapter.DrainInbox() // empty second drain clears prior pending state
+	run("deploy staging", coretui.TurnInput{AutoContinue: true})
+	got = snapshotCompletes()
+	if len(got) != 3 || got[2].PromptID == "" || got[2].PromptID == staleID {
+		t.Fatalf("turn after empty second drain = %+v, want fresh PromptID != %q", got, staleID)
+	}
+
+	// Stale drain (DrainInbox not followed by an AutoContinue turn) must
+	// not attach its prompt_id to the next typed turn.
+	staleTypedID, err := inner.InjectAsContextWithID(context.Background(), "stale note 2", auth.Caller{Identity: "alice"})
+	if err != nil {
+		t.Fatalf("InjectAsContextWithID (stale 2): %v", err)
+	}
+	_ = adapter.DrainInbox()
+	run("deploy prod", coretui.TurnInput{Typed: "deploy prod"})
+	got = snapshotCompletes()
+	if len(got) != 4 || got[3].PromptID == "" || got[3].PromptID == staleTypedID {
+		t.Fatalf("typed turn after stale drain = %+v, want fresh PromptID != %q", got, staleTypedID)
+	}
+}
+
+type tuiFailingLLM struct{ err error }
+
+func (tuiFailingLLM) Name() string { return "tui-failing" }
+
+func (l tuiFailingLLM) GenerateContent(_ context.Context, _ *adkmodel.LLMRequest, _ bool) iter.Seq2[*adkmodel.LLMResponse, error] {
+	return func(yield func(*adkmodel.LLMResponse, error) bool) { yield(nil, l.err) }
+}
+
+func (tuiFailingLLM) Capabilities() adkmodel.Capabilities { return adkmodel.Capabilities{} }
+
+// Failing auto-continue turn on --tui --attach-listen also persists the
+// drained inject's prompt_id on the durable turn-error eventlog row (#943).
+func TestCoreAgentAdapterRun_AutoContinueFailingTurnPersistsInjectPromptID(t *testing.T) {
+	ctx := context.Background()
+	h, err := eventlog.Open(ctx, sqlite.Open(filepath.Join(t.TempDir(), "tui-err.db")))
+	if err != nil {
+		t.Fatalf("eventlog.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+
+	inner, err := agent.New(
+		tuiFailingLLM{err: errors.New("Error 429, RESOURCE_EXHAUSTED: quota")},
+		agent.WithName("test"),
+		agent.WithEventLog(h),
+		agent.WithSession("u-tui", "s-943-tui-err"),
+	)
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	if _, err := h.Service.Create(ctx, &session.CreateRequest{
+		AppName: inner.AppName(), UserID: "u-tui", SessionID: "s-943-tui-err",
+	}); err != nil {
+		t.Fatalf("session Create: %v", err)
+	}
+
+	var mu sync.Mutex
+	var turnErrs []wire.TurnError
+	inner.SetOperatorEventEmitter(func(eventType string, payload any) {
+		if eventType == wire.EventTurnError {
+			if te, ok := payload.(wire.TurnError); ok {
+				mu.Lock()
+				turnErrs = append(turnErrs, te)
+				mu.Unlock()
+			}
+		}
+	})
+
+	adapter := &coreAgentAdapter{
+		inner:     inner,
+		deps:      tuiDeps{Cfg: &config.Config{}, Tracker: usage.NewTracker()},
+		turnInput: readStampedTurn,
+	}
+
+	injectID, err := inner.InjectAsContextWithID(ctx, "failing inject", auth.Caller{Identity: "alice"})
+	if err != nil {
+		t.Fatalf("InjectAsContextWithID: %v", err)
+	}
+	drained := adapter.DrainInbox()
+	if len(drained) != 1 {
+		t.Fatalf("DrainInbox = %v, want 1 message", drained)
+	}
+	for range adapter.Run(stampTurn(ctx, coretui.TurnInput{AutoContinue: true, Drained: drained}), agent.FormatAutoContinueInbox(drained)) { //nolint:revive // draining failed turn
+	}
+
+	resp, err := h.Service.Get(ctx, &session.GetRequest{
+		AppName: inner.AppName(), UserID: "u-tui", SessionID: "s-943-tui-err",
+	})
+	if err != nil {
+		t.Fatalf("session Get: %v", err)
+	}
+	var errRows []*session.Event
+	for ev := range resp.Session.Events().All() {
+		if ev.Author == wire.TurnErrorEventAuthor {
+			errRows = append(errRows, ev)
+		}
+	}
+	if len(errRows) != 1 {
+		t.Fatalf("durable turn-error rows = %d, want 1", len(errRows))
+	}
+	if got, _ := errRows[0].CustomMetadata["prompt_id"].(string); got != injectID {
+		t.Errorf("turn-error row prompt_id = %q, want %q", got, injectID)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(turnErrs) != 1 || turnErrs[0].EventID != errRows[0].ID {
+		t.Errorf("typed turn-error frames = %+v, want EventID = %q", turnErrs, errRows[0].ID)
 	}
 }

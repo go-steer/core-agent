@@ -819,13 +819,59 @@ func (a *Agent) injectAs(ctx context.Context, message string, caller auth.Caller
 // with the earlier queued event.
 //
 // Callers that need the per-message originator identity (multi-session
-// turn threading) or batch prompt_id correlation (#943) let Agent.Run
-// call drainInboxFull directly: draining externally via DrainInbox
-// leaves the inbox empty for Run, which then mints a fresh prompt_id.
-// The public DrainInbox shape is preserved for external harnesses that
-// only care about the text payloads.
+// turn threading) let Agent.Run call drainInboxFull directly. External
+// harnesses that drain ahead of Run to apply custom framing and still
+// want turn-complete / turn-error prompt_id correlation (#943) should
+// use DrainInboxWithID and thread the returned id via WithPromptID. The
+// public DrainInbox shape is preserved for external harnesses that only
+// care about the text payloads.
 func (a *Agent) DrainInbox() []string {
 	return a.drainInboxFull().texts
+}
+
+// DrainInboxWithID is DrainInbox returning both the drained message
+// texts and the batch's correlation prompt_id, selected by the same
+// waking-beats-deferred, last-write-wins rule Agent.Run uses (#943).
+//
+// Sibling of DrainInbox rather than a changed signature because
+// pkg/agent is inside the stability promise. Harnesses that drain the
+// inbox externally to apply custom framing (such as core-tui's
+// AutoContinueFromInbox loop) thread the returned prompt_id into the
+// follow-up Run via WithPromptID so turn-complete and durable
+// turn-error rows still correlate with POST /inject.
+func (a *Agent) DrainInboxWithID() ([]string, string) {
+	d := a.drainInboxFull()
+	return d.texts, d.promptID
+}
+
+type promptIDKey struct{}
+
+// WithPromptID supplies a pre-assigned correlation prompt_id for the
+// Run call ctx is passed to (#943). Used by harnesses that drain the
+// inbox externally via DrainInboxWithID before calling Run with custom
+// framing (such as core-tui's auto-continue loop) so turn-complete and
+// durable turn-error rows still correlate with POST /inject.
+//
+// Precedence inside Run: if Run's own pre-turn drain-inbox step drains
+// newer waking messages with a non-empty prompt_id, those win; otherwise
+// the ctx prompt_id is used (so a passive deferred wake:false message
+// arriving between DrainInboxWithID and drain-inbox cannot steal it);
+// otherwise any deferred drained message's prompt_id; otherwise Run
+// mints a fresh UUID. Nested Runs started from a turn's context do not
+// inherit it.
+func WithPromptID(ctx context.Context, promptID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, promptIDKey{}, promptID)
+}
+
+func promptIDFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(promptIDKey{}).(string)
+	return id
 }
 
 // inboxDrain is one pre-turn inbox drain, as Agent.Run consumes it.
@@ -864,6 +910,12 @@ type inboxDrain struct {
 	// and anonymous injects still carry a prompt_id. Empty when the batch
 	// is empty or no drained message carried an id.
 	promptID string
+	// promptIDWaking reports whether promptID came from a waking message
+	// rather than falling back to a deferred (wake: false) message.
+	// Used by promptIDOrCtx so a passive deferred message arriving
+	// between an external DrainInboxWithID and Run's drain-inbox cannot
+	// steal the prompt_id carried via WithPromptID.
+	promptIDWaking bool
 	// links are the span links for the turn span, at most
 	// maxTurnSpanLinks of them (see inboxTraceLinks).
 	links []trace.Link
@@ -873,13 +925,30 @@ type inboxDrain struct {
 	linkedInjects int
 }
 
-// turnPromptID returns the correlation handle for a turn that drained d:
-// the drained batch's chosen prompt_id when non-empty, or a freshly
-// minted one for turns that drained no inbox message (direct Run,
-// RunContent).
-func (d inboxDrain) turnPromptID() string {
-	if d.promptID != "" {
+// promptIDOrCtx resolves the correlation prompt_id across an internal
+// drain and an optional pre-drained WithPromptID on ctx: a waking
+// message drained in this Run wins (most recent ask), else any
+// WithPromptID carried on ctx (so a passive deferred wake:false message
+// arriving between DrainInboxWithID and drain-inbox cannot steal it),
+// else any deferred drained prompt_id, else "".
+func (d inboxDrain) promptIDOrCtx(ctx context.Context) string {
+	if d.promptIDWaking && d.promptID != "" {
 		return d.promptID
+	}
+	if id := promptIDFrom(ctx); id != "" {
+		return id
+	}
+	return d.promptID
+}
+
+// turnPromptID returns the correlation handle for a turn that drained d:
+// the drained batch's chosen prompt_id when non-empty, else any
+// pre-assigned prompt_id supplied via WithPromptID(ctx, id), else a
+// freshly minted one for turns with no inbox handle (direct Run,
+// RunContent).
+func (d inboxDrain) turnPromptID(ctx context.Context) string {
+	if id := d.promptIDOrCtx(ctx); id != "" {
+		return id
 	}
 	return newPromptID()
 }
@@ -973,7 +1042,9 @@ func (a *Agent) drainInboxFull() inboxDrain {
 	if d.originator.Identity == "" {
 		d.originator = deferredCaller
 	}
-	if d.promptID == "" {
+	if d.promptID != "" {
+		d.promptIDWaking = true
+	} else {
 		d.promptID = deferredPromptID
 	}
 	a.setLastDrainedIDs(ids)

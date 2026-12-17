@@ -1987,7 +1987,7 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 	if err := validateIsolatedWorktreeDir(a.isolatedWorktree); err != nil {
 		return func(yield func(*session.Event, error) bool) {
 			a.recordInvocation(0, err)
-			a.recordTurnError(wire.ClassifyTurnError(err), "", "")
+			a.recordTurnError(wire.ClassifyTurnError(err), promptIDFrom(ctx), "")
 			yield(nil, err)
 		}
 	}
@@ -2003,11 +2003,12 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 			// A refused turn is a turn error the driver logs, so it
 			// gets a transcript row too (#1258). Still no frame: the
 			// refusal never opened a turn, so there is nothing for a
-			// terminal frame to terminate. tp.drained.promptID is empty
-			// on pre-flight refusals (above drain-inbox), and carries
-			// the drained id only if a post-drain step failed after
-			// emitting inbox/dequeued.
-			a.recordTurnError(wire.ClassifyTurnError(err), tp.drained.promptID, "")
+			// terminal frame to terminate. promptIDOrCtx is empty on
+			// ordinary pre-flight refusals above drain-inbox, and
+			// carries a prompt_id only when messages were already
+			// dequeued (a post-drain step failure or an external
+			// DrainInboxWithID + WithPromptID caller).
+			a.recordTurnError(wire.ClassifyTurnError(err), tp.drained.promptIDOrCtx(ctx), "")
 			yield(nil, err)
 		}
 	}
@@ -2018,10 +2019,10 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 	}
 
 	// Per-turn correlation handle: reuse the drained inbox batch's
-	// prompt_id so turn-complete and the durable turn-error row
-	// correlate back to POST /inject and inbox/queued|dequeued (#943).
-	// Direct turns that drained no inbox message mint a fresh id.
-	promptID := drained.turnPromptID()
+	// prompt_id (or a pre-drained WithPromptID on ctx) so turn-complete
+	// and the durable turn-error row correlate back to POST /inject and
+	// inbox/queued|dequeued (#943). Direct turns mint a fresh id.
+	promptID := drained.turnPromptID(ctx)
 	started := time.Now()
 	// Fresh per-turn guardrail-halt marker (#818), in-turn context
 	// backstop (#975), and gate refusal-storm arm (#1081).
@@ -2106,6 +2107,9 @@ func (a *Agent) runTurn(ctx context.Context, prompt string, msg *genai.Content) 
 	// not inherit it as its own.
 	if operatorTaskFrom(runCtx) != "" {
 		runCtx = WithOperatorTask(runCtx, "")
+	}
+	if promptIDFrom(runCtx) != "" {
+		runCtx = WithPromptID(runCtx, "")
 	}
 	var approverTurn *turnApprover
 	if a.gate != nil && a.gate.HasApprover() {

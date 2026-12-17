@@ -351,9 +351,6 @@ func TestConformance_RESTStatusV1_StillDecodes(t *testing.T) {
 	if !got.NextWakeAt.IsZero() {
 		t.Fatalf("v1 fixture NextWakeAt = %v, want zero", got.NextWakeAt)
 	}
-	// Normalize zero-time Location (JSON "Z" unmarshals with time.UTC
-	// while time.Time{} has nil Location) before full-struct comparison.
-	got.NextWakeAt = time.Time{}
 	if want := statusFixtureResponse(); !reflect.DeepEqual(got, want) {
 		t.Errorf("v1 fixture decodes to\n%+v\nwant\n%+v", got, want)
 	}

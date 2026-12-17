@@ -494,7 +494,7 @@ func TestSubagentTool_MidToolWallclockCancelRecordsCallAsInterrupted(t *testing.
 			// context.DeadlineExceeded after the tool completed its work.
 			select {
 			case <-ctx.Done():
-			case <-time.After(5 * time.Second):
+			case <-time.After(15 * time.Second):
 				t.Errorf("timed out waiting for MaxWallclock cancellation inside tool")
 			}
 			return map[string]any{"applied": in.Target}, nil
@@ -515,7 +515,9 @@ func TestSubagentTool_MidToolWallclockCancelRecordsCallAsInterrupted(t *testing.
 		WithEventLog(h),
 		WithSession("u", "child-mid-tool-cancel"),
 		WithTools([]tool.Tool{slowMutate}),
-		WithSubagentBudgets(SubagentBudgets{MaxWallclock: 50 * time.Millisecond}),
+		// Generous enough for SQLite/eventlog session setup under -race on
+		// loaded CI runners so the deadline always fires inside slow_mutate.
+		WithSubagentBudgets(SubagentBudgets{MaxWallclock: 2 * time.Second}),
 	)
 	if err != nil {
 		t.Fatalf("New child: %v", err)

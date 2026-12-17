@@ -15,6 +15,8 @@
 package agent
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 
 	"google.golang.org/genai"
@@ -250,5 +252,219 @@ func normalizeToolPairs(contents []*genai.Content) []*genai.Content {
 		}
 		emit(i)
 	}
+	return out
+}
+
+// flattenTrailingToolLoop rewrites any trailing open tool-use/tool-result
+// chain in contents into plain text messages (#1650).
+//
+// AskSideQuestion (/btw) and runSummarizer (Compact / Checkpoint) replay
+// session history after normalizeToolPairs has stripped thought parts
+// (#1624). When that history ends inside an open tool loop — for example
+// /btw mid-turn after a committed tool response, or compaction/checkpoint
+// after a #537 tail repair or #1298 in-turn context cut — the final
+// assistant turn starts with tool_use and carries no thinking or
+// redacted_thinking block. With thinking enabled (and Claude Opus 5.5
+// always thinks), Anthropic rejects that shape with 400
+// "Expected thinking or redacted_thinking, but found tool_use" even when
+// a user question is appended (the API merges consecutive user turns into
+// one message starting with tool_result).
+//
+// Flattening the trailing tool exchange to plain text closes the open
+// tool loop without discarding what the tools were called with or what
+// they returned — crucial when the entire history is a single open tool
+// loop and there is no earlier completed assistant text turn to cut back
+// to. Earlier closed tool loops (followed by a plain-text model turn) are
+// left untouched.
+//
+// Kept separate from normalizeToolPairs because mechanicalCompact reads
+// summarizerHistory without calling an LLM and relies on FunctionCall
+// parts for its call ledger and on FunctionResponse parts so tool outputs
+// stay dropped from the literal digest.
+//
+// Input contents and their Parts slices are never mutated. When the
+// history does not end in an open tool loop, contents is returned
+// unchanged.
+func flattenTrailingToolLoop(contents []*genai.Content) []*genai.Content {
+	start, ok := trailingToolLoopSpan(contents)
+	if !ok {
+		return contents
+	}
+	out := make([]*genai.Content, start, len(contents))
+	copy(out, contents[:start])
+	// ownedFrom is the lowest index in out whose *genai.Content (and its
+	// Parts slice) was freshly allocated by this function and is safe to
+	// append to in place. Any index < ownedFrom aliases an input Content
+	// and must be shallow-copied before merging.
+	ownedFrom := start
+	for _, c := range contents[start:] {
+		if c == nil || !validGenaiRole(c.Role) {
+			// roleSanitizingLLM drops invalid-role audit rows before any
+			// provider sees the request; omit them from the rewritten
+			// suffix so they cannot split same-role coalescing or sit on
+			// the tail ahead of appendUserText.
+			continue
+		}
+		flat := flattenToolContent(c)
+		if len(flat.Parts) == 0 {
+			continue
+		}
+		prevIdx := lastValidRoleIndex(out)
+		if prevIdx >= 0 && out[prevIdx].Role == flat.Role && !hasToolPart(out[prevIdx]) {
+			// Drop any invalid-role audit rows that sat between the
+			// preceding same-role content and this flattened content so
+			// coalescing holds after roleSanitizingLLM runs.
+			out = out[:prevIdx+1]
+			if prevIdx < ownedFrom {
+				prev := out[prevIdx]
+				merged := *prev
+				merged.Parts = make([]*genai.Part, len(prev.Parts)+len(flat.Parts))
+				copy(merged.Parts, prev.Parts)
+				copy(merged.Parts[len(prev.Parts):], flat.Parts)
+				out[prevIdx] = &merged
+				ownedFrom = prevIdx
+			} else {
+				out[prevIdx].Parts = append(out[prevIdx].Parts, flat.Parts...)
+			}
+			continue
+		}
+		out = append(out, flat)
+	}
+	return out
+}
+
+func lastValidRoleIndex(contents []*genai.Content) int {
+	for i := len(contents) - 1; i >= 0; i-- {
+		if contents[i] != nil && validGenaiRole(contents[i].Role) {
+			return i
+		}
+	}
+	return -1
+}
+
+// trailingToolLoopSpan reports the starting index of a trailing open tool
+// loop in contents, or (0, false) when contents does not end in one.
+//
+// Trailing plain-text user contents are skipped when locating the tail
+// because Anthropic merges consecutive user turns onto the preceding
+// tool_result. Role-less or invalid-role audit contents are ignored
+// throughout because roleSanitizingLLM drops them before any provider
+// sees the request.
+func trailingToolLoopSpan(contents []*genai.Content) (int, bool) {
+	tail := len(contents) - 1
+	for tail >= 0 {
+		c := contents[tail]
+		if c == nil || !validGenaiRole(c.Role) {
+			tail--
+			continue
+		}
+		if c.Role == genai.RoleUser && !hasToolPart(c) {
+			tail--
+			continue
+		}
+		break
+	}
+	if tail < 0 || !hasToolPart(contents[tail]) {
+		return 0, false
+	}
+	start := tail
+	for i := tail - 1; i >= 0; i-- {
+		c := contents[i]
+		if c == nil || !validGenaiRole(c.Role) {
+			continue
+		}
+		if !hasToolPart(c) {
+			break
+		}
+		start = i
+	}
+	return start, true
+}
+
+func hasToolPart(c *genai.Content) bool {
+	if c == nil {
+		return false
+	}
+	for _, p := range c.Parts {
+		if p != nil && (p.FunctionCall != nil || p.FunctionResponse != nil) {
+			return true
+		}
+	}
+	return false
+}
+
+// flattenToolContent returns a freshly allocated Content whose
+// FunctionCall and FunctionResponse parts are rendered as plain text
+// parts while sibling parts (text, inline data, file data) survive
+// unchanged.
+func flattenToolContent(c *genai.Content) *genai.Content {
+	parts := make([]*genai.Part, 0, len(c.Parts))
+	for _, p := range c.Parts {
+		switch {
+		case p == nil:
+		case p.FunctionCall != nil:
+			parts = append(parts, &genai.Part{Text: formatToolCallText(p.FunctionCall)})
+		case p.FunctionResponse != nil:
+			parts = append(parts, &genai.Part{Text: formatToolResponseText(p.FunctionResponse)})
+		default:
+			parts = append(parts, p)
+		}
+	}
+	return &genai.Content{Role: c.Role, Parts: parts}
+}
+
+func formatToolCallText(fc *genai.FunctionCall) string {
+	name := fc.Name
+	if name == "" {
+		name = "unnamed"
+	}
+	return fmt.Sprintf("[Tool call: %s(%s)]", name, marshalToolMap(fc.Args))
+}
+
+func formatToolResponseText(fr *genai.FunctionResponse) string {
+	if fr.Name == "" {
+		return fmt.Sprintf("[Tool result: %s]", marshalToolMap(fr.Response))
+	}
+	return fmt.Sprintf("[Tool result (%s): %s]", fr.Name, marshalToolMap(fr.Response))
+}
+
+func marshalToolMap(m map[string]any) string {
+	if len(m) == 0 {
+		return "{}"
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
+		return fmt.Sprint(m)
+	}
+	return string(bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}))
+}
+
+// appendUserText appends a user text part to contents without mutating
+// any input Content or Parts slice. Trailing nil or invalid-role audit
+// rows (which roleSanitizingLLM drops before any provider) are skipped
+// when locating the tail; when the last valid-role content is already a
+// plain RoleUser content (for example after flattenTrailingToolLoop turns
+// a trailing tool_result into text, or after an aborted turn that ended
+// on a user prompt), the text is merged into a shallow copy of that
+// content so providers keep seeing alternating roles.
+func appendUserText(contents []*genai.Content, text string) []*genai.Content {
+	part := &genai.Part{Text: text}
+	lastIdx := lastValidRoleIndex(contents)
+	if lastIdx >= 0 && contents[lastIdx].Role == genai.RoleUser && !hasToolPart(contents[lastIdx]) {
+		prev := contents[lastIdx]
+		merged := *prev
+		merged.Parts = make([]*genai.Part, len(prev.Parts)+1)
+		copy(merged.Parts, prev.Parts)
+		merged.Parts[len(prev.Parts)] = part
+		out := make([]*genai.Content, lastIdx+1)
+		copy(out, contents[:lastIdx])
+		out[lastIdx] = &merged
+		return out
+	}
+	out := make([]*genai.Content, lastIdx+2)
+	copy(out, contents[:lastIdx+1])
+	out[lastIdx+1] = &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{part}}
 	return out
 }

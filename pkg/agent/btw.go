@@ -73,19 +73,22 @@ func (a *Agent) AskSideQuestion(ctx context.Context, question string) (string, e
 	if err != nil {
 		return "", fmt.Errorf("agent: AskSideQuestion: load history: %w", err)
 	}
+	// Close any trailing open tool loop before appending the question
+	// (#1650): sessionHistory stripped thought parts (#1624), so leaving
+	// a trailing tool_use/tool_result chain makes thinking-enabled
+	// Claude models reject the request with 400.
+	history = flattenTrailingToolLoop(history)
 	// The status preamble rides in the SAME user content as the
 	// question rather than as a content of its own. Two reasons: it
 	// reads as "here is the state, now answer this" instead of as a
-	// stray turn the model has to guess the purpose of, and it keeps
-	// the number of appended contents at exactly one — the shape this
-	// call had before the preamble existed. Appending a second
-	// consecutive user content would be a new thing to be wrong about
-	// on providers that care about role alternation.
+	// stray turn the model has to guess the purpose of, and merging
+	// onto any trailing plain-text user turn (such as a flattened tool
+	// result) keeps providers seeing alternating roles.
 	prompt := question
 	if preamble := a.sideQuestionStatus(); preamble != "" {
 		prompt = preamble + "\n\n" + question
 	}
-	history = append(history, genai.NewContentFromText(prompt, genai.RoleUser))
+	history = appendUserText(history, prompt)
 
 	req := &adkmodel.LLMRequest{
 		Contents: history,

@@ -585,6 +585,14 @@ func (a *Agent) runSummarizer(ctx context.Context, spec summarizerSpec) (summari
 		// history]" prefix.
 		return summarizerOutcome{Skipped: true}, nil
 	}
+	// Close any trailing open tool loop before calling the summarizer
+	// model (#1650): summarizerHistory stripped thought parts (#1624), so
+	// a history ending in tool_use/tool_result (for example after a #537
+	// tail repair or #1298 in-turn context cut) would 400 on thinking-
+	// enabled Claude models. Kept here rather than inside
+	// summarizerHistory so mechanicalCompact still sees FunctionCall /
+	// FunctionResponse parts for its call ledger and result dropping.
+	history = flattenTrailingToolLoop(history)
 
 	req := &adkmodel.LLMRequest{
 		Contents: history,

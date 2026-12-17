@@ -15,6 +15,7 @@
 package agent
 
 import (
+	"strings"
 	"testing"
 
 	"google.golang.org/genai"
@@ -308,4 +309,299 @@ func TestNormalizeToolPairs_DoesNotMutateInput(t *testing.T) {
 	if len(mixed.Parts) != 2 {
 		t.Errorf("input content mutated: %d parts, want 2", len(mixed.Parts))
 	}
+}
+
+func TestFlattenTrailingToolLoop(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty input", func(t *testing.T) {
+		t.Parallel()
+		if got := flattenTrailingToolLoop(nil); got != nil {
+			t.Errorf("got %v, want nil", got)
+		}
+	})
+
+	t.Run("closed tool loop unchanged and pointer identical", func(t *testing.T) {
+		t.Parallel()
+		in := []*genai.Content{
+			textContent(genai.RoleUser, "q"),
+			callContent("1"),
+			respContent("1"),
+			textContent(genai.RoleModel, "done"),
+		}
+		got := flattenTrailingToolLoop(in)
+		if shape(got) != "t=q c=1 r=1 t=done" {
+			t.Fatalf("shape = %q, want closed history untouched", shape(got))
+		}
+		for i := range in {
+			if got[i] != in[i] {
+				t.Errorf("content %d was copied unnecessarily", i)
+			}
+		}
+	})
+
+	t.Run("single-step open tool loop flattened and input not mutated", func(t *testing.T) {
+		t.Parallel()
+		call := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+			{Text: "checking"},
+			{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "read_file", Args: map[string]any{"path": "a.go"}}},
+		}}
+		resp := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+			{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "read_file", Response: map[string]any{"content": "package a"}}},
+			{Text: "extra user note"},
+		}}
+		in := []*genai.Content{textContent(genai.RoleUser, "q"), call, resp}
+		got := flattenTrailingToolLoop(in)
+
+		if len(got) != 3 {
+			t.Fatalf("len = %d, want 3", len(got))
+		}
+		if got[1].Role != genai.RoleModel || got[2].Role != genai.RoleUser {
+			t.Fatalf("roles = [%s, %s, %s], want [user, model, user]", got[0].Role, got[1].Role, got[2].Role)
+		}
+		for i, c := range got {
+			if hasToolPart(c) {
+				t.Errorf("content %d still has a tool part: %#v", i, c.Parts)
+			}
+			for j, p := range c.Parts {
+				if !partCarriesData(p) {
+					t.Errorf("content %d part %d carries no data: %#v", i, j, p)
+				}
+			}
+		}
+		modelText := got[1].Parts[0].Text + "\n" + got[1].Parts[1].Text
+		if !strings.Contains(modelText, "checking") || !strings.Contains(modelText, `read_file({"path":"a.go"})`) {
+			t.Errorf("flattened model text = %q, want sibling text and formatted call", modelText)
+		}
+		userText := got[2].Parts[0].Text + "\n" + got[2].Parts[1].Text
+		if !strings.Contains(userText, `read_file`) || !strings.Contains(userText, `"package a"`) || !strings.Contains(userText, "extra user note") {
+			t.Errorf("flattened user text = %q, want formatted response and sibling text", userText)
+		}
+		// Original live event contents must remain untouched.
+		if call.Parts[1].FunctionCall == nil || resp.Parts[0].FunctionResponse == nil {
+			t.Error("input contents were mutated")
+		}
+	})
+
+	t.Run("multi-step open tool loop flattens entire trailing chain", func(t *testing.T) {
+		t.Parallel()
+		in := []*genai.Content{
+			textContent(genai.RoleUser, "investigate"),
+			callContent("1"),
+			respContent("1"),
+			callContent("2"),
+			respContent("2"),
+		}
+		got := flattenTrailingToolLoop(in)
+		if len(got) != 5 {
+			t.Fatalf("len = %d, want 5", len(got))
+		}
+		for i, c := range got {
+			if hasToolPart(c) {
+				t.Errorf("content %d still has a tool part after flattening multi-step loop: %#v", i, c.Parts)
+			}
+		}
+		if !strings.Contains(got[1].Parts[0].Text, "tool_1") || !strings.Contains(got[3].Parts[0].Text, "tool_2") {
+			t.Errorf("flattened calls lost tool names: %q, %q", got[1].Parts[0].Text, got[3].Parts[0].Text)
+		}
+	})
+
+	t.Run("closed turn followed by open tool loop preserves earlier closed turn", func(t *testing.T) {
+		t.Parallel()
+		in := []*genai.Content{
+			textContent(genai.RoleUser, "turn 1"),
+			callContent("1"),
+			respContent("1"),
+			textContent(genai.RoleModel, "turn 1 answer"),
+			textContent(genai.RoleUser, "turn 2"),
+			callContent("2"),
+			respContent("2"),
+		}
+		got := flattenTrailingToolLoop(in)
+		if len(got) != 7 {
+			t.Fatalf("len = %d, want 7", len(got))
+		}
+		// Turn 1's closed tool exchange stays untouched.
+		if got[1] != in[1] || got[2] != in[2] || !hasToolPart(got[1]) || !hasToolPart(got[2]) {
+			t.Errorf("earlier closed tool exchange was unexpectedly altered: %q", shape(got[:4]))
+		}
+		// Turn 2's trailing open tool exchange is flattened.
+		if hasToolPart(got[5]) || hasToolPart(got[6]) {
+			t.Errorf("trailing open tool exchange still has tool parts: %q", shape(got[5:]))
+		}
+	})
+
+	t.Run("parallel responses and trailing user message coalesce cleanly", func(t *testing.T) {
+		t.Parallel()
+		in := []*genai.Content{
+			textContent(genai.RoleUser, "q"),
+			callContent("a", "b"),
+			respContent("a"),
+			respContent("b"),
+			textContent(genai.RoleUser, "follow up"),
+		}
+		got := flattenTrailingToolLoop(in)
+		if len(got) != 3 {
+			t.Fatalf("len = %d, want 3 (user, model, coalesced user); got roles %v", len(got), contentRoles(got))
+		}
+		if got[0].Role != genai.RoleUser || got[1].Role != genai.RoleModel || got[2].Role != genai.RoleUser {
+			t.Fatalf("roles = %v, want [user model user]", contentRoles(got))
+		}
+		if len(got[2].Parts) != 3 {
+			t.Fatalf("coalesced user has %d parts, want 3 (resp a, resp b, follow up)", len(got[2].Parts))
+		}
+		if !strings.Contains(got[2].Parts[0].Text, "tool_a") ||
+			!strings.Contains(got[2].Parts[1].Text, "tool_b") ||
+			got[2].Parts[2].Text != "follow up" {
+			t.Errorf("coalesced user parts = %#v", got[2].Parts)
+		}
+	})
+
+	t.Run("role-less audit rows do not mask or split an open tool loop", func(t *testing.T) {
+		t.Parallel()
+		in := []*genai.Content{
+			textContent(genai.RoleUser, "q"),
+			callContent("1"),
+			respContent("1"),
+			{Role: "", Parts: []*genai.Part{{Text: "audit-mid"}}},
+			callContent("2"),
+			respContent("2"),
+			{Role: "", Parts: []*genai.Part{{Text: "audit-tail"}}},
+		}
+		got := flattenTrailingToolLoop(in)
+		for i, c := range got {
+			if hasToolPart(c) {
+				t.Errorf("content %d still has a tool part despite audit rows: %#v", i, c.Parts)
+			}
+		}
+	})
+
+	t.Run("degenerate thought+tool part becomes plain non-thought text", func(t *testing.T) {
+		t.Parallel()
+		in := []*genai.Content{
+			{Role: genai.RoleModel, Parts: []*genai.Part{{Thought: true, ThoughtSignature: []byte("sig"), FunctionCall: &genai.FunctionCall{ID: "c1", Name: "ping"}}}},
+			respContent("c1"),
+		}
+		got := flattenTrailingToolLoop(in)
+		if len(got) != 2 || got[0].Parts[0].Thought || len(got[0].Parts[0].ThoughtSignature) != 0 || hasToolPart(got[0]) {
+			t.Errorf("got[0] = %#v, want plain non-thought text part", got[0])
+		}
+	})
+}
+
+func TestAppendUserText(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty history", func(t *testing.T) {
+		t.Parallel()
+		got := appendUserText(nil, "hello")
+		if len(got) != 1 || got[0].Role != genai.RoleUser || got[0].Parts[0].Text != "hello" {
+			t.Fatalf("got = %#v", got)
+		}
+	})
+
+	t.Run("after model appends new user content", func(t *testing.T) {
+		t.Parallel()
+		in := []*genai.Content{textContent(genai.RoleUser, "q"), textContent(genai.RoleModel, "a")}
+		got := appendUserText(in, "btw")
+		if len(got) != 3 || got[2].Role != genai.RoleUser || got[2].Parts[0].Text != "btw" {
+			t.Fatalf("got = %#v", got)
+		}
+	})
+
+	t.Run("after plain user merges without mutating input", func(t *testing.T) {
+		t.Parallel()
+		orig := textContent(genai.RoleUser, "prior")
+		in := []*genai.Content{orig}
+		got := appendUserText(in, "btw")
+		if len(got) != 1 || len(got[0].Parts) != 2 || got[0].Parts[0].Text != "prior" || got[0].Parts[1].Text != "btw" {
+			t.Fatalf("got = %#v", got)
+		}
+		if len(orig.Parts) != 1 {
+			t.Errorf("input content mutated: len(Parts) = %d, want 1", len(orig.Parts))
+		}
+	})
+
+	t.Run("trailing audit row does not prevent merging onto prior user", func(t *testing.T) {
+		t.Parallel()
+		orig := textContent(genai.RoleUser, "prior")
+		in := []*genai.Content{orig, {Role: "", Parts: []*genai.Part{{Text: "audit-tail"}}}}
+		got := appendUserText(in, "btw")
+		if len(got) != 1 || got[0].Role != genai.RoleUser || len(got[0].Parts) != 2 || got[0].Parts[0].Text != "prior" || got[0].Parts[1].Text != "btw" {
+			t.Fatalf("got = %#v, want single merged user content", got)
+		}
+		if len(orig.Parts) != 1 {
+			t.Errorf("input content mutated: len(Parts) = %d, want 1", len(orig.Parts))
+		}
+	})
+
+	t.Run("audit-only history yields single user content", func(t *testing.T) {
+		t.Parallel()
+		in := []*genai.Content{{Role: "", Parts: []*genai.Part{{Text: "audit-only"}}}}
+		got := appendUserText(in, "btw")
+		if len(got) != 1 || got[0].Role != genai.RoleUser || got[0].Parts[0].Text != "btw" {
+			t.Fatalf("got = %#v, want single user content", got)
+		}
+	})
+}
+
+func TestFlattenTrailingToolLoop_CoalescingAndAuditRows(t *testing.T) {
+	t.Parallel()
+
+	t.Run("audit row between parallel responses does not break coalescing or btw merge", func(t *testing.T) {
+		t.Parallel()
+		in := []*genai.Content{
+			textContent(genai.RoleUser, "q"),
+			callContent("a", "b"),
+			respContent("a"),
+			{Role: "", Parts: []*genai.Part{{Text: "audit-mid"}}},
+			respContent("b"),
+			{Role: "", Parts: []*genai.Part{{Text: "audit-tail"}}},
+		}
+		flat := flattenTrailingToolLoop(in)
+		if got := contentRoles(flat); len(got) != 3 || got[0] != genai.RoleUser || got[1] != genai.RoleModel || got[2] != genai.RoleUser {
+			t.Fatalf("flattened roles = %v, want [user model user]", got)
+		}
+		if len(flat[2].Parts) != 2 {
+			t.Fatalf("coalesced user parts = %d, want 2", len(flat[2].Parts))
+		}
+		withBtw := appendUserText(flat, "side q")
+		if got := contentRoles(withBtw); len(got) != 3 || got[2] != genai.RoleUser || len(withBtw[2].Parts) != 3 {
+			t.Fatalf("after appendUserText: roles=%v parts=%d, want [user model user] with 3 parts", got, len(withBtw[2].Parts))
+		}
+	})
+
+	t.Run("coalesces across start boundary when preceding content has same role without mutating input", func(t *testing.T) {
+		t.Parallel()
+		// Reaches here when a prior compaction summary (RoleModel) or a
+		// model text turn stripped of a dangling call precedes an open
+		// tool loop, optionally separated by a role-less audit row.
+		priorModel := textContent(genai.RoleModel, "prior summary")
+		in := []*genai.Content{
+			priorModel,
+			{Role: "", Parts: []*genai.Part{{Text: "audit-before-start"}}},
+			callContent("1"),
+			respContent("1"),
+		}
+		got := flattenTrailingToolLoop(in)
+		if roles := contentRoles(got); len(roles) != 2 || roles[0] != genai.RoleModel || roles[1] != genai.RoleUser {
+			t.Fatalf("roles = %v, want [model user]", roles)
+		}
+		if len(got[0].Parts) != 2 || got[0].Parts[0].Text != "prior summary" || !strings.Contains(got[0].Parts[1].Text, "tool_1") {
+			t.Errorf("merged model parts = %#v, want prior summary + flattened tool_1 call", got[0].Parts)
+		}
+		if len(priorModel.Parts) != 1 {
+			t.Errorf("input priorModel was mutated: len(Parts) = %d, want 1", len(priorModel.Parts))
+		}
+	})
+}
+
+func contentRoles(cs []*genai.Content) []string {
+	roles := make([]string, len(cs))
+	for i, c := range cs {
+		if c != nil {
+			roles[i] = c.Role
+		}
+	}
+	return roles
 }

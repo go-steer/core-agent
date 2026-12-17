@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -169,18 +168,6 @@ type Options struct {
 	// allow pattern via POST /sessions/{id}/perms/allow (#1355).
 	// Default false requires an Admin identity.
 	AllowNonAdminBash bool
-
-	// UI, when non-nil, registers a /ui/* route that serves a SPA
-	// bundle from the supplied filesystem (typically the
-	// internal/webui embedded mast-web release, or a local checkout
-	// via os.DirFS for development).
-	//
-	// The SPA loads same-origin against this listener so the attach
-	// API and the UI share auth boundary and TLS cert — no separate
-	// listener, no CORS allowlist required.
-	//
-	// Nil disables the route entirely (the default).
-	UI fs.FS
 
 	// SessionFactory, when non-nil, enables the POST /sessions
 	// endpoint — operators can create owned sessions on demand
@@ -459,16 +446,6 @@ func NewServer(opts Options) (*Server, error) {
 		// transport token as the only gate (#384).
 		ph := newPeerHandlers(opts.PeerRegistry, opts.MultiSessionEnabled, opts.DefaultCaller.Identity)
 		ph.register(mux)
-	}
-	if opts.UI != nil {
-		// Strip the /ui prefix so the embedded SPA's relative paths
-		// resolve against the asset root rather than /ui/index.html.
-		mux.Handle("/ui/", http.StripPrefix("/ui", uiHandler(opts.UI)))
-		// Redirect /ui (no trailing slash) to /ui/ so the SPA's
-		// relative asset URLs work from either landing path.
-		mux.HandleFunc("/ui", func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, "/ui/", http.StatusMovedPermanently)
-		})
 	}
 	// Routes served ahead of the auth middleware. Both are public by
 	// design and for the same reason: a credential gate on them

@@ -65,7 +65,7 @@ pkg/
   digest/  watchdog/  hooks/  agentenv/  recording/  telemetry/
   evals/            Session-trace extraction; trajectory/invariant evaluators.
   runner/           Headless (one-shot) + REPL drivers.
-internal/           Attach client, core-tui remote adapter, web UI, evals,
+internal/           Attach client, core-tui remote adapter, evals,
                     self-recipe tests, image pins, version, testutil.
 cmd/core-agent/     Reference CLI (in-process TUI by default).
 cmd/core-agent-tui/ Standalone TUI (spawn-and-attach).

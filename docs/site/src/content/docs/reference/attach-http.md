@@ -747,7 +747,6 @@ Authentication uses the peer's transport auth — a bearer token read from `toke
 | `GET` | `/healthz` | **none** (bypasses transport auth) | Readiness probe. **200** `{"ok":true,"checks":{"session_db":"ready"}}` when every subsystem check passes, **503** with the same shape when one does not. Always present. 405 on non-GET/HEAD. See below. |
 | `GET` | `/.well-known/agent-card.json` | **none** (bypasses transport auth) | Public agent-card discovery. Enabled when `AgentCard.Description` + `ExternalURL` are both non-empty in the daemon config. 405 on non-GET/HEAD. |
 | `GET` | `/whoami` | Transport auth (no per-session ACL) | Returns `{"identity":..., "admin":bool, "source":..., "proxy_by":...}` for the current caller. `source ∈ {"bearer","mtls","iap","asserted","anonymous"}` (consumers tolerate unknowns). `proxy_by` populated only when `source="asserted"` (X-Asserted-Caller path). Companion to the SSE `capabilities.caller_id` display hint. Wire shape pinned by the [conformance fixture](https://github.com/go-steer/core-agent/blob/main/pkg/attach/testdata/conformance/rest-whoami-v1.json). |
-| `GET` | `/ui/*` | Transport auth | Optional SPA passthrough — only when `Options.UI` is non-null. `/ui` (no trailing slash) → **301** → `/ui/`. |
 
 ### `GET /healthz` (v2.9.0-dev, [#946](https://github.com/go-steer/core-agent/issues/946))
 
@@ -905,7 +904,6 @@ Consumers MUST tolerate unknown values and MUST NOT crash on missing keys.
 | **200** | OK — the default for GETs and most POSTs with responses. |
 | **201** | Created — `POST /sessions`, `POST /peers`. |
 | **204** | No content — successful DELETEs, `POST /perms/allow` etc. |
-| **301** | Redirect — `/ui` → `/ui/`. |
 | **400** | Bad request — empty required field (message, patterns, ...); unknown `/resume` mode, or `mode=steer` with no text; an `owner` field on `PATCH /acl` or `POST /sessions` that isn't the current owner (`""` included); an omitted `title` on `POST /title` (send `{"title":""}` to clear). |
 | **401** | Unauthenticated — missing / wrong bearer token; bad proxy assertion. |
 | **403** | Forbidden — `--attach-readonly` writes; delete of the bootstrap `"default"` session; cross-origin `Origin` header on a write (CSRF protection). |

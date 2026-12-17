@@ -1,78 +1,80 @@
 ---
-title: Web UI (--ui flag)
+title: Web UI (mast-web)
 ---
 
-The `--ui` flag mounts the [mast-web](https://github.com/go-steer/mast-web) operator UI at `/ui/*` on the attach listener. One binary, one port, one auth boundary — the SPA shares the same TLS cert, bearer token, and CORS origin as the attach API endpoints, eliminating cross-origin configuration entirely. The agent serves the UI; no separate web server required.
+The browser-based operator UI for `core-agent` is [mast-web](https://github.com/go-steer/mast-web), distributed separately from `core-agent` as a distroless container image (`ghcr.io/go-steer/mast-web`) and standalone Go server (`mast-web-server`).
 
-This is one of four ways to deploy mast-web. The others (hosted SPA, container image, self-host tarball) live in [`go-steer/mast-web`](https://github.com/go-steer/mast-web) and don't involve core-agent at all. Pick `--ui` when you want a single binary, an air-gapped deployment, or local-dev iteration.
+`core-agent`'s attach listener is strictly API-only: it does not embed `mast-web` or serve static UI files. The legacy `--ui`, `--ui-dir`, and `attach.Options.UI` surfaces were removed so that the attach listener keeps an exact-path-only public bypass (`/healthz` and `/.well-known/agent-card.json`) while `mast-web-server` handles browser auth, reverse proxying, and server-side credential injection cleanly.
 
-## Quickstart
+## Quickstart with `ghcr.io/go-steer/mast-web`
+
+Start `core-agent` with an authenticated attach listener (in terminal 1):
 
 ```bash
-# Operator workstation or container. With the bash tool registered (the
-# default) a token-less local listener is refused (#1201), so give it one.
-# A plain shell variable is in no process environment, and the process
-# substitution hands it over through a pipe, so nothing is left on disk
-# for the agent's bash to read.
 tok=$(openssl rand -hex 32); echo "attach token: $tok"
-core-agent --attach-listen 127.0.0.1:7777 --attach-token-file <(printf '%s\n' "$tok") --session-db --ui
-
-# Browser
-open http://localhost:7777/ui/
+core-agent --attach-listen 127.0.0.1:7777 --attach-token-file <(printf '%s\n' "$tok") --session-db --no-repl
 ```
 
-Connect the SPA's first-run modal to `http://localhost:7777` with the bearer token the daemon was given (`--attach-token-file` or `--attach-token`). Leave it blank only for a backend started without `bash`, or with `--attach-allow-unauthenticated-local`. Because the SPA loads same-origin against the attach listener, it can also use a relative path: `/attach` as the backend endpoint works.
+Then run `mast-web` in front of it (in terminal 2), passing the printed attach token as `BACKEND_TOKEN` so `mast-web-server` injects `Authorization: Bearer` server-side and the browser never stores the raw daemon token.
 
-## Where the assets come from
-
-Published release archives and container images embed the pinned [mast-web](https://github.com/go-steer/mast-web) release inside the `core-agent` binary via `//go:embed`. Both `.goreleaser.yml` and `.github/workflows/release-images.yml` run `dev/tools/fetch-mast-web` before `go build`, downloading the release tarball and verifying its SHA-256 against the sidecar before extracting into `internal/webui/dist/`. The pin lives in the top-level `.mast-web-version` file:
-
-```
-# .mast-web-version
-version=v0.7.0
-```
-
-Bumping mast-web is a one-line PR + rebuild.
-
-When building from a fresh git checkout (`go build ./cmd/core-agent` or `go install`), `internal/webui/dist/` contains only the `.gitkeep` placeholder because the compiled SPA assets are not tracked in git. Run `./dev/tools/fetch-mast-web` before `go build` to populate `internal/webui/dist/`, or pass `--ui-dir <path>` to serve from a local checkout. If the embedded bundle is empty, `core-agent --ui` refuses to start with a clear error pointing at `dev/tools/fetch-mast-web` and `--ui-dir`.
-
-## `--ui-dir` for local development
-
-When iterating on mast-web against a live agent, point `--ui-dir` at your checkout's `dist/` directory:
+On Linux (loopback via `--network=host`):
 
 ```bash
-# In one terminal, build mast-web continuously
-cd ~/projects/mast-web && make build   # populates dist/
+docker run --rm --network=host \
+  -e BACKEND_URL=http://127.0.0.1:7777 \
+  -e BACKEND_TOKEN="<attach-token>" \
+  ghcr.io/go-steer/mast-web:latest
 
-# In another, run the agent serving from that dist/
-core-agent --attach-listen 127.0.0.1:7777 --attach-token-file <(printf '%s\n' "$tok") --session-db --ui-dir ~/projects/mast-web/dist
+open http://localhost:8080/
 ```
 
-The agent serves whatever's in the directory at request time — no rebuild needed when you tweak `web/app.js`. `--ui-dir` implies `--ui`.
+On Docker Desktop (macOS / Windows), containers reach the host over `host.docker.internal`, and `mast-web-server` rewrites the outbound `Host` header to `host.docker.internal:7777`. Because a loopback-bound `core-agent` listener (`127.0.0.1:7777`) rejects non-loopback `Host` headers with `421 Misdirected Request`, allowlist `host.docker.internal` in `.agents/config.json` first:
 
-## Auth + TLS
+```json
+{
+  "attach": {
+    "allowed_hosts": ["host.docker.internal"]
+  }
+}
+```
 
-The UI route inherits the attach listener's auth boundary:
+Then run the container against `host.docker.internal`:
 
-- `--attach-token=ENV_VAR` — bearer token required for both `/ui/*` and the attach API
-- `--attach-tls-cert` + `--attach-tls-key` — TLS for the listener (UI served over HTTPS)
-- `--attach-client-ca` — mTLS for client certs
+```bash
+docker run --rm -p 8080:8080 \
+  -e BACKEND_URL=http://host.docker.internal:7777 \
+  -e BACKEND_TOKEN="<attach-token>" \
+  ghcr.io/go-steer/mast-web:latest
 
-The SPA reaches the attach API via same-origin relative paths, so the browser sends the bearer token (set in the first-run modal) on both UI asset loads and API calls. No CORS configuration required.
+open http://localhost:8080/
+```
 
-## When NOT to use `--ui`
+## Production auth and deployment modes
 
-- **Multi-tenant deployments** where the operator UI should be authenticated separately from the agent API. Use the [container image](https://github.com/go-steer/mast-web/pkgs/container/mast-web) deployment instead — it terminates auth in front of the agent and lets you front the UI with IAP / OIDC / SSO independently.
-- **Hosted-SPA tryout** ("just let me see what this looks like"). Visit the published mast-web site and point at your backend; no agent rebuild required. *(Coming soon at `go-steer.github.io/mast-web/app/`.)*
-- **Custom-branded UI**. Self-host the mast-web tarball with your modifications; the agent doesn't need to know.
+`mast-web-server` acts as a backend-for-frontend (BFF) in front of one or more `core-agent` attach listeners:
 
-## Why same-listener (not a second `--ui-listen`)
+- **Static bearer token (`BACKEND_TOKEN`)** — `mast-web-server` attaches `Authorization: Bearer <token>` on proxied requests to `BACKEND_URL` so credentials stay off the browser.
+- **Google OAuth / ID tokens (`google-oauth`, `google-id-token`)** — mint or forward Google credentials to Cloud Run / GKE attach endpoints without exposing tokens to client JavaScript.
+- **Edge identity / IAP (`AUTH_MODE`, `X-Asserted-Caller`)** — terminate IAP or OIDC at the load balancer in front of `mast-web`, verify the caller, and forward `X-Asserted-Caller` to `core-agent` with `attach.multi_session.enabled: true` and `mast-web`'s backend identity listed in `attach.multi_session.proxy_identities` (set `proxy_unprovisioned: true` when end-user identities are not pre-provisioned in `users.json`; `asserted_caller_header` defaults to `X-Asserted-Caller` and only needs setting to override the header name).
 
-A separate port for the UI is occasionally useful — different auth, different LB routing — but the default trade-offs favor a shared listener:
+See the [`go-steer/mast-web` documentation](https://github.com/go-steer/mast-web) for full container, Kubernetes, and Cloud Run configuration.
 
-- **One port to expose.** K8s service / Cloud Run / firewall rule simplification.
-- **Same-origin automatically.** SPA fetches via relative paths; no CORS allowlist on the API.
-- **Single auth boundary.** Can't accidentally leave the UI unauthenticated while gating the API.
-- **One TLS cert.** No second listener to manage.
+## Local development (`mast-web-server` / `make dev`)
 
-If you need a separate listener, run the [mast-web container image](https://github.com/go-steer/mast-web/pkgs/container/mast-web) on its own port with `BACKEND_URL` pointed at the agent — same effect, cleaner separation.
+When iterating on `mast-web` against a local `core-agent` daemon, run `mast-web`'s dev server directly against your attach listener (using the token printed when starting `core-agent`):
+
+```bash
+cd ~/projects/mast-web
+BACKEND_URL=http://127.0.0.1:7777 BACKEND_TOKEN="<attach-token>" make dev
+```
+
+Or build and run the standalone Go server (`mast-web-server`) with the same `BACKEND_URL` and `BACKEND_TOKEN` environment variables.
+
+## Backend endpoint paths: `/` vs `/attach`
+
+- **Direct `core-agent` attach listener:** serves all attach API routes directly at `/` (`/sessions`, `/capabilities`, `/whoami`, `/healthz`). When connecting a client directly to `core-agent` (such as `core-agent-tui` or `curl`), use the listener root (for example `http://127.0.0.1:7777`).
+- **Through `mast-web-server`:** `mast-web-server` reverse-proxies the backend under its `API_PREFIX` (default `/attach`), so the browser SPA talks to `/attach/...` same-origin while `mast-web-server` forwards to `BACKEND_URL/...`.
+
+## Removed flags (`--ui`, `--ui-dir`)
+
+Older `core-agent` builds offered `--ui` (embedded `mast-web` bundle) and `--ui-dir` (local static directory on `/ui/*`). Both flags and the `pkg/attach.Options.UI` / `pkg/compose.AttachOptions.UI` / `UIDir` fields have been removed. Migrate by running `ghcr.io/go-steer/mast-web` or `mast-web-server` with `BACKEND_URL` pointed at `core-agent`'s attach listener.

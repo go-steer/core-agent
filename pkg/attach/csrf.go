@@ -174,12 +174,12 @@ func isJSONContentType(ct string) bool {
 
 // originAllowed reports whether a browser-supplied Origin header value
 // may drive state-changing endpoints: loopback origins (the operator's
-// own machine, e.g. the /ui SPA on another local port) and self
-// origins (scheme://host matching the listener as seen in the
-// request's Host header — same-origin fetches from the /ui SPA carry
-// this). Everything else — including the literal "null" origin of
-// sandboxed iframes and file:// pages, and unparseable values — is
-// rejected.
+// own machine, e.g. a local web UI such as mast-web on another loopback
+// port) and self origins (scheme://host matching the listener as seen
+// in the request's Host header — e.g. same-origin fetches through a
+// reverse proxy that preserves Host). Everything else — including the
+// literal "null" origin of sandboxed iframes and file:// pages, and
+// unparseable values — is rejected.
 func originAllowed(origin, requestHost string) bool {
 	return originAllowedWithHosts(origin, requestHost, false, nil)
 }

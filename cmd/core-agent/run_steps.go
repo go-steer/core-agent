@@ -18,7 +18,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -35,7 +34,6 @@ import (
 	adktool "google.golang.org/adk/v2/tool"
 
 	"github.com/go-steer/core-agent/v3/internal/approvalnotify"
-	"github.com/go-steer/core-agent/v3/internal/webui"
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/agent/background"
 	"github.com/go-steer/core-agent/v3/pkg/agentenv"
@@ -1765,10 +1763,6 @@ func (s *runState) bindAndServeAttachServer(attachReg *attach.SessionRegistry, a
 		return runner.ExitConfigError
 	}
 	sessionFactory, sessionResumer, a2aOptions := s.wireMultiSessionFactory(attachReg, aclStore, approvalNotifier, token)
-	uiAssets, code := resolveAttachUIAssets(s.opts.attach)
-	if code != runner.ExitOK {
-		return code
-	}
 	sessionIdleTimeout, costLimit, attachShutdownTimeout, tuneErr := resolveAttachServerTuning(s.cfg)
 	if tuneErr != nil {
 		fmt.Fprintf(os.Stderr, "core-agent: %v\n", tuneErr)
@@ -1800,7 +1794,6 @@ func (s *runState) bindAndServeAttachServer(attachReg *attach.SessionRegistry, a
 		AllowNonAdminYolo:   s.cfg.Attach.MultiSession.AllowNonAdminYolo,
 		AllowNonAdminBash:   s.cfg.Attach.MultiSession.AllowNonAdminBash,
 		ProxyHeader:         s.cfg.Attach.MultiSession.AssertedCallerHeader,
-		UI:                  uiAssets,
 		SessionFactory:      sessionFactory,
 		Resumer:             sessionResumer,
 		SessionIdleTimeout:  sessionIdleTimeout,
@@ -1904,29 +1897,6 @@ func (s *runState) wireMultiSessionFactory(attachReg *attach.SessionRegistry, ac
 		sessionResumer = compose.BuildSessionResumer(factoryDeps)
 	}
 	return sessionFactory, sessionResumer, a2aOptions
-}
-
-func resolveAttachUIAssets(attachCfg attachOpts) (fs.FS, int) {
-	if attachCfg.UIDir != "" {
-		fmt.Fprintf(os.Stderr, "core-agent: --ui-dir: serving %s at /ui/\n", attachCfg.UIDir)
-		return os.DirFS(attachCfg.UIDir), runner.ExitOK
-	}
-	if attachCfg.UI {
-		if !webui.HasAssets() {
-			fmt.Fprintln(os.Stderr, "core-agent: --ui requested but the embedded mast-web bundle is empty.")
-			fmt.Fprintln(os.Stderr, "  Run `dev/tools/fetch-mast-web` before `go build` to populate internal/webui/dist/,")
-			fmt.Fprintln(os.Stderr, "  or pass --ui-dir <path> to serve from a local mast-web checkout instead.")
-			return nil, runner.ExitConfigError
-		}
-		f, ferr := webui.FS()
-		if ferr != nil {
-			fmt.Fprintf(os.Stderr, "core-agent: --ui: %v\n", ferr)
-			return nil, runner.ExitConfigError
-		}
-		fmt.Fprintln(os.Stderr, "core-agent: --ui: serving embedded mast-web bundle at /ui/")
-		return f, runner.ExitOK
-	}
-	return nil, runner.ExitOK
 }
 
 // executeDriver runs the selected terminal/headless/daemon driver after all

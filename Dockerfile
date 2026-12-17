@@ -120,10 +120,6 @@ RUN set -eu; \
       mkdir -p /out/THIRD_PARTY_LICENSES/github.com/cyphar/filepath-securejoin; \
       cp "${sj_dir}/LICENSE.BSD" /out/THIRD_PARTY_LICENSES/github.com/cyphar/filepath-securejoin/LICENSE.BSD; \
     fi; \
-    if [ "${VARIANT}" = "core-agent" ] && [ -f internal/webui/dist/vendor/THIRD_PARTY_LICENSES.txt ]; then \
-      mkdir -p /out/THIRD_PARTY_LICENSES/mast-web; \
-      cp internal/webui/dist/vendor/THIRD_PARTY_LICENSES.txt /out/THIRD_PARTY_LICENSES/mast-web/THIRD_PARTY_LICENSES.txt; \
-    fi; \
     cp /src/LICENSE /out/LICENSE; \
     chmod 0644 /out/LICENSE; \
     chmod -R a+rX /out/THIRD_PARTY_LICENSES

@@ -46,14 +46,6 @@ type AttachOptions struct {
 	RegisterTo       string
 	RegisterName     string
 	RegisterEndpoint string
-	// UI enables the /ui/* route on the attach listener serving the
-	// mast-web operator UI. Uses the embedded bundle from
-	// internal/webui (populated by dev/tools/fetch-mast-web at build
-	// time) unless UIDir overrides with a local directory. CLI-only
-	// in the bundled binary — the config file's attach block has no
-	// counterpart, so BuildAttachOptions leaves both zero.
-	UI    bool
-	UIDir string
 	// AllowUnauthenticatedLocal accepts a loopback or Unix-socket
 	// listener with no authentication even though the agent has a
 	// shell (#1201). CLI-only, deliberately: it is a per-invocation

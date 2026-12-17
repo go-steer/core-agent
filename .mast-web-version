@@ -1,5 +1,0 @@
-# Pinned release tag of github.com/go-steer/mast-web that dev/tools/fetch-mast-web
-# downloads into internal/webui/dist/ before `go build` (run automatically by
-# .goreleaser.yml and .github/workflows/release-images.yml). Bumping mast-web is a
-# one-line PR + CI rebuild.
-version=v0.7.0

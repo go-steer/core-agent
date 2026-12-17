@@ -63,9 +63,13 @@ import (
 // won't drive a turn must not make auto-continue stand down waiting
 // for one).
 type inboxMessage struct {
-	id      string
-	text    string
-	caller  auth.Caller
+	id     string
+	text   string
+	caller auth.Caller
+	// proxyBy is the transport identity that asserted caller via the
+	// proxy path (auth.ProxyByFromContext, #860), or "" when the inject
+	// did not arrive through a proxy.
+	proxyBy string
 	spanCtx trace.SpanContext
 	quiet   bool
 	// taskCaller is the identity the attach server verified from the
@@ -268,13 +272,18 @@ func truncateForLog(msg string) string {
 // from a k8s-event bundle, and the corroboration branch below is very
 // persuasive when everything looks like a signal. A shorter senders
 // slice (or nil) is legal: missing entries render unlabelled.
-func prependInboxMessages(prompt string, messages, senders []string, bundleIsTheTurn bool) string {
+//
+// proxies parallels messages: proxies[i] is the transport identity
+// that asserted senders[i] via the proxy path (auth.ProxyByFromContext,
+// #860), or "" when the inject was direct. A shorter proxies slice (or
+// nil) is legal: missing entries render without a "(via ...)" clause.
+func prependInboxMessages(prompt string, messages, senders, proxies []string, bundleIsTheTurn bool) string {
 	if len(messages) == 0 {
 		return prompt
 	}
-	block := formatInboxForPrompt(messages, senders)
+	block := formatInboxForPrompt(messages, senders, proxies)
 	if bundleIsTheTurn {
-		block = formatInboxBundle("[Inbox]", messages, senders)
+		block = formatInboxBundle("[Inbox]", messages, senders, proxies)
 	}
 	if strings.TrimSpace(prompt) == "" {
 		// Nothing below, so no separator: a trailing "---" with empty
@@ -286,7 +295,7 @@ func prependInboxMessages(prompt string, messages, senders []string, bundleIsThe
 
 // formatInboxForPrompt renders one message per line under an
 // "[Inbox]" header. Stable + greppable.
-func formatInboxForPrompt(messages, senders []string) string {
+func formatInboxForPrompt(messages, senders, proxies []string) string {
 	var b strings.Builder
 	b.WriteString("[Inbox]\n")
 	for i, m := range messages {
@@ -294,23 +303,26 @@ func formatInboxForPrompt(messages, senders []string) string {
 			b.WriteByte('\n')
 		}
 		b.WriteString("- ")
-		b.WriteString(senderPrefix(senders, i))
+		b.WriteString(senderPrefix(senders, proxies, i))
 		b.WriteString(m)
 	}
 	return b.String()
 }
 
 // senderPrefix renders the "from <identity>: " label for bullet i, or
-// "" when the identity is unknown. Unknown covers the legacy Inject
-// path, the CLI, and any out-of-band caller — those stay exactly as
-// they rendered before, so single-user deployments see no change.
+// "from <identity> (via <proxy>): " when proxies[i] is non-empty and
+// differs from senders[i] (#860). Returns "" when the identity is
+// unknown (even if proxies[i] is set, since there is no asserted
+// identity to attribute the bullet to). Unknown covers the legacy
+// Inject path, the CLI, and any out-of-band caller — those stay exactly
+// as they rendered before, so single-user deployments see no change.
 //
-// The identity is echoed verbatim rather than classified into
-// human/machine. core-agent has no reliable way to make that call:
-// admin_identities and proxy_identities are authorization config, not
-// a statement about who is typing, and a deployment is free to run a
-// bot as an admin or a person through a proxy. The raw identity is
-// something we actually know, and "sa:lookout-watch" vs
+// The identity (and proxy, when present) is echoed verbatim rather than
+// classified into human/machine. core-agent has no reliable way to make
+// that call: admin_identities and proxy_identities are authorization
+// config, not a statement about who is typing, and a deployment is free
+// to run a bot as an admin or a person through a proxy. The raw
+// identity is something we actually know, and "sa:lookout-watch" vs
 // "platform-oncall@example.com" is a distinction the model can read
 // without us guessing on its behalf.
 //
@@ -322,9 +334,12 @@ func formatInboxForPrompt(messages, senders []string) string {
 // its own bracketed framing. The identity exists so the pause gate and
 // the #624 stand-down can recognise the note; it was never a claim
 // about who sent it.
-func senderPrefix(senders []string, i int) string {
-	if i >= len(senders) || senders[i] == "" || senders[i] == AutoContinueOriginator {
+func senderPrefix(senders, proxies []string, i int) string {
+	if i < 0 || i >= len(senders) || senders[i] == "" || senders[i] == AutoContinueOriginator {
 		return ""
+	}
+	if i < len(proxies) && proxies[i] != "" && proxies[i] != senders[i] {
+		return "from " + senders[i] + " (via " + proxies[i] + "): "
 	}
 	return "from " + senders[i] + ": "
 }
@@ -380,7 +395,7 @@ const inboxHandlingGuidance = "How to handle the bundle:\n" +
 // differs by surface: "[Inbox]" is the stable, greppable, documented
 // name of the daemon block, while the TUI's auto-continue turn says
 // where its notes came from.
-func formatInboxBundle(header string, messages, senders []string) string {
+func formatInboxBundle(header string, messages, senders, proxies []string) string {
 	if len(messages) == 0 {
 		return ""
 	}
@@ -389,7 +404,7 @@ func formatInboxBundle(header string, messages, senders []string) string {
 	b.WriteByte('\n')
 	for i, m := range messages {
 		b.WriteString("- ")
-		b.WriteString(senderPrefix(senders, i))
+		b.WriteString(senderPrefix(senders, proxies, i))
 		b.WriteString(m)
 		b.WriteByte('\n')
 	}
@@ -419,7 +434,7 @@ func formatInboxBundle(header string, messages, senders []string) string {
 // the operator's, so a per-bullet identity would be redundant on the one
 // surface where provenance was never ambiguous.
 func FormatAutoContinueInbox(messages []string) string {
-	return formatInboxBundle("[Operator notes queued while you were working]", messages, nil)
+	return formatInboxBundle("[Operator notes queued while you were working]", messages, nil, nil)
 }
 
 // FormatInterruptSteer frames the instruction an operator typed in
@@ -528,15 +543,18 @@ func (a *Agent) InjectAs(message string, caller auth.Caller) error {
 // it. Everything else is identical — same queue, same prompt_id, same
 // SSE events, same last-caller-wins originator rule.
 //
-// ctx is read for two values and nothing else: the active span
-// context, and wire.DirectCaller — whether the attach server
-// verified the caller from the request's own credential, which decides
-// whether the message can be the auto-mode approver's task (#1175).
-// The originator identity is still the caller argument, passed
-// explicitly. ctx is not stored and not used for cancellation: an
-// inbox message outlives the request that queued it by design, so
-// keeping the request's context alive on the queue would be a
-// lifetime bug.
+// ctx is read for four values and nothing else: the active span
+// context, auth.ProxyByFromContext (the transport identity that
+// asserted caller via the proxy path, rendered as "(via <proxy>)" in
+// the inbox bullet, #860), wire.DirectCaller (whether the attach server
+// verified caller from the request's own credential, which decides
+// whether the message can be the auto-mode approver's task, #1175), and
+// wire.InjectTask (the operator-written prefix of message when the
+// client appended extra text, #1230). The originator identity is still
+// the caller argument, passed explicitly. ctx is not stored and not
+// used for cancellation: an inbox message outlives the request that
+// queued it by design, so keeping the request's context alive on the
+// queue would be a lifetime bug.
 //
 // Why a link and not a parent: the injecting request returns as soon
 // as the message is queued, so its span has already ended by the time
@@ -685,10 +703,10 @@ type injectMode struct {
 // inbox assigned, which the *WithID entry points hand back to callers
 // that need to key state on the turn this message will land in (#840).
 //
-// ctx supplies the trace context stamped on the queued message.
-// Reading it is a plain context-value lookup that returns a value
-// type, so the capture allocates nothing and costs nothing extra when
-// tracing is off (the returned SpanContext is simply invalid).
+// ctx supplies the trace context, proxy identity (#860), and
+// verified-caller metadata stamped on the queued message. Reading them
+// is plain context-value lookups, so capture costs nothing extra when
+// none are present.
 func (a *Agent) injectAs(ctx context.Context, message string, caller auth.Caller, mode injectMode) (string, error) {
 	if a == nil {
 		return "", errors.New("agent: nil receiver")
@@ -704,9 +722,11 @@ func (a *Agent) injectAs(ctx context.Context, message string, caller auth.Caller
 	if t, ok := wire.InjectTask(ctx); ok {
 		taskText = t
 	}
+	proxyBy, _ := auth.ProxyByFromContext(ctx)
 	id, err := a.inbox.enqueue(inboxMessage{
 		text:       message,
 		caller:     caller,
+		proxyBy:    proxyBy,
 		spanCtx:    trace.SpanContextFromContext(ctx),
 		quiet:      !mode.wake,
 		taskCaller: wire.DirectCaller(ctx),
@@ -816,6 +836,10 @@ type inboxDrain struct {
 	// batch can mix an operator's question with a watcher's signal and
 	// the whole point is to stop those rendering identically.
 	senders []string
+	// proxies parallels texts: the transport identity that asserted
+	// senders[i] via the proxy path (auth.ProxyByFromContext, #860),
+	// or "" when the message was not proxied.
+	proxies []string
 	// taskCallers parallels texts: each message's directly verified
 	// caller (inboxMessage.taskCaller), for the approver's task.
 	taskCallers []string
@@ -886,6 +910,7 @@ func (a *Agent) drainInboxFull() inboxDrain {
 	d := inboxDrain{
 		texts:       make([]string, len(msgs)),
 		senders:     make([]string, len(msgs)),
+		proxies:     make([]string, len(msgs)),
 		taskCallers: make([]string, len(msgs)),
 		taskTexts:   make([]string, len(msgs)),
 	}
@@ -898,6 +923,7 @@ func (a *Agent) drainInboxFull() inboxDrain {
 		})
 		d.texts[i] = m.text
 		d.senders[i] = m.caller.Identity
+		d.proxies[i] = m.proxyBy
 		d.taskCallers[i] = m.taskCaller
 		d.taskTexts[i] = m.taskText
 		switch {

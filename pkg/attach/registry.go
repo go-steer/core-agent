@@ -124,10 +124,11 @@ type Registrant interface {
 
 // ContextInjector is the optional capability a registrant implements
 // when it can carry the injecting request's context — its
-// OpenTelemetry span context, and the DirectCaller verdict the
-// auto-mode approver's task depends on (#1175) — onto the queued inbox
-// message. A registrant without it gets neither, so its injects are
-// never the approver's task.
+// OpenTelemetry span context, auth.ProxyByFromContext (#860), and the
+// DirectCaller verdict the auto-mode approver's task depends on
+// (#1175) — onto the queued inbox message. A registrant without it
+// gets none of them, so its injects carry no trace link, no "(via
+// ...)" proxy label, and are never the approver's task.
 //
 // The write handlers (POST /inject, POST /wake with a prompt) prefer
 // it over Registrant.InjectAs so that the turn which eventually drains
@@ -138,9 +139,10 @@ type Registrant interface {
 //
 // Optional rather than a method on Registrant on purpose. Registrant
 // is exported API; widening it would break every out-of-tree
-// implementation for a telemetry improvement. Registrants that don't
-// implement it fall back to InjectAs and simply produce no link —
-// exactly the pre-existing behavior.
+// implementation. Registrants that don't implement it fall back to
+// InjectAs and lose the request-context values above (no trace link,
+// no "(via ...)" proxy label, and never the auto-mode approver's task)
+// — preserving pre-existing compatibility.
 type ContextInjector interface {
 	InjectAsContext(ctx context.Context, message string, caller auth.Caller) error
 }

@@ -70,9 +70,9 @@ type turnPrep struct {
 	// session gets named after, and what decides the inbox framing.
 	rawPrompt string
 
-	// drained is this turn's inbox batch — texts, per-message senders,
-	// the turn originator and the OTel span links. Produced by the
-	// drain-inbox step and read by three later ones.
+	// drained is this turn's inbox batch — texts, per-message senders and
+	// proxy identities, the turn originator and the OTel span links.
+	// Produced by the drain-inbox step and read by three later ones.
 	drained inboxDrain
 
 	// hasContent is true when RunContent supplied a pre-built *genai.Content
@@ -325,7 +325,7 @@ var preTurnSteps = []preTurnStep{
 				return nil
 			}
 			tp.prompt = prependInboxMessages(tp.prompt, tp.drained.texts, tp.drained.senders,
-				strings.TrimSpace(tp.rawPrompt) == "")
+				tp.drained.proxies, strings.TrimSpace(tp.rawPrompt) == "")
 			return nil
 		},
 	},

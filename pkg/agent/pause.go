@@ -168,7 +168,8 @@ func (a *Agent) ResumeWithMode(mode string) bool {
 // still gets their instruction delivered.
 //
 // ResumeWith takes no context, so a resume-steer message carries no
-// trace context and contributes no link to the turn it shapes (unlike
+// trace context, no auth.ProxyByFromContext ("(via <proxy>)" inbox
+// label, #860), and no wire.DirectCaller verdict (unlike
 // InjectAsContext). Deliberate for now: changing this exported
 // signature would break every caller, and the resume path is not the
 // one the cross-process watcher→daemon story runs through.

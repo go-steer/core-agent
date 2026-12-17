@@ -56,7 +56,7 @@ func TestPrependInboxMessages_LabelsTheSender(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := prependInboxMessages("", msgs, senders, tc.bundleIsTheTurn)
+			got := prependInboxMessages("", msgs, senders, nil, tc.bundleIsTheTurn)
 			if !strings.Contains(got, "- from platform-oncall@example.com: who are you?") {
 				t.Errorf("the operator's question is unattributed:\n%s", got)
 			}
@@ -92,7 +92,7 @@ func TestPrependInboxMessages_UnknownSendersRenderUnchanged(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := prependInboxMessages("what's next?", msgs, tc.senders, false); got != want {
+			if got := prependInboxMessages("what's next?", msgs, tc.senders, nil, false); got != want {
 				t.Errorf("unattributed messages changed shape:\n got:  %q\n want: %q", got, want)
 			}
 		})
@@ -105,7 +105,7 @@ func TestPrependInboxMessages_UnknownSendersRenderUnchanged(t *testing.T) {
 func TestPrependInboxMessages_PartialSendersLabelOnlyWhatIsKnown(t *testing.T) {
 	t.Parallel()
 
-	got := prependInboxMessages("", []string{"first", "second"}, []string{"", "sa:lookout-watch"}, true)
+	got := prependInboxMessages("", []string{"first", "second"}, []string{"", "sa:lookout-watch"}, nil, true)
 	if !strings.Contains(got, "- first\n") {
 		t.Errorf("the unidentified message picked up a label:\n%s", got)
 	}
@@ -194,7 +194,7 @@ func TestPrependInboxMessages_AutoContinueIsNotASender(t *testing.T) {
 
 	note := "[system note] The previous turn was interrupted."
 	got := prependInboxMessages("", []string{note, "and roll it back"},
-		[]string{AutoContinueOriginator, "platform-oncall@example.com"}, true)
+		[]string{AutoContinueOriginator, "platform-oncall@example.com"}, nil, true)
 
 	if strings.Contains(got, AutoContinueOriginator) {
 		t.Errorf("auto-continue's bookkeeping identity leaked into the model's prompt:\n%s", got)
@@ -224,5 +224,189 @@ func TestFormatAutoContinueInbox_StaysUnlabelled(t *testing.T) {
 	}
 	if !strings.Contains(got, "- stop\n") || !strings.Contains(got, "- actually, carry on\n") {
 		t.Errorf("auto-continue bullets changed shape:\n%s", got)
+	}
+}
+
+// TestPrependInboxMessages_LabelsProxy: #860 — when an inject arrived
+// through a proxy asserting another caller's identity, the bullet must
+// include "(via <proxy>)" so a watcher asserting an operator's identity
+// does not render identically to the operator typing directly. When the
+// proxy is empty or equals the sender identity, the label stays
+// unchanged.
+func TestPrependInboxMessages_LabelsProxy(t *testing.T) {
+	t.Parallel()
+
+	msgs := []string{
+		`{"kind":"family.member","family":"CrashLoopBackOff"}`,
+		"can you write hello world in Go?",
+		"self-asserted heartbeat",
+	}
+	senders := []string{
+		"platform-oncall@example.com",
+		"platform-oncall@example.com",
+		"sa:lookout-watch",
+	}
+	proxies := []string{
+		"sa:lookout-watch",
+		"",
+		"sa:lookout-watch",
+	}
+
+	for _, tc := range []struct {
+		name            string
+		bundleIsTheTurn bool
+	}{
+		{"bundle framing", true},
+		{"bare list framing", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := prependInboxMessages("", msgs, senders, proxies, tc.bundleIsTheTurn)
+			if !strings.Contains(got, `- from platform-oncall@example.com (via sa:lookout-watch): {"kind":"family.member"`) {
+				t.Errorf("proxied watcher payload lost its transport identity:\n%s", got)
+			}
+			if !strings.Contains(got, "- from platform-oncall@example.com: can you write hello world in Go?") {
+				t.Errorf("direct operator question changed shape or picked up a via clause:\n%s", got)
+			}
+			if !strings.Contains(got, "- from sa:lookout-watch: self-asserted heartbeat") {
+				t.Errorf("proxy==sender should render without a redundant via clause:\n%s", got)
+			}
+			if strings.Contains(got, "(via sa:lookout-watch): self-asserted heartbeat") {
+				t.Errorf("proxy==sender must not render a redundant via clause:\n%s", got)
+			}
+		})
+	}
+}
+
+// TestPrependInboxMessages_ProxyEdgeCases pins boundary inputs for
+// proxies: a shorter proxies slice is legal, an empty sender with a
+// non-empty proxy stays unlabelled (never malformed "from  (via ...):"),
+// and AutoContinueOriginator stays unlabelled even if a proxy is passed.
+func TestPrependInboxMessages_ProxyEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("short proxies slice", func(t *testing.T) {
+		t.Parallel()
+		got := prependInboxMessages("",
+			[]string{"first", "second"},
+			[]string{"alice@example.com", "bob@example.com"},
+			[]string{"sa:relay"},
+			true,
+		)
+		if !strings.Contains(got, "- from alice@example.com (via sa:relay): first\n") {
+			t.Errorf("first bullet missing proxy label:\n%s", got)
+		}
+		if !strings.Contains(got, "- from bob@example.com: second\n") {
+			t.Errorf("second bullet beyond len(proxies) changed shape:\n%s", got)
+		}
+	})
+
+	t.Run("empty sender with proxy stays unlabelled", func(t *testing.T) {
+		t.Parallel()
+		got := prependInboxMessages("", []string{"orphan"}, []string{""}, []string{"sa:relay"}, false)
+		want := "[Inbox]\n- orphan"
+		if got != want {
+			t.Errorf("empty sender with proxy:\n got:  %q\n want: %q", got, want)
+		}
+	})
+
+	t.Run("auto-continue with proxy stays unlabelled", func(t *testing.T) {
+		t.Parallel()
+		note := "[system note] The previous turn was interrupted."
+		got := prependInboxMessages("", []string{note}, []string{AutoContinueOriginator}, []string{"sa:relay"}, false)
+		want := "[Inbox]\n- " + note
+		if got != want {
+			t.Errorf("auto-continue with proxy:\n got:  %q\n want: %q", got, want)
+		}
+	})
+
+	t.Run("negative index is safe", func(t *testing.T) {
+		t.Parallel()
+		if got := senderPrefix([]string{"alice@example.com"}, []string{"sa:relay"}, -1); got != "" {
+			t.Errorf("senderPrefix with negative index = %q, want empty", got)
+		}
+	})
+}
+
+// TestRun_ProxiedWatcherAndDirectOperatorAreDistinguishable reproduces
+// #860 end to end across Agent.InjectAsContextWithID,
+// Agent.QueueAsContextWithID, and Agent.Run on both the wake-driven
+// bundle path and the operator-prompted bare-list path.
+func TestRun_ProxiedWatcherAndDirectOperatorAreDistinguishable(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		prompt string
+	}{
+		{"wake-driven bundle turn", ""},
+		{"operator-prompted bare list turn", "what should we check first?"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := newDeferredTestAgent(t)
+
+			proxiedCtx := auth.WithProxyBy(context.Background(), "sa:lookout-watch")
+			if _, err := a.InjectAsContextWithID(
+				proxiedCtx,
+				`{"kind":"family.member","family":"CrashLoopBackOff"}`,
+				auth.Caller{Identity: "platform-oncall@example.com"},
+			); err != nil {
+				t.Fatalf("InjectAsContextWithID (proxied): %v", err)
+			}
+			if _, err := a.QueueAsContextWithID(
+				proxiedCtx,
+				`{"kind":"family.member","family":"OOMKilled"}`,
+				auth.Caller{Identity: "platform-oncall@example.com"},
+			); err != nil {
+				t.Fatalf("QueueAsContextWithID (proxied): %v", err)
+			}
+			if _, err := a.InjectAsContextWithID(
+				context.Background(),
+				"can you write hello world in Go?",
+				auth.Caller{Identity: "platform-oncall@example.com"},
+			); err != nil {
+				t.Fatalf("InjectAsContextWithID (direct): %v", err)
+			}
+			selfProxyCtx := auth.WithProxyBy(context.Background(), "sa:self")
+			if err := a.InjectAsContext(
+				selfProxyCtx,
+				"self-asserted ping",
+				auth.Caller{Identity: "sa:self"},
+			); err != nil {
+				t.Fatalf("InjectAsContext (self-proxy): %v", err)
+			}
+
+			var saw string
+			for ev, err := range a.Run(context.Background(), tc.prompt) {
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				if ev == nil || ev.Content == nil || ev.Partial {
+					continue
+				}
+				for _, p := range ev.Content.Parts {
+					if p != nil {
+						saw += p.Text
+					}
+				}
+			}
+
+			if !strings.Contains(saw, `- from platform-oncall@example.com (via sa:lookout-watch): {"kind":"family.member","family":"CrashLoopBackOff"}`) {
+				t.Errorf("waking proxied watcher payload missing (via ...) label; got %q", saw)
+			}
+			if !strings.Contains(saw, `- from platform-oncall@example.com (via sa:lookout-watch): {"kind":"family.member","family":"OOMKilled"}`) {
+				t.Errorf("deferred proxied watcher payload missing (via ...) label; got %q", saw)
+			}
+			if !strings.Contains(saw, "- from platform-oncall@example.com: can you write hello world in Go?") {
+				t.Errorf("direct operator question did not render without via clause; got %q", saw)
+			}
+			if !strings.Contains(saw, "- from sa:self: self-asserted ping") {
+				t.Errorf("self-proxied message should render without redundant via clause; got %q", saw)
+			}
+			if strings.Contains(saw, "(via sa:self)") {
+				t.Errorf("self-proxied message rendered redundant via clause; got %q", saw)
+			}
+		})
 	}
 }

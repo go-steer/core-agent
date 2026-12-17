@@ -84,7 +84,8 @@ with the old fixture kept frozen.
 | `rest-perms-respond-v1.json` | `POST /sessions/{app}/{sid}/perms/respond` → 200 body, attributed variant (populates the `omitempty` `approver`; protocol 1.10.0, #830) | v1 |
 | `rest-session-title-v1.json` | `POST /sessions/{app}/{sid}/title` → 200 body, persisted variant (protocol 1.10.0, #808) | v1 |
 | `rest-inject-v1.json` | `POST /sessions/{app}/{sid}/inject` → 200 body, deferred variant (pins `woke: false`; protocol 1.10.0, #698) | v1 |
-| `rest-status-v1.json` | `GET /sessions/{app}/{sid}/status` → 200 body, parked-mid-turn variant (protocol 1.12.0, #896) | v1 |
+| `rest-status-v1.json` | `GET /sessions/{app}/{sid}/status` → 200 body, parked-mid-turn variant (protocol 1.12.0, #896). Frozen: no longer emitted, still decoded (`TestConformance_RESTStatusV1_StillDecodes`) | v1 |
+| `rest-status-v2.json` | `GET /sessions/{app}/{sid}/status` → 200 body, parked-mid-turn variant with zero `next_wake_at` omitted via `omitzero` (protocol 1.22.0, #939) | v2 |
 | `rest-stop-agent-v1.json` | `POST /sessions/{app}/{sid}/agents/{name}/stop` → 200 body, already-finished variant (pins `stopped: false`; protocol 1.12.0, #897) | v1 |
 
 Pinned by `rest_conformance_test.go`; add new REST fixtures there
@@ -115,11 +116,14 @@ executing, including while the session is parked. The fixture pins the
 combination that only exists because they are separate — parked, with
 the interrupted turn still running.
 
-That fixture also shows `next_wake_at` present as `0001-01-01T00:00:00Z`
-on a session that is not deferred. `encoding/json`'s `omitempty` does
-not apply to a struct, so both `time.Time` fields on this endpoint are
-always on the wire regardless of their tags. Read them for the zero
-value; do not treat presence as meaning the field applies.
+The frozen v1 fixture carries `next_wake_at` as `0001-01-01T00:00:00Z`
+on a session that is not deferred, because `encoding/json`'s `omitempty`
+does not apply to a struct — every daemon before protocol 1.22.0 emitted
+both `time.Time` fields unconditionally. As of protocol 1.22.0 (#939),
+`rest-status-v2.json` pins the `omitzero` shape: `next_wake_at` is
+present only when `state` is `deferred`, and `paused_since` only when
+`state` is `paused`. Clients talking to mixed-vintage daemons must still
+accept both absence and the zero value `0001-01-01T00:00:00Z`.
 
 `stopped` on the stop-agent fixture is a claim about the *call*, not
 about the subagent: false means it had already reached a terminal

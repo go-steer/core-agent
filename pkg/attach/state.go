@@ -79,7 +79,7 @@ const (
 type StatusInfo struct {
 	State       string    `json:"state"` // running | deferred | paused | idle
 	ModelName   string    `json:"model_name,omitempty"`
-	NextWakeAt  time.Time `json:"next_wake_at,omitempty"` // populated when State=deferred
+	NextWakeAt  time.Time `json:"next_wake_at,omitzero"`  // populated when State=deferred
 	CurrentTool string    `json:"current_tool,omitempty"` // populated when State=running and a tool is in flight
 
 	// TurnInFlight reports whether a turn is executing right now,
@@ -89,7 +89,7 @@ type StatusInfo struct {
 	// quiet hold.
 	TurnInFlight bool `json:"turn_in_flight,omitempty"`
 
-	PausedSince time.Time `json:"paused_since,omitempty"` // populated when State=paused
+	PausedSince time.Time `json:"paused_since,omitzero"`  // populated when State=paused
 	PauseReason string    `json:"pause_reason,omitempty"` // populated when State=paused
 	Interrupted bool      `json:"interrupted,omitempty"`  // a turn was cancelled entering the pause
 }
@@ -309,7 +309,7 @@ type PricingInfo struct {
 	// Empty when no rate resolved for CurrentModel (renders as "$—"
 	// downstream).
 	Source       string        `json:"source"`
-	LastRefresh  time.Time     `json:"last_refresh,omitempty"`
+	LastRefresh  time.Time     `json:"last_refresh,omitzero"`
 	KnownModels  int           `json:"known_models"`
 	CurrentModel string        `json:"current_model,omitempty"`
 	Current      *ModelPricing `json:"current,omitempty"`
@@ -347,7 +347,7 @@ type ModelPricing struct {
 	CachedUSDPerMTok       float64   `json:"cached_usd_per_mtok,omitempty"`
 	CacheWriteUSDPerMTok   float64   `json:"cache_write_usd_per_mtok,omitempty"`
 	CacheWrite1hUSDPerMTok float64   `json:"cache_write_1h_usd_per_mtok,omitempty"`
-	UpdatedAt              time.Time `json:"updated_at,omitempty"`
+	UpdatedAt              time.Time `json:"updated_at,omitzero"`
 }
 
 // UsageProvider is the optional capability for GET /sessions/.../usage.

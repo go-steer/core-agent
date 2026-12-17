@@ -303,30 +303,14 @@ func TestConformance_RESTInjectV2(t *testing.T) {
 		resp)
 }
 
-// TestConformance_RESTStatusV1 pins GET /sessions/{app}/{sid}/status
-// (protocol 1.12.0, #896). The fixture is the parked-mid-turn variant
-// because that is the one combination the shape exists to express:
-// `state` says "paused" — pause outranks running in a single field, so
-// every client rendering a hold banner off it keeps working — while
-// `turn_in_flight` says the turn the park interrupted is still
-// executing. A fixture carrying only one of the two would let a mock
-// (or a re-derived client) fold them back into one field, which is the
-// state of affairs #896 was filed against.
-//
-// It also populates the three pause fields, so their names are pinned
-// on the endpoint that reports them rather than only on the pause frame.
-//
-// The fixture carries `next_wake_at: "0001-01-01T00:00:00Z"` even
-// though the field is tagged omitempty and this session is not
-// deferred. That is not a fixture error: encoding/json's omitempty has
-// never applied to a struct, so both time.Time fields here are always
-// on the wire, contradicting the "populated when State=deferred" doc
-// comment. Pinned as-is because it is what a client receives today;
-// switching the tags to omitzero is a wire change of its own and is
-// filed separately rather than smuggled into a status-state PR.
-func TestConformance_RESTStatusV1(t *testing.T) {
-	t.Parallel()
-	resp := StatusInfo{
+// statusFixtureResponse is the value both status fixtures encode:
+// parked mid-turn (#896), where `state` reports "paused" (pause
+// outranks running in a single field, so hold banners keep working)
+// while `turn_in_flight` reports true (the interrupted turn is still
+// executing), with all three pause fields populated and NextWakeAt
+// zero (the session is not deferred).
+func statusFixtureResponse() StatusInfo {
+	return StatusInfo{
 		State:        AgentStatePaused,
 		ModelName:    "gemini-3.7-flash",
 		TurnInFlight: true,
@@ -334,9 +318,114 @@ func TestConformance_RESTStatusV1(t *testing.T) {
 		PauseReason:  "operator interrupt",
 		Interrupted:  true,
 	}
+}
+
+// TestConformance_RESTStatusV2 pins GET /sessions/{app}/{sid}/status
+// as of protocol 1.22.0 (#939): NextWakeAt and PausedSince use
+// `omitzero` rather than `omitempty` (which encoding/json ignores on
+// structs), so `next_wake_at` is absent on this non-deferred session
+// instead of appearing as "0001-01-01T00:00:00Z".
+func TestConformance_RESTStatusV2(t *testing.T) {
+	t.Parallel()
 	assertMatchesConformanceFixture(t,
-		"testdata/conformance/rest-status-v1.json",
-		resp)
+		"testdata/conformance/rest-status-v2.json",
+		statusFixtureResponse())
+}
+
+// TestConformance_RESTStatusV1_StillDecodes keeps the frozen v1
+// fixture (protocol 1.12.0, #896) honest in the direction it still
+// travels: a client reading a pre-1.22.0 daemon that emitted
+// `"next_wake_at": "0001-01-01T00:00:00Z"` on a non-deferred session.
+// Decoding v1 must produce the same zero NextWakeAt and identical
+// fields as v2.
+func TestConformance_RESTStatusV1_StillDecodes(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("testdata/conformance/rest-status-v1.json")
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	var got StatusInfo
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("decode v1 fixture: %v", err)
+	}
+	if !got.NextWakeAt.IsZero() {
+		t.Fatalf("v1 fixture NextWakeAt = %v, want zero", got.NextWakeAt)
+	}
+	// Normalize zero-time Location (JSON "Z" unmarshals with time.UTC
+	// while time.Time{} has nil Location) before full-struct comparison.
+	got.NextWakeAt = time.Time{}
+	if want := statusFixtureResponse(); !reflect.DeepEqual(got, want) {
+		t.Errorf("v1 fixture decodes to\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+// TestConformance_RESTStatusV2_OmitZeroTimestamps pins the halves the
+// paused fixture alone does not show (#939): an idle/running session
+// omits both `next_wake_at` and `paused_since`, a deferred session
+// emits `next_wake_at` and omits `paused_since`, and the live doStatus
+// handler produces the same key set on the wire.
+func TestConformance_RESTStatusV2_OmitZeroTimestamps(t *testing.T) {
+	t.Parallel()
+
+	t.Run("idle omits both timestamps", func(t *testing.T) {
+		t.Parallel()
+		raw, err := json.Marshal(StatusInfo{
+			State:     AgentStateIdle,
+			ModelName: "gemini-3.7-flash",
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if got, want := string(raw), `{"state":"idle","model_name":"gemini-3.7-flash"}`; got != want {
+			t.Errorf("idle status marshals to %s\nwant                    %s", got, want)
+		}
+	})
+
+	t.Run("deferred emits next_wake_at and omits paused_since", func(t *testing.T) {
+		t.Parallel()
+		wake := time.Date(2026, 9, 3, 15, 0, 0, 0, time.UTC)
+		raw, err := json.Marshal(StatusInfo{
+			State:      AgentStateDeferred,
+			NextWakeAt: wake,
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if got, want := string(raw), `{"state":"deferred","next_wake_at":"2026-09-03T15:00:00Z"}`; got != want {
+			t.Errorf("deferred status marshals to %s\nwant                        %s", got, want)
+		}
+	})
+
+	t.Run("live handler running omits zero timestamps", func(t *testing.T) {
+		t.Parallel()
+		reg := NewSessionRegistry()
+		ag := &richRegistrant{
+			stubRegistrant: stubRegistrant{app: "core-agent", user: "u", sid: "s-live"},
+			status: StatusInfo{
+				State:        AgentStateRunning,
+				ModelName:    "gemini-3.7-flash",
+				TurnInFlight: true,
+			},
+		}
+		entry, err := reg.Register(ag)
+		if err != nil {
+			t.Fatalf("register: %v", err)
+		}
+		h := &handlers{reg: reg, pool: newBroadcasterPool()}
+		r := httptest.NewRequest(http.MethodGet, "/sessions/core-agent/s-live/status", nil)
+		rr := httptest.NewRecorder()
+		h.doStatus(rr, r, entry)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("doStatus code = %d, body: %s", rr.Code, rr.Body.String())
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(rr.Body.Bytes(), &obj); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if got, want := sortedKeys(obj), []string{"model_name", "state", "turn_in_flight"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("live running /status keys = %v, want %v (body: %s)", got, want, rr.Body.String())
+		}
+	})
 }
 
 // TestConformance_RESTStopAgentV1 pins POST

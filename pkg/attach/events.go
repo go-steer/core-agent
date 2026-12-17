@@ -367,7 +367,23 @@ package attach
 // near-duplicate-tool-call alerts — directly on the operator SSE stream.
 // Advertised in Capabilities.EventTypes; older clients ignore unknown
 // SSE event types per spec §3.
-const protocolVersion = "1.21.0"
+//
+// v1.22.0 (#939): optional `time.Time` fields now use `omitzero`
+// instead of `omitempty`, which encoding/json ignores on structs.
+// `GET /sessions/{sid}/status` omits `next_wake_at` when not deferred
+// and `paused_since` when not paused instead of always emitting the
+// year-1 placeholder `"0001-01-01T00:00:00Z"`. The same fix applies to
+// `paused_since` on `POST /pause` and `PauseInfo`, `last_refresh` and
+// `updated_at` on `GET /pricing`, and `queued_at` on `inbox` `dequeued`
+// SSE frames. `GET /sessions`'s `last_touched_at` is intentionally
+// unchanged and keeps emitting `"0001-01-01T00:00:00Z"` for
+// never-touched rows. Pre-1.22.0 daemons still emit the year-1 zero
+// instant, so clients talking to mixed-vintage daemons must accept both
+// absence and `"0001-01-01T00:00:00Z"`. A minor rather than a major:
+// the dropped keys are optional timestamps that carried no value when
+// zero, and the frozen rest-status-v1 fixture keeps decoding identically
+// alongside rest-status-v2.
+const protocolVersion = "1.22.0"
 
 // supportedEventTypes lists every event type this server emits.
 // Surfaced in the Capabilities event on stream open so consumers

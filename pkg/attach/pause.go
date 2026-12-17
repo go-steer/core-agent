@@ -95,15 +95,16 @@ type PauseRequest struct {
 }
 
 // PauseResponse is the /pause response body. Paused is the
-// post-condition state (always true on success); Transitioned reports
-// whether THIS call is the one that closed the gate, so a client can
-// stay quiet on a redundant press.
+// post-condition gate state (true unless a concurrent /resume raced
+// the call, in which case State is "idle" and Since is omitted);
+// Transitioned reports whether THIS call is the one that closed the
+// gate, so a client can stay quiet on a redundant press.
 type PauseResponse struct {
 	Session      string    `json:"session"`
 	Paused       bool      `json:"paused"`
 	Transitioned bool      `json:"transitioned"`
 	State        string    `json:"state"`
-	Since        time.Time `json:"paused_since,omitempty"`
+	Since        time.Time `json:"paused_since,omitzero"`
 	Reason       string    `json:"pause_reason,omitempty"`
 }
 
@@ -132,7 +133,7 @@ type ResumeResponse struct {
 // the /pause + /resume handlers and folded into GET /status.
 type PauseInfo struct {
 	Paused      bool      `json:"paused"`
-	Since       time.Time `json:"paused_since,omitempty"`
+	Since       time.Time `json:"paused_since,omitzero"`
 	Reason      string    `json:"pause_reason,omitempty"`
 	Interrupted bool      `json:"interrupted,omitempty"`
 }

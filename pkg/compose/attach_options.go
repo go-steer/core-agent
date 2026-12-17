@@ -46,13 +46,21 @@ type AttachOptions struct {
 	RegisterTo       string
 	RegisterName     string
 	RegisterEndpoint string
-	// UI enables the /ui/* route on the attach listener serving the
-	// mast-web operator UI. Uses the embedded bundle from
-	// internal/webui (populated by dev/tools/fetch-mast-web at build
-	// time) unless UIDir overrides with a local directory. CLI-only
-	// in the bundled binary — the config file's attach block has no
-	// counterpart, so BuildAttachOptions leaves both zero.
-	UI    bool
+	// UI previously enabled serving an embedded mast-web release at
+	// /ui/* on the attach listener. Embedded mast-web assets were
+	// retired in favor of ghcr.io/go-steer/mast-web and standalone
+	// mast-web-server; set UIDir to serve a local static SPA directory
+	// instead.
+	//
+	// Deprecated: embedded mast-web assets have been retired; use UIDir
+	// for a local static bundle or deploy ghcr.io/go-steer/mast-web.
+	// Removed in v4.0.
+	UI bool
+	// UIDir serves static SPA assets from a local filesystem directory
+	// at /ui/* on the attach listener (read-only GET/HEAD ahead of
+	// attach transport auth while API routes remain authenticated).
+	// CLI-only in the bundled binary — the config file's attach block
+	// has no counterpart, so BuildAttachOptions leaves it zero.
 	UIDir string
 	// AllowUnauthenticatedLocal accepts a loopback or Unix-socket
 	// listener with no authentication even though the agent has a

@@ -54,7 +54,6 @@ live in [`archive/`](archive/).
 - [`selfdev-historical-replay-design.md`](selfdev-historical-replay-design.md) — **proposed**: historical replay corpus of past fix/feature tasks scored against behavioural oracles ([#1116](https://github.com/go-steer/core-agent/issues/1116), [#1332](https://github.com/go-steer/core-agent/issues/1332))
 - [`transcript-archival-design.md`](transcript-archival-design.md) — **proposed**: attach-mode transcript archival and export
 - [`code-map-design.md`](code-map-design.md) — **proposed**: a generated package table (`docs/PACKAGES.md`) linked from `DESIGN.md`, CI gates for package comments, doc paths cited in Go comments and written import rules, and human-signed flow walkthroughs ([#1680](https://github.com/go-steer/core-agent/issues/1680))
-- [`webui-packaging-design.md`](webui-packaging-design.md) — **proposed**: reassessment of embedding `mast-web` into `core-agent` binaries and container images (recommends retiring the embedded bundle and release fetch in favor of `ghcr.io/go-steer/mast-web`, deprecating `--ui`, and keeping `--ui-dir` with fixed `/ui/*` auth)
 - [`purser/docs/DESIGN.md`](https://github.com/go-steer/purser/blob/main/docs/DESIGN.md) — **proposed** (lives in [go-steer/purser](https://github.com/go-steer/purser)): extracting `pkg/auth` into a shared SPIFFE/mTLS/OIDC module
 
 ## Research, friction logs & assessments
@@ -76,6 +75,7 @@ live in [`archive/`](archive/).
 ### Shipped designs & milestone plans (`Status: shipped`)
 
 - [`archive/daily-cost-cap-design.md`](archive/daily-cost-cap-design.md) — **shipped**: process-wide rolling 24-hour cost cap (`agent.max_daily_cost_usd` / `--max-daily-cost-usd`) backed by `eventlog.SpendStore.FoldSince` with an in-memory rolling-24h fallback ([#1275](https://github.com/go-steer/core-agent/issues/1275))
+- [`archive/webui-packaging-design.md`](archive/webui-packaging-design.md) — **shipped**: retired embedded `mast-web` assets from `core-agent` binaries/images in favor of `ghcr.io/go-steer/mast-web`, deprecated `--ui` (removed in v4.0), and added read-only `/ui/*` auth bypass + smoke coverage for `--ui-dir` ([#1711](https://github.com/go-steer/core-agent/issues/1711))
 - [`archive/changelog-fragments-design.md`](archive/changelog-fragments-design.md) — **shipped**: replace direct PR edits to `CHANGELOG.md` with per-PR fragments under `changelog.d/`, folded at tag time by `cut-dev-tag.sh` and `cut-ga-tag.sh` ([#1619](https://github.com/go-steer/core-agent/issues/1619))
 - [`archive/progress-guardrail-design.md`](archive/progress-guardrail-design.md) — **shipped**: progress-based watchdog guardrails (`near-duplicate-tool-call`, `spend-without-progress`), `watchdog-alert` SSE event, and `safety.progress_guard` config ([#713](https://github.com/go-steer/core-agent/issues/713))
 - [`archive/thinking-level-design.md`](archive/thinking-level-design.md) — **shipped**: `model.thinking_level`, one thinking setting across providers via core-models' `ThinkingLevel`, applied to the agent's own turns ([#1605](https://github.com/go-steer/core-agent/issues/1605))

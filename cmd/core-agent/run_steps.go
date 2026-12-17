@@ -18,6 +18,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -35,7 +36,6 @@ import (
 	adktool "google.golang.org/adk/v2/tool"
 
 	"github.com/go-steer/core-agent/v3/internal/approvalnotify"
-	"github.com/go-steer/core-agent/v3/internal/webui"
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/agent/background"
 	"github.com/go-steer/core-agent/v3/pkg/agentenv"
@@ -117,19 +117,20 @@ type toolCatalogOpts struct {
 
 // runOptions groups all CLI flag families passed into run() (#685).
 type runOptions struct {
-	driver      driverOpts
-	workspace   workspaceOpts
-	model       modelOpts
-	toolCatalog toolCatalogOpts
-	session     sessionOpts
-	checkpoint  checkpointOpts
-	subagent    subagentOpts
-	guardrails  guardrailOpts
-	toolProfile toolProfileOpts
-	prompt      promptOpts
-	attach      attachOpts
-	agentCard   agentCardOpts
-	metrics     metricsOpts
+	driver       driverOpts
+	workspace    workspaceOpts
+	model        modelOpts
+	toolCatalog  toolCatalogOpts
+	session      sessionOpts
+	checkpoint   checkpointOpts
+	subagent     subagentOpts
+	guardrails   guardrailOpts
+	toolProfile  toolProfileOpts
+	prompt       promptOpts
+	attach       attachOpts
+	deprecatedUI bool
+	agentCard    agentCardOpts
+	metrics      metricsOpts
 }
 
 // runState holds the resolved state assembled across startupSteps (#685).
@@ -413,6 +414,10 @@ func stepValidateInteractiveAndOutputFlags(s *runState) int {
 			fmt.Fprintln(os.Stderr, "core-agent: -i is not compatible with --no-repl (attach-only daemon has no operator to stay interactive for)")
 			return runner.ExitConfigError
 		}
+	}
+	if s.opts.deprecatedUI && s.opts.attach.UIDir == "" {
+		writeDeprecatedUIMigration(os.Stderr)
+		return runner.ExitConfigError
 	}
 	outFormat, err := resolveOutputFormat(s.opts.prompt.outputFormat, s.opts.driver.prompt)
 	if err != nil {
@@ -1673,6 +1678,9 @@ func stepStartAttachAndPeerHub(s *runState) int {
 		if code := s.startAttachServer(); code != runner.ExitOK {
 			return code
 		}
+	} else if s.opts.attach.UIDir != "" {
+		fmt.Fprintln(os.Stderr, "core-agent: --ui-dir requires --attach-listen or --attach-unix-socket")
+		return runner.ExitConfigError
 	}
 	if s.opts.attach.RegisterTo != "" {
 		stopPeer, regErr := registerWithPeerHub(s.ctx, s.opts.attach, s.attachToken, s.send)
@@ -1765,9 +1773,12 @@ func (s *runState) bindAndServeAttachServer(attachReg *attach.SessionRegistry, a
 		return runner.ExitConfigError
 	}
 	sessionFactory, sessionResumer, a2aOptions := s.wireMultiSessionFactory(attachReg, aclStore, approvalNotifier, token)
-	uiAssets, code := resolveAttachUIAssets(s.opts.attach)
+	uiAssets, closeUI, code := resolveAttachUIAssets(s.opts.attach.UIDir, s.opts.deprecatedUI, os.Stderr)
 	if code != runner.ExitOK {
 		return code
+	}
+	if closeUI != nil {
+		s.addCleanup(closeUI)
 	}
 	sessionIdleTimeout, costLimit, attachShutdownTimeout, tuneErr := resolveAttachServerTuning(s.cfg)
 	if tuneErr != nil {
@@ -1906,27 +1917,40 @@ func (s *runState) wireMultiSessionFactory(attachReg *attach.SessionRegistry, ac
 	return sessionFactory, sessionResumer, a2aOptions
 }
 
-func resolveAttachUIAssets(attachCfg attachOpts) (fs.FS, int) {
-	if attachCfg.UIDir != "" {
-		fmt.Fprintf(os.Stderr, "core-agent: --ui-dir: serving %s at /ui/\n", attachCfg.UIDir)
-		return os.DirFS(attachCfg.UIDir), runner.ExitOK
-	}
-	if attachCfg.UI {
-		if !webui.HasAssets() {
-			fmt.Fprintln(os.Stderr, "core-agent: --ui requested but the embedded mast-web bundle is empty.")
-			fmt.Fprintln(os.Stderr, "  Run `dev/tools/fetch-mast-web` before `go build` to populate internal/webui/dist/,")
-			fmt.Fprintln(os.Stderr, "  or pass --ui-dir <path> to serve from a local mast-web checkout instead.")
-			return nil, runner.ExitConfigError
+func writeDeprecatedUIMigration(w io.Writer) {
+	fmt.Fprintln(w, "core-agent: --ui is deprecated and embedded mast-web assets are no longer bundled in core-agent.")
+	fmt.Fprintln(w, "  Deploy ghcr.io/go-steer/mast-web (with BACKEND_URL pointed at this daemon),")
+	fmt.Fprintln(w, "  run mast-web-server locally, or pass --ui-dir <path> to serve a local static bundle.")
+	fmt.Fprintln(w, "  (--ui will be removed in v4.0.)")
+}
+
+func resolveAttachUIAssets(uiDir string, deprecatedUI bool, stderr io.Writer) (fs.FS, func(), int) {
+	if uiDir != "" {
+		if deprecatedUI {
+			fmt.Fprintln(stderr, "core-agent: --ui is deprecated (removed in v4.0); --ui-dir alone suffices.")
 		}
-		f, ferr := webui.FS()
-		if ferr != nil {
-			fmt.Fprintf(os.Stderr, "core-agent: --ui: %v\n", ferr)
-			return nil, runner.ExitConfigError
+		info, err := os.Stat(uiDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "core-agent: --ui-dir %q: %v\n", uiDir, err)
+			return nil, nil, runner.ExitConfigError
 		}
-		fmt.Fprintln(os.Stderr, "core-agent: --ui: serving embedded mast-web bundle at /ui/")
-		return f, runner.ExitOK
+		if !info.IsDir() {
+			fmt.Fprintf(stderr, "core-agent: --ui-dir %q is not a directory\n", uiDir)
+			return nil, nil, runner.ExitConfigError
+		}
+		root, err := os.OpenRoot(uiDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "core-agent: --ui-dir %q: %v\n", uiDir, err)
+			return nil, nil, runner.ExitConfigError
+		}
+		fmt.Fprintf(stderr, "core-agent: --ui-dir: serving %s at /ui/\n", uiDir)
+		return root.FS(), func() { _ = root.Close() }, runner.ExitOK
 	}
-	return nil, runner.ExitOK
+	if deprecatedUI {
+		writeDeprecatedUIMigration(stderr)
+		return nil, nil, runner.ExitConfigError
+	}
+	return nil, nil, runner.ExitOK
 }
 
 // executeDriver runs the selected terminal/headless/daemon driver after all

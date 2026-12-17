@@ -87,7 +87,7 @@ SLIM_MAX_PACKAGES="${SLIM_MAX_PACKAGES:-591}"
 DENYLIST=(
   # Binary entrypoints and TUI/daemon internal packages.
   '^github\.com/go-steer/core-agent(/v[0-9]+)?/cmd/'
-  '^github\.com/go-steer/core-agent(/v[0-9]+)?/internal/(attachclient|coretuievent|coretuiremote|evals|webui)(/|$)'
+  '^github\.com/go-steer/core-agent(/v[0-9]+)?/internal/(attachclient|coretuievent|coretuiremote|evals)(/|$)'
   # Heavy or daemon-only pkg/ subsystems outside the slim library slice
   # (pkg/attach/wire is the protocol vocabulary leaf; pkg/attach is the HTTP/SSE server).
   '^github\.com/go-steer/core-agent(/v[0-9]+)?/pkg/attach$'

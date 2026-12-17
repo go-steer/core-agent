@@ -1,6 +1,6 @@
 # Reassessing `mast-web` Packaging in `core-agent`
 
-**Status:** proposed (reassessment triggered during TUI/Web sync after `mast-web` PR #157)
+**Status:** shipped (Option A implemented in [#1711](https://github.com/go-steer/core-agent/issues/1711); reassessment merged in [#1710](https://github.com/go-steer/core-agent/pull/1710))
 
 ## TL;DR
 
@@ -78,7 +78,7 @@ Binary size is **not** the primary problem: `mast-web-v0.7.0.tar.gz` is 355 KB c
 
 ---
 
-## Settled decisions (do not relitigate — once approved)
+## Settled decisions (do not relitigate)
 
 1. **`core-agent` binaries and container images do not bundle `mast-web` assets.** Web UI distribution lives in `go-steer/mast-web` (`ghcr.io/go-steer/mast-web`, release tarballs, and `mast-web-server`).
 2. **Release builds of `core-agent` do not fetch external UI tarballs at build time.** All build inputs come from the git tree and Go module graph (`go.sum`).
@@ -96,6 +96,6 @@ Binary size is **not** the primary problem: `mast-web-v0.7.0.tar.gz` is 355 KB c
 
 ---
 
-## Open decision for review
+## Resolution
 
-Approve **Option A** (retire embedded bundle, deprecate `--ui`, keep & fix `--ui-dir`), or direct follow-up implementation toward **Option C** (remove `--ui-dir` and `attach.Options.UI` as well) or **Option B** (keep embedding and harden SHA-256 pinning, `no_ui` tag, and `/ui/*` auth).
+Option A approved and shipped in [#1711](https://github.com/go-steer/core-agent/issues/1711).

@@ -102,7 +102,6 @@ routing:
     - "Dockerfile*"
     - "cloudbuild*"
     - .goreleaser*
-    - .mast-web-version
     - dev/ci/**
     - dev/release/**
     - dev/tools/**

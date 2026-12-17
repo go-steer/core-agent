@@ -170,14 +170,15 @@ type Options struct {
 	// Default false requires an Admin identity.
 	AllowNonAdminBash bool
 
-	// UI, when non-nil, registers a /ui/* route that serves a SPA
-	// bundle from the supplied filesystem (typically the
-	// internal/webui embedded mast-web release, or a local checkout
+	// UI, when non-nil, mounts a read-only (GET/HEAD) static SPA asset
+	// tree at /ui and /ui/* (typically a local mast-web dist/ checkout
 	// via os.DirFS for development).
 	//
-	// The SPA loads same-origin against this listener so the attach
-	// API and the UI share auth boundary and TLS cert — no separate
-	// listener, no CORS allowlist required.
+	// Served ahead of Auth.Middleware via uiBypass (inside
+	// loopbackHostGuard) so browsers can fetch index.html and static
+	// assets without sending a bearer token on page navigation, while
+	// every attach API route remains authenticated and same-origin
+	// against this listener (no CORS allowlist required).
 	//
 	// Nil disables the route entirely (the default).
 	UI fs.FS
@@ -346,6 +347,12 @@ type Server struct {
 	// middleware, keyed by path. See publicBypass.
 	public map[string]http.Handler
 
+	// ui, when non-nil, is the read-only static SPA handler served at
+	// /ui and /ui/* ahead of Auth.Middleware via uiBypass. Kept
+	// separate from public so publicBypass retains its exact-path-only
+	// invariant.
+	ui http.Handler
+
 	mu       sync.Mutex
 	listener net.Listener
 	closed   bool
@@ -460,15 +467,9 @@ func NewServer(opts Options) (*Server, error) {
 		ph := newPeerHandlers(opts.PeerRegistry, opts.MultiSessionEnabled, opts.DefaultCaller.Identity)
 		ph.register(mux)
 	}
+	var ui http.Handler
 	if opts.UI != nil {
-		// Strip the /ui prefix so the embedded SPA's relative paths
-		// resolve against the asset root rather than /ui/index.html.
-		mux.Handle("/ui/", http.StripPrefix("/ui", uiHandler(opts.UI)))
-		// Redirect /ui (no trailing slash) to /ui/ so the SPA's
-		// relative asset URLs work from either landing path.
-		mux.HandleFunc("/ui", func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, "/ui/", http.StatusMovedPermanently)
-		})
+		ui = uiHandler(opts.UI)
 	}
 	// Routes served ahead of the auth middleware. Both are public by
 	// design and for the same reason: a credential gate on them
@@ -489,6 +490,7 @@ func NewServer(opts Options) (*Server, error) {
 		h:      h,
 		mux:    mux,
 		public: public,
+		ui:     ui,
 	}, nil
 }
 
@@ -570,7 +572,7 @@ func (s *Server) Bind() error {
 	// block DNS-rebinding attacks from a browser tab (#1358).
 	loopbackTCP := s.opts.Addr != "" && isLoopbackAddr(s.opts.Addr)
 	handler := callerMiddlewareWithConfig(mcfg, browserWriteGuardWithHosts(loopbackTCP, s.opts.AllowedHosts, s.mux))
-	innerHandler := publicBypass(s.public, s.opts.Auth.Middleware(handler))
+	innerHandler := publicBypass(s.public, uiBypass(s.ui, s.opts.Auth.Middleware(handler)))
 	if loopbackTCP {
 		innerHandler = loopbackHostGuard(s.opts.AllowedHosts, innerHandler)
 	}

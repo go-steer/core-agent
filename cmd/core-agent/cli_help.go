@@ -265,8 +265,7 @@ var cliFlagGroups = []cliFlagGroup{
 			{Names: []string{"attach-register-to"}, Spec: "--attach-register-to <url>", Summary: "Register this daemon with a remote attach peer hub"},
 			{Names: []string{"attach-register-name"}, Spec: "--attach-register-name <name>", Summary: "Peer name published to the hub (default: hostname)"},
 			{Names: []string{"attach-register-endpoint"}, Spec: "--attach-register-endpoint <url>", Summary: "Reachable endpoint URL published to the peer hub"},
-			{Names: []string{"ui"}, Spec: "--ui", Summary: "Serve the embedded mast-web operator UI at /ui/* on the attach listener"},
-			{Names: []string{"ui-dir"}, Spec: "--ui-dir <dir>", Summary: "Serve mast-web assets from a local directory (implies --ui)"},
+			{Names: []string{"ui-dir"}, Spec: "--ui-dir <dir>", Summary: "Serve a local static SPA directory (e.g. mast-web dist/) at /ui/* on the attach listener"},
 		},
 	},
 	{
@@ -289,6 +288,7 @@ var cliFlagGroups = []cliFlagGroup{
 		Flags: []cliFlagDoc{
 			{Names: []string{"plan-first"}, Spec: "--plan-first", Summary: "Deprecated: use --plan-mode=required or --plan-mode=off"},
 			{Names: []string{"no-checkpoint"}, Spec: "--no-checkpoint", Summary: "Deprecated: use --checkpoint=off or --checkpoint=operator"},
+			{Names: []string{"ui"}, Spec: "--ui", Summary: "Deprecated: embedded mast-web removed; use ghcr.io/go-steer/mast-web or --ui-dir (removed in v4.0)"},
 		},
 	},
 }

@@ -139,7 +139,6 @@ if [[ -n "$BUILD_TAGS" ]]; then
 fi
 
 need_securejoin_notice=0
-need_mast_web_notice=0
 IFS=',' read -r -a target_os_list <<< "$GOOS_LIST"
 for target_os in "${target_os_list[@]}"; do
   target_os="${target_os#"${target_os%%[![:space:]]*}"}"
@@ -156,9 +155,6 @@ for target_os in "${target_os_list[@]}"; do
   fi
   if grep -qx 'github.com/cyphar/filepath-securejoin' <<<"$compiled_deps"; then
     need_securejoin_notice=1
-  fi
-  if grep -qx "${self_mod}/internal/webui" <<<"$compiled_deps"; then
-    need_mast_web_notice=1
   fi
 
   # Ignore our own module (already shipped as top-level LICENSE) and
@@ -186,13 +182,6 @@ if ((need_securejoin_notice == 1)); then
   fi
   mkdir -p "${merged}/github.com/cyphar/filepath-securejoin"
   cp "$sj_dir/LICENSE.BSD" "${merged}/github.com/cyphar/filepath-securejoin/LICENSE.BSD"
-fi
-
-# When any target package is or imports internal/webui and mast-web assets
-# carry a third-party notice file, include it beside the Go dependency notices.
-if ((need_mast_web_notice == 1)) && [[ -f internal/webui/dist/vendor/THIRD_PARTY_LICENSES.txt ]]; then
-  mkdir -p "${merged}/mast-web"
-  cp internal/webui/dist/vendor/THIRD_PARTY_LICENSES.txt "${merged}/mast-web/THIRD_PARTY_LICENSES.txt"
 fi
 
 chmod -R u+w "$merged"

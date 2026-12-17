@@ -161,8 +161,8 @@ func main() {
 	attachRegisterTo := flag.String("attach-register-to", "", "register this agent with a remote attach hub at this URL (e.g. https://hub.default.svc:7777). Heartbeats automatically. Requires --attach-listen so the hub records a reachable endpoint.")
 	attachRegisterName := flag.String("attach-register-name", "", "name to register with the hub. Defaults to hostname.")
 	attachRegisterEndpoint := flag.String("attach-register-endpoint", "", "endpoint to publish to the hub (e.g. https://${POD_IP}:7777). Required when --attach-register-to is set; this agent's own --attach-listen value is NOT used since it may bind 0.0.0.0 and the hub can't reach that.")
-	attachUI := flag.Bool("ui", false, "serve the mast-web operator UI at /ui/* on the attach listener. Requires --attach-listen. Assets come from the pinned mast-web release embedded into this binary at build time (see .mast-web-version + dev/tools/fetch-mast-web); use --ui-dir to override with a local checkout for development.")
-	attachUIDir := flag.String("ui-dir", "", "serve mast-web assets from this filesystem directory instead of the embedded bundle. For local-dev iteration against a checked-out mast-web repo. Implies --ui.")
+	attachUI := flag.Bool("ui", false, "DEPRECATED: embedded mast-web assets have been retired; deploy ghcr.io/go-steer/mast-web (with BACKEND_URL), run mast-web-server locally, or pass --ui-dir <dir> to serve a local static bundle. Removed in v4.0.")
+	attachUIDir := flag.String("ui-dir", "", "serve static SPA assets (e.g. a local mast-web dist/ checkout) at /ui/* on the attach listener. Requires --attach-listen or --attach-unix-socket. Served read-only (GET/HEAD) ahead of transport auth while API routes remain authenticated.")
 	noREPL := flag.Bool("no-repl", false, "skip the stdin REPL — run until ctx cancellation (SIGTERM / SIGINT). Useful for attach-only daemons (e.g. spawned by core-agent-tui --local) where the operator drives the agent over attach-mode and stdin is /dev/null. Requires --attach-listen or --attach-unix-socket.")
 	noTUI := flag.Bool("no-tui", false, "skip the in-process bubble-tea TUI even when stdin is a terminal — falls back to the line-mode REPL (or whatever else --no-repl / -p select). Use for scripts or shells where the TUI's raw-mode takeover is disruptive. Equivalent to forcing the pre-v2 default behavior.")
 	noPricingRefresh := flag.Bool("no-pricing-refresh", false, "skip the daily pricing-catalog refresh from LiteLLM at startup. Use for air-gapped pods, CI runs, or any environment without outbound network. Overrides cfg.pricing.refresh.")
@@ -318,10 +318,10 @@ func main() {
 			RegisterTo:                *attachRegisterTo,
 			RegisterName:              *attachRegisterName,
 			RegisterEndpoint:          *attachRegisterEndpoint,
-			UI:                        *attachUI || *attachUIDir != "",
 			UIDir:                     *attachUIDir,
 			AllowUnauthenticatedLocal: *attachAllowUnauthLocal,
 		},
+		deprecatedUI: *attachUI,
 		agentCard: agentCardOpts{
 			ConfigPath:       *agentCardConfigPath,
 			Name:             *agentCardName,

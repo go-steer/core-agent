@@ -15,7 +15,7 @@ This page is the wire-level reference: paths, request/response shapes, auth requ
 
 **Put `--attach-unix-socket` in a directory the agent's user cannot write.** A token does not protect a socket whose directory the agent can write to. The agent can move the socket aside (`mv`, or a hard link plus `rm`), listen on the original path itself, and proxy to the real one. The operator's next connection then hands it the bearer token, and `--token-file` does not help, because the client sends the token wherever the path leads. TCP loopback has a weaker form of the same attack: while the daemon is restarting, the agent can bind the freed port first. The client connects to whoever holds the port, so attach to a daemon you have just seen start, or use TLS with a certificate the agent cannot read.
 
-Two orthogonal layers run on every request, with two deliberate exceptions: `/healthz` and `/.well-known/agent-card.json` are routed *ahead* of both, on the exact path only. See [Non-session routes](#non-session-routes).
+Two orthogonal layers run on every request, with two always-exact public exceptions (`/healthz` and `/.well-known/agent-card.json` routed *ahead* of both on the exact path only) plus an opt-in read-only (`GET`/`HEAD`) `/ui` + `/ui/*` static-asset bypass when `--ui-dir` / `Options.UI` is set (inside the loopback `Host` guard). See [Non-session routes](#non-session-routes).
 
 **Transport layer** ([`pkg/attach/auth.go`](https://github.com/go-steer/core-agent/blob/main/pkg/attach/auth.go)):
 
@@ -747,7 +747,7 @@ Authentication uses the peer's transport auth — a bearer token read from `toke
 | `GET` | `/healthz` | **none** (bypasses transport auth) | Readiness probe. **200** `{"ok":true,"checks":{"session_db":"ready"}}` when every subsystem check passes, **503** with the same shape when one does not. Always present. 405 on non-GET/HEAD. See below. |
 | `GET` | `/.well-known/agent-card.json` | **none** (bypasses transport auth) | Public agent-card discovery. Enabled when `AgentCard.Description` + `ExternalURL` are both non-empty in the daemon config. 405 on non-GET/HEAD. |
 | `GET` | `/whoami` | Transport auth (no per-session ACL) | Returns `{"identity":..., "admin":bool, "source":..., "proxy_by":...}` for the current caller. `source ∈ {"bearer","mtls","iap","asserted","anonymous"}` (consumers tolerate unknowns). `proxy_by` populated only when `source="asserted"` (X-Asserted-Caller path). Companion to the SSE `capabilities.caller_id` display hint. Wire shape pinned by the [conformance fixture](https://github.com/go-steer/core-agent/blob/main/pkg/attach/testdata/conformance/rest-whoami-v1.json). |
-| `GET` | `/ui/*` | Transport auth | Optional SPA passthrough — only when `Options.UI` is non-null. `/ui` (no trailing slash) → **301** → `/ui/`. |
+| `GET` | `/ui/*` | **none** (read-only `GET`/`HEAD` static assets; bypasses transport auth inside loopback host guard) | Optional static SPA mount — only when `Options.UI` is non-nil (`--ui-dir`). `/ui` (no trailing slash) → **301** → `/ui/`. 405 on non-GET/HEAD; traversal paths (e.g. `/ui/../sessions`) fall through to transport auth (**401**). |
 
 ### `GET /healthz` (v2.9.0-dev, [#946](https://github.com/go-steer/core-agent/issues/946))
 

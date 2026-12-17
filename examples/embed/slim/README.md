@@ -34,7 +34,7 @@ import matches the slim-embed denylist:
 
 - `cmd/core-agent`, `cmd/core-agent-tui`
 - `internal/attachclient`, `internal/coretuievent`, `internal/coretuiremote`,
-  `internal/evals`, `internal/webui`
+  `internal/evals`
 - `pkg/approver`, `pkg/attach`, `pkg/attachadapter`, `pkg/compose`,
   `pkg/instruction`, `pkg/mcp`, `pkg/runner`, `pkg/skills`, `pkg/telemetry`,
   `pkg/tools/vcs`

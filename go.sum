@@ -176,8 +176,8 @@ github.com/go-steer/core-models v0.17.2 h1:zShwt9/H6BbY6iCqu5YrvHqagMd0U8jnqOnf0
 github.com/go-steer/core-models v0.17.2/go.mod h1:X2gWKaJIXaiiqq+zAvip/L3adTXoZCdNrrfpn1rvs3w=
 github.com/go-steer/core-models/adkv2 v0.17.2 h1:8a7wiZC9Xn+x6Z+CEiJk8sEYwEybstaif39vEhjbSHM=
 github.com/go-steer/core-models/adkv2 v0.17.2/go.mod h1:q4oYGFz0fVubTXFXlSalMvQjKdbnK0zvh/mTG+wX0LA=
-github.com/go-steer/core-tui v0.31.0 h1:VvilRrsW2+f1L2+dhVtV8JP2M94dIfSOtNfGdNExH9w=
-github.com/go-steer/core-tui v0.31.0/go.mod h1:GZbOe/ZDGUjce7KizaPsNfz8R6OzEK69sZMvijIF4Zk=
+github.com/go-steer/core-tui v0.32.0 h1:AgtqJaVWI5jHsbK6lVo/YgHiQ+Q39UhzMjTgB+iCXcA=
+github.com/go-steer/core-tui v0.32.0/go.mod h1:GZbOe/ZDGUjce7KizaPsNfz8R6OzEK69sZMvijIF4Zk=
 github.com/go-steer/core-vcs v1.2.0 h1:rXwmyMQxPMQK/NfJd/QYHcNGneYy0YDSqFn1RS4N9EI=
 github.com/go-steer/core-vcs v1.2.0/go.mod h1:ILrTjl9im6cCW4QLIDFAusJn0b83chUkG4IVjjCGW5o=
 github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=

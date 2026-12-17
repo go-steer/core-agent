@@ -12,10 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Frozen cross-boundary import edges (docs/code-map-design.md#CM-6).
+# Frozen cross-boundary import edges (docs/code-map-design.md#CM-6, #CM-8).
+#
+# Status: draft verdicts (CM-8, #1687) — awaiting maintainer sign-off.
+# Signed off: PENDING (@mastersingh24, YYYY-MM-DD, <short-sha>)
 #
 # Format:
-#   <category> <from-pkg> -> <to-pkg> # <verdict / reason>
+#   <category> <from-pkg> -> <to-pkg> # <verdict> — <reason>
+#
+# Verdicts (docs/code-map-design.md#CM-8):
+#   intended — <one-sentence reason the edge is deliberate>
+#   debt (<issue>) — <one-sentence reason and cleanup target>
 #
 # Categories:
 #   pkg-to-internal          Any pkg/... package importing a top-level
@@ -26,7 +33,6 @@
 #
 # Every entry MUST carry a non-empty `# <reason>` comment so adding a new
 # edge records why it is needed (docs/code-map-design.md, settled decision 17).
-# Baseline edges are marked `unclassified` until triaged in CM-8 (#1687).
 #
 # Enforced bidirectionally by internal/testutil/imports_test.go
 # (TestCrossBoundaryEdgeRatchet):
@@ -34,38 +40,38 @@
 #   - A listed edge that no longer exists fails CI (delete it to tighten
 #     the ratchet).
 
-# --- pkg/ -> top-level internal/ (10 edges) ---
-pkg-to-internal pkg/agent -> internal/effects # unclassified (baseline; triage in #1687)
-pkg-to-internal pkg/attach -> internal/subagentlog # unclassified (baseline; triage in #1687)
-pkg-to-internal pkg/attach -> internal/version # unclassified (baseline; triage in #1687)
-pkg-to-internal pkg/compose -> internal/effects # unclassified (baseline; triage in #1687)
-pkg-to-internal pkg/compose -> internal/monitor # unclassified (baseline; triage in #1687)
-pkg-to-internal pkg/compose -> internal/notify # unclassified (baseline; triage in #1687)
-pkg-to-internal pkg/evals -> internal/effects # unclassified (baseline; triage in #1687)
-pkg-to-internal pkg/evals -> internal/modeltext # unclassified (baseline; triage in #1687)
-pkg-to-internal pkg/evals/judge -> internal/modeltext # unclassified (baseline; triage in #1687)
-pkg-to-internal pkg/tools/peer -> internal/attachclient # unclassified (baseline; triage in #1687)
+# --- pkg/ -> top-level internal/ (10 edges: 7 intended, 3 debt) ---
+pkg-to-internal pkg/agent -> internal/effects # intended — pkg/agent uses internal/effects strictly inside unexported durable-gate and crash-tail repair helpers without exposing internal types.
+pkg-to-internal pkg/attach -> internal/subagentlog # intended — pkg/attach (unsupported) delegates subagent event-log reads to internal/subagentlog inside unexported HTTP handlers without exposing internal types.
+pkg-to-internal pkg/attach -> internal/version # intended — pkg/attach reads the build version string from internal/version to stamp A2A agent cards, SSE headers, and capabilities responses.
+pkg-to-internal pkg/compose -> internal/effects # debt (#1687; follow-up issue needed) — pkg/compose leaks internal/effects types in exported signatures (BuildEffectPredicate, ResolveDanglingScan, and IsReadOnly fields on AutoContinueConfig/AutoResumeConfig/DurableGateDeps/SessionFactoryDeps), preventing external callers from naming them.
+pkg-to-internal pkg/compose -> internal/monitor # debt (#1687; follow-up issue needed) — pkg/compose leaks *internal/monitor.Set in exported methods (MonitorCollector.LastCycle, Notifier.AfterCycle), blocking external callers from naming the type.
+pkg-to-internal pkg/compose -> internal/notify # debt (#1687; follow-up issue needed) — pkg/compose leaks internal/notify.Ref in the exported NotifierSender interface (wired via NotifierConfig.Client), preventing external modules from implementing it.
+pkg-to-internal pkg/evals -> internal/effects # intended — pkg/evals reuses internal/effects's tool-class predicate internally in trace scoring to match runtime mutation semantics without exposing internal types.
+pkg-to-internal pkg/evals -> internal/modeltext # intended — pkg/evals calls internal/modeltext.Text internally to extract non-thought model output consistently with the runtime without exposing internal types.
+pkg-to-internal pkg/evals/judge -> internal/modeltext # intended — pkg/evals/judge calls internal/modeltext.Text internally to extract non-thought judge response text without exposing internal types.
+pkg-to-internal pkg/tools/peer -> internal/attachclient # intended — pkg/tools/peer (unsupported) reuses internal/attachclient internally for peer attach RPCs without duplicating the HTTP client or exposing internal types.
 
-# --- promised -> unsupported (22 edges, per dev/api-surface.txt) ---
-promised-to-unsupported pkg/agent -> pkg/approval # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/agent -> pkg/auth # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/agent -> pkg/memory/memtools # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/agent -> pkg/modeltier # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/agent/autonomous -> pkg/auth # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/agent/background -> pkg/approval # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/config -> pkg/hooks # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/config -> pkg/modeltier # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/config -> pkg/taskclass # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/evals -> pkg/approval # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/eventlog -> pkg/approval # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/instruction -> pkg/childenv # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/mcp -> pkg/agentenv # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/mcp -> pkg/childenv # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/mcp -> pkg/digest # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/models -> pkg/agentenv # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/models/profiles -> pkg/agentenv # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/permissions -> pkg/childenv # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/runner -> pkg/attach # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/tools -> pkg/childenv # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/tools -> pkg/digest # unclassified (baseline; triage in #1687)
-promised-to-unsupported pkg/tools -> pkg/tools/alert # unclassified (baseline; triage in #1687)
+# --- promised -> unsupported (22 edges: 14 intended, 8 debt; per dev/api-surface.txt) ---
+promised-to-unsupported pkg/agent -> pkg/approval # intended — pkg/agent wires the durable write-gate plugin and parses confirmation payloads internally without exposing pkg/approval types in its promised API.
+promised-to-unsupported pkg/agent -> pkg/auth # debt (#1313) — pkg/agent exposes unsupported pkg/auth.Caller on six exported Inject/Queue/ResumeWith methods while pkg/auth migrates to go-steer/purser.
+promised-to-unsupported pkg/agent -> pkg/memory/memtools # intended — pkg/agent registers model-facing memory tools and checks permitted recall mounts internally without exposing pkg/memory/memtools types.
+promised-to-unsupported pkg/agent -> pkg/modeltier # intended — pkg/agent reads default compaction thresholds and model tier classification internally without exposing pkg/modeltier types.
+promised-to-unsupported pkg/agent/autonomous -> pkg/auth # debt (#1313) — pkg/agent/autonomous exposes unsupported pkg/auth.Caller on (*Handle).InjectAs while pkg/auth migrates to go-steer/purser.
+promised-to-unsupported pkg/agent/background -> pkg/approval # intended — pkg/agent/background checks approval.PluginName internally when forwarding write-gate plugins to spawned subagents without exposing pkg/approval types.
+promised-to-unsupported pkg/config -> pkg/hooks # debt (#1687; follow-up issue needed) — pkg/config.Config.Hooks directly exposes unsupported pkg/hooks.Config in the promised config schema; promote hooks.Config or isolate the schema type.
+promised-to-unsupported pkg/config -> pkg/modeltier # intended — pkg/config validates tier strings internally via modeltier.Tier.Validate without exposing pkg/modeltier types in its promised API.
+promised-to-unsupported pkg/config -> pkg/taskclass # intended — pkg/config resolves task-class model defaults internally via taskclass.ModelForTier without exposing pkg/taskclass types.
+promised-to-unsupported pkg/evals -> pkg/approval # debt (#1687; follow-up issue needed) — pkg/evals.ProposedChange re-exports unsupported pkg/approval.ProposedChange by type alias, tying eval callers to an unsupported struct.
+promised-to-unsupported pkg/eventlog -> pkg/approval # debt (#1687; follow-up issue needed) — pkg/eventlog exposes unsupported pkg/approval.Decision on DecisionStore and Handle methods; stabilize or decouple the persisted decision type.
+promised-to-unsupported pkg/instruction -> pkg/childenv # intended — pkg/instruction checks childenv.WithheldFile internally to block @include reads of credential files without exposing pkg/childenv types.
+promised-to-unsupported pkg/mcp -> pkg/agentenv # intended — pkg/mcp delegates env-var interpolation and injected Google auth detection to pkg/agentenv internally without exposing pkg/agentenv types.
+promised-to-unsupported pkg/mcp -> pkg/childenv # intended — pkg/mcp uses childenv.Environ internally to strip daemon credentials from stdio MCP child processes without exposing pkg/childenv types.
+promised-to-unsupported pkg/mcp -> pkg/digest # debt (#1687; follow-up issue needed) — pkg/mcp.DigestOptions exposes unsupported pkg/digest.Store and *pkg/digest.Result in its promised API; promote or narrow the digest seam.
+promised-to-unsupported pkg/models -> pkg/agentenv # intended — pkg/models detects and validates injected Google auth environment internally via pkg/agentenv without exposing pkg/agentenv types.
+promised-to-unsupported pkg/models/profiles -> pkg/agentenv # intended — pkg/models/profiles checks agentenv.InjectedGoogleAuth internally when probing available provider profiles without exposing pkg/agentenv types.
+promised-to-unsupported pkg/permissions -> pkg/childenv # intended — pkg/permissions shares credential-file path resolution and withholding with pkg/childenv internally without exposing pkg/childenv types.
+promised-to-unsupported pkg/runner -> pkg/attach # debt (#1687; follow-up issue needed) — pkg/runner imports the full unsupported HTTP/SSE pkg/attach server solely for ClassifyTurnError and TurnError* constants, which pkg/attach only re-exports from promised pkg/attach/wire; import pkg/attach/wire directly.
+promised-to-unsupported pkg/tools -> pkg/childenv # intended — pkg/tools uses pkg/childenv internally to strip daemon credentials and scope child subprocesses in bash and scion tools without exposing pkg/childenv types.
+promised-to-unsupported pkg/tools -> pkg/digest # debt (#1687; follow-up issue needed) — pkg/tools.DigestOptions and RetrieveRawOptions expose unsupported pkg/digest.Store and *pkg/digest.Result in the promised API; promote or narrow the digest seam.
+promised-to-unsupported pkg/tools -> pkg/tools/alert # intended — pkg/tools registers the optional webhook alert built-in via pkg/tools/alert internally, returning only the standard ADK tool.Tool interface.

@@ -10,6 +10,7 @@ This document defines which packages in `github.com/go-steer/core-agent/v3` carr
 2. **`TestEveryImportablePackageIsADecision` gates new packages.** Adding a new importable package under `pkg/` without classifying it in `dev/api-surface.txt` fails `go test ./internal/testutil`.
 3. **`dev/tools/verify-apidiff` gates incompatible changes to `promised` packages.** On every PR, CI compares each `promised` package against the nearest GA release tag (`v[1-9]*`, excluding `*-*` pre-releases) using `golang.org/x/exp/cmd/apidiff`.
 4. **Every `Deprecated:` doc comment in `pkg/` ends with `Removed in v<N>.<M>.`.** `TestDeprecationMarkersNameTheirRemoval` in `internal/testutil/deprecation_test.go` parses every non-test Go file under `pkg/` and fails on any `Deprecated:` paragraph without a concrete removal version.
+5. **Exposed `unsupported` types in `promised` APIs inherit the `promised` SemVer guarantee ([#1687](https://github.com/go-steer/core-agent/issues/1687)).** When a `promised` package exposes a type from an `unsupported` package in its exported signatures, struct fields, or type aliases, that exposed type and its exported surface are governed by the `promised` SemVer contract for the remainder of the major series. Unexposed symbols in the same `unsupported` package remain `unsupported`. New `promised` → `unsupported` imports are blocked by `TestCrossBoundaryEdgeRatchet` (`dev/cross-boundary-edges.txt`).
 
 ## Out of scope
 
@@ -75,7 +76,25 @@ Packages marked `unsupported` in `dev/api-surface.txt` live under `pkg/` so `cmd
 - `pkg/tools/peer` — peer-session messaging tools
 - `pkg/tools/vcs` — built-in `vcs_*` GitOps tool suite over `go-steer/core-vcs` (`#1490`)
 
-`unsupported` packages may change signatures between minor releases without a major version bump.
+`unsupported` packages may change signatures between minor releases without a major version bump, with one exception: a type that a `promised` package exposes in its exported API is covered by the `promised` guarantee, as the next section defines.
+
+### When a `promised` package exposes an `unsupported` type ([#1687](https://github.com/go-steer/core-agent/issues/1687))
+
+External consumers (such as `kube-agents`) that import only `promised` packages must be able to rely on SemVer without tracking internal package classifications. Accordingly:
+
+- **The `promised` contract wins for reachable types.** Any `unsupported` type referenced in a `promised` package's exported function/method signatures, struct fields, interface methods, or exported type aliases inherits the `promised` SemVer guarantee for the remainder of the major series (`v3.x`). Its exported fields, methods, and signatures cannot change incompatibly in minor or patch releases without a breaking-change acknowledgement. Note that `dev/tools/verify-apidiff` runs in single-package mode on `promised` packages only — it catches changes to a `promised` package's own references to those types, while field and method stability inside the referenced `unsupported` types is enforced by policy and code review (since running `apidiff` on `unsupported` packages is out of scope).
+- **Unexposed symbols in that `unsupported` package remain `unsupported`.** Symbols in the `unsupported` package that are not reachable from any `promised` package's exported API remain composition-only and may still change between minor releases.
+- **New import edges are gated; new exposures through an existing edge are not.** `TestCrossBoundaryEdgeRatchet` (`internal/testutil/imports_test.go`) freezes the `promised` → `unsupported` package-pair imports in [`dev/cross-boundary-edges.txt`](../dev/cross-boundary-edges.txt), so a new edge needs a stated reason. It does not look at signatures: a new exported exposure through an already-listed edge passes the test and is caught only in review. Existing API exposures are marked `debt` to be promoted to `promised` or decoupled before `v4.0`. The table lists the types each `promised` API names directly; types reachable through them (their field and method types) are covered by the same rule and are not enumerated here:
+
+| `promised` package | Exported symbol(s) | Exposed `unsupported` type(s) |
+|---|---|---|
+| `pkg/agent` | `(*Agent).InjectAs`, `InjectAsContext`, `InjectAsContextWithID`, `QueueAsContext`, `QueueAsContextWithID`, `ResumeWith` | `pkg/auth.Caller` |
+| `pkg/agent/autonomous` | `(*Handle).InjectAs` | `pkg/auth.Caller` |
+| `pkg/config` | `Config.Hooks` | `pkg/hooks.Config` |
+| `pkg/evals` | `ProposedChange` (type alias) | `pkg/approval.ProposedChange` |
+| `pkg/eventlog` | `(*DecisionStore).RecordDecision`, `ListDecisions`; `(*Handle).RecordDecision`, `SessionDecisions` | `pkg/approval.Decision` |
+| `pkg/mcp` | `DigestOptions.Store`, `DigestOptions.OnResult` | `pkg/digest.Store`, `*pkg/digest.Result` |
+| `pkg/tools` | `DigestOptions.Store`, `DigestOptions.OnResult`; `RetrieveRawOptions.Store` | `pkg/digest.Store`, `*pkg/digest.Result` |
 
 ---
 

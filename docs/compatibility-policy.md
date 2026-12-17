@@ -76,7 +76,7 @@ Packages marked `unsupported` in `dev/api-surface.txt` live under `pkg/` so `cmd
 - `pkg/tools/peer` — peer-session messaging tools
 - `pkg/tools/vcs` — built-in `vcs_*` GitOps tool suite over `go-steer/core-vcs` (`#1490`)
 
-`unsupported` packages may change signatures between minor releases without a major version bump.
+`unsupported` packages may change signatures between minor releases without a major version bump, with one exception: a type that a `promised` package exposes in its exported API is covered by the `promised` guarantee, as the next section defines.
 
 ### When a `promised` package exposes an `unsupported` type ([#1687](https://github.com/go-steer/core-agent/issues/1687))
 
@@ -84,7 +84,7 @@ External consumers (such as `kube-agents`) that import only `promised` packages 
 
 - **The `promised` contract wins for reachable types.** Any `unsupported` type referenced in a `promised` package's exported function/method signatures, struct fields, interface methods, or exported type aliases inherits the `promised` SemVer guarantee for the remainder of the major series (`v3.x`). Its exported fields, methods, and signatures cannot change incompatibly in minor or patch releases without a breaking-change acknowledgement. Note that `dev/tools/verify-apidiff` runs in single-package mode on `promised` packages only — it catches changes to a `promised` package's own references to those types, while field and method stability inside the referenced `unsupported` types is enforced by policy and code review (since running `apidiff` on `unsupported` packages is out of scope).
 - **Unexposed symbols in that `unsupported` package remain `unsupported`.** Symbols in the `unsupported` package that are not reachable from any `promised` package's exported API remain composition-only and may still change between minor releases.
-- **No new cross-boundary leakage.** `TestCrossBoundaryEdgeRatchet` (`internal/testutil/imports_test.go`) freezes all `promised` → `unsupported` imports in [`dev/cross-boundary-edges.txt`](../dev/cross-boundary-edges.txt). Existing API exposures are marked `debt` to be promoted to `promised` or decoupled before `v4.0`:
+- **New import edges are gated; new exposures through an existing edge are not.** `TestCrossBoundaryEdgeRatchet` (`internal/testutil/imports_test.go`) freezes the `promised` → `unsupported` package-pair imports in [`dev/cross-boundary-edges.txt`](../dev/cross-boundary-edges.txt), so a new edge needs a stated reason. It does not look at signatures: a new exported exposure through an already-listed edge passes the test and is caught only in review. Existing API exposures are marked `debt` to be promoted to `promised` or decoupled before `v4.0`. The table lists the types each `promised` API names directly; types reachable through them (their field and method types) are covered by the same rule and are not enumerated here:
 
 | `promised` package | Exported symbol(s) | Exposed `unsupported` type(s) |
 |---|---|---|

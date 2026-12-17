@@ -89,12 +89,13 @@ tmux_new_window() {
 # drives it over the attach API — curl, ./run.sh inject, core-agent-tui —
 # never from its own tmux window. It used to run in REPL mode, from
 # when a TTY meant a line REPL whose loop picked up an inject. A TTY
-# now means the embedded TUI, and an idle embedded TUI does not start
-# a turn on a wake (go-steer/core-tui#375). So every message sent from
-# core-agent-tui sat in the inbox and its spinner ran forever (Session
-# E, 2026-10-13). --no-repl hands the session to the daemon's wake
-# loop, which takes the turn. The echo provider replies trivially; the
-# live-tail value is observing the event stream, not the model output.
+# now means the embedded TUI, which prior to go-steer/core-tui#375
+# (fixed in core-tui v0.32.1) did not start a turn on an idle wake, so
+# every message sent from core-agent-tui sat in the inbox and its
+# spinner ran forever (Session E, 2026-10-13). --no-repl keeps the
+# attach-only daemon on the wake loop directly without an interactive
+# TUI. The echo provider replies trivially; the live-tail value is
+# observing the event stream, not the model output.
 spawn_agent() {
     local name="$1"; shift
     local extra_flags="$*"

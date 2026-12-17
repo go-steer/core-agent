@@ -15,7 +15,7 @@ require (
 	github.com/go-logr/stdr v1.2.2
 	github.com/go-steer/core-models v0.17.2
 	github.com/go-steer/core-models/adkv2 v0.17.2
-	github.com/go-steer/core-tui v0.32.0
+	github.com/go-steer/core-tui v0.32.1
 	github.com/go-steer/core-vcs v1.2.0
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0

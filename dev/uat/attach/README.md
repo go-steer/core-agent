@@ -490,9 +490,7 @@ sleep 1
 
 - Type `what is 2+2?` + Enter.
 - **Verify:** your text appears as `❯ what is 2+2?`, and the echo provider's reply appears below it within a second or two, with nobody touching the hub.
-- If the spinner just runs and no reply comes, the hub is not running `--no-repl` (an old `run.sh`, or a hub
-  started by hand). Its embedded TUI is holding the session, and the message waits in its inbox.
-  go-steer/core-tui#379 covers the spinner never stopping.
+- If the spinner just runs and no reply comes, check that the hub is running `--no-repl` (or on `core-tui` v0.32.1+, which fixed idle-wake auto-continue in go-steer/core-tui#375 and `/abandon` spinner cleanup in go-steer/core-tui#379).
 - The header's usage readout updates (the echo provider may report 0 tokens; with `MODEL=vertex` you'll see real numbers).
 
 ### E4. Slash commands

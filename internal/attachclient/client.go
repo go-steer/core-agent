@@ -275,14 +275,22 @@ func (c *Client) ListSessions(ctx context.Context) ([]SessionDescriptor, error) 
 }
 
 // NewSessionResponse mirrors the attach server's POST /sessions
-// 201 body — the new session's triple plus the absolute URL the
-// client should attach to (events / inject / status / etc. live
-// underneath).
+// 201 body — the new session's triple, the absolute URL the client
+// should attach to (events / inject / status / etc. live underneath),
+// and the daemon's /inject + /resume request-body cap.
 type NewSessionResponse struct {
 	AppName   string `json:"app"`
 	UserID    string `json:"user"`
 	SessionID string `json:"sessionID"`
 	URL       string `json:"url"`
+	// MaxInjectBytes is the daemon's resolved POST /inject and
+	// POST /resume body cap in bytes (#1678). Zero when talking to
+	// an older daemon that omits the field; callers should assume
+	// the pre-#1676 fixed 8 KiB cap in that case. Tagged omitempty
+	// so test fakes serializing a zero-cap NewSessionResponse emit
+	// the pre-#1678 v1 shape rather than a misleading 0; decoding
+	// ignores omitempty.
+	MaxInjectBytes int64 `json:"max_inject_bytes,omitempty"`
 }
 
 // NewSession calls POST <base>/sessions to create a fresh session

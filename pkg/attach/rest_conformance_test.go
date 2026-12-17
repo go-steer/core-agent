@@ -122,17 +122,83 @@ func TestConformance_RESTSessionsListV2(t *testing.T) {
 		resp)
 }
 
-func TestConformance_RESTCreateSessionV1(t *testing.T) {
+// TestConformance_RESTCreateSessionV2 pins the POST /sessions 201
+// response as of protocol 1.22.0 (#1678): it carries `max_inject_bytes`
+// so machine callers know the daemon's /inject and /resume body cap
+// without guessing or opening an /events stream.
+func TestConformance_RESTCreateSessionV2(t *testing.T) {
 	t.Parallel()
 	resp := createSessionResponse{
+		AppName:        "core-agent",
+		UserID:         "alice@example.com",
+		SessionID:      "s-1a2b3c",
+		URL:            "http://daemon.example.com:8844/sessions/core-agent/s-1a2b3c",
+		MaxInjectBytes: DefaultMaxInjectBytes,
+	}
+	assertMatchesConformanceFixture(t,
+		"testdata/conformance/rest-create-session-v2.json",
+		resp)
+}
+
+// TestConformance_RESTCreateSessionV1_StillDecodes keeps the frozen v1
+// fixture honest in the direction it still travels: a client decoding a
+// pre-#1678 daemon's 201 response (which omits `max_inject_bytes`).
+// Decoding must populate every original field and leave MaxInjectBytes
+// zero — the caller's signal to assume the pre-#1676 8 KiB cap.
+func TestConformance_RESTCreateSessionV1_StillDecodes(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("testdata/conformance/rest-create-session-v1.json")
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	var got createSessionResponse
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("decode v1 fixture: %v", err)
+	}
+	want := createSessionResponse{
 		AppName:   "core-agent",
 		UserID:    "alice@example.com",
 		SessionID: "s-1a2b3c",
 		URL:       "http://daemon.example.com:8844/sessions/core-agent/s-1a2b3c",
 	}
-	assertMatchesConformanceFixture(t,
-		"testdata/conformance/rest-create-session-v1.json",
-		resp)
+	if got != want {
+		t.Errorf("v1 fixture decodes to\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+// TestConformance_RESTCreateSessionV2_LiveHandlerAgreesWithFixture
+// drives the REAL createSession handler and verifies its JSON key set
+// matches rest-create-session-v2.json and carries DefaultMaxInjectBytes
+// when no custom cap is set.
+func TestConformance_RESTCreateSessionV2_LiveHandlerAgreesWithFixture(t *testing.T) {
+	t.Parallel()
+	fs := &factoryStub{produce: func(_ auth.Caller) Registrant {
+		return &stubRegistrant{app: "core-agent", user: "alice@example.com", sid: "s-live"}
+	}}
+	h := &handlers{reg: NewSessionRegistry(), pool: newBroadcasterPool(), factory: fs.Factory()}
+	r, rr := newCreateRequest(t, auth.Caller{Identity: "alice@example.com"})
+	h.createSession(rr, r)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("createSession status = %d, body: %s", rr.Code, rr.Body.String())
+	}
+
+	var live, fixture map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &live); err != nil {
+		t.Fatalf("unmarshal live response: %v", err)
+	}
+	fixtureBytes, err := os.ReadFile("testdata/conformance/rest-create-session-v2.json")
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	if err := json.Unmarshal(fixtureBytes, &fixture); err != nil {
+		t.Fatalf("unmarshal fixture: %v", err)
+	}
+	if got, want := sortedKeys(live), sortedKeys(fixture); !reflect.DeepEqual(got, want) {
+		t.Errorf("live POST /sessions keys = %v, want %v (body: %s)", got, want, rr.Body.String())
+	}
+	if got := live["max_inject_bytes"]; got != float64(DefaultMaxInjectBytes) {
+		t.Errorf("live max_inject_bytes = %v, want %d", got, DefaultMaxInjectBytes)
+	}
 }
 
 // TestConformance_RESTSessionACLV1 pins the GET/PATCH

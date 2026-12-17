@@ -91,6 +91,8 @@ type harnessConfig struct {
 	withFactory bool
 	// gate, when set, is the registered agent's permission gate.
 	gate *permissions.Gate
+	// maxInjectBytes overrides attach.Options.MaxInjectBytes when non-zero.
+	maxInjectBytes int64
 }
 
 // newRPCHarness stands up a real attach.Server on 127.0.0.1:0 with a
@@ -133,6 +135,7 @@ func newRPCHarness(t *testing.T, cfg harnessConfig) *rpcHarness {
 		Auth:            attach.AuthConfig{BearerToken: testToken},
 		DefaultCaller:   auth.Caller{Identity: "op@local"},
 		ShutdownTimeout: 2 * time.Second,
+		MaxInjectBytes:  cfg.maxInjectBytes,
 	}
 	if cfg.withFactory {
 		var n atomic.Int64
@@ -264,6 +267,9 @@ func TestClientNewSession_CreatesOwnedSession(t *testing.T) {
 	if !strings.HasPrefix(resp.URL, "http://") || !strings.HasSuffix(resp.URL, wantSuffix) {
 		t.Errorf("URL = %q, want http://<host>%s", resp.URL, wantSuffix)
 	}
+	if resp.MaxInjectBytes != attach.DefaultMaxInjectBytes {
+		t.Errorf("MaxInjectBytes = %d, want %d", resp.MaxInjectBytes, attach.DefaultMaxInjectBytes)
+	}
 
 	// The new session is immediately visible to ListSessions — the
 	// decoded response and the registry agree.
@@ -273,6 +279,48 @@ func TestClientNewSession_CreatesOwnedSession(t *testing.T) {
 	}
 	if len(rows) != 2 {
 		t.Errorf("ListSessions after create returned %d rows, want 2: %+v", len(rows), rows)
+	}
+}
+
+func TestClientNewSession_ConfiguredMaxInjectBytes(t *testing.T) {
+	t.Parallel()
+	const customCap int64 = 16 * 1024
+	h := newRPCHarness(t, harnessConfig{withFactory: true, maxInjectBytes: customCap})
+
+	resp, err := h.client.NewSession(context.Background())
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	if resp.MaxInjectBytes != customCap {
+		t.Errorf("MaxInjectBytes = %d, want %d", resp.MaxInjectBytes, customCap)
+	}
+}
+
+func TestClientNewSession_LegacyServerWithoutMaxInjectBytes(t *testing.T) {
+	t.Parallel()
+	// Pre-#1678 daemons omit max_inject_bytes; client must decode cleanly
+	// with MaxInjectBytes == 0 so callers fall back to the 8 KiB assumption.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"app":"core-agent","user":"alice@example.com","sessionID":"s-v1","url":"http://example/sessions/core-agent/s-v1"}`))
+	}))
+	defer srv.Close()
+
+	parsed, err := ParseURL(srv.URL)
+	if err != nil {
+		t.Fatalf("ParseURL: %v", err)
+	}
+	c := New(parsed, "", 5*time.Second)
+	resp, err := c.NewSession(context.Background())
+	if err != nil {
+		t.Fatalf("NewSession against legacy v1 server: %v", err)
+	}
+	if resp.SessionID != "s-v1" {
+		t.Errorf("SessionID = %q, want s-v1", resp.SessionID)
+	}
+	if resp.MaxInjectBytes != 0 {
+		t.Errorf("MaxInjectBytes = %d, want 0 when server omits the field", resp.MaxInjectBytes)
 	}
 }
 

@@ -383,6 +383,16 @@ package attach
 // the dropped keys are optional timestamps that carried no value when
 // zero, and the frozen rest-status-v1 fixture keeps decoding identically
 // alongside rest-status-v2.
+//
+// v1.22.0 (#1678) also adds `max_inject_bytes` to the `POST /sessions`
+// 201 response, reporting the daemon's resolved `/inject` and `/resume`
+// request-body cap in bytes (DefaultMaxInjectBytes = 65536 by default,
+// or configured `attach.max_inject_bytes` up to MaxInjectBytesCeiling).
+// Machine callers that create a session and immediately POST `/inject`
+// read it directly without opening an `/events` stream; a caller seeing
+// no field assumes the pre-#1676 fixed 8 KiB cap. Additive — pinned by
+// `rest-create-session-v2.json` while `rest-create-session-v1.json`
+// stays frozen for decode compatibility.
 const protocolVersion = "1.22.0"
 
 // supportedEventTypes lists every event type this server emits.

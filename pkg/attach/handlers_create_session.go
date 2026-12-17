@@ -25,7 +25,9 @@ import (
 // createSessionResponse is the JSON body returned by POST /sessions
 // on success. AppName + SessionID identify the new session; URL is
 // the per-session base URL the client should subsequently address
-// (events / inject / status / etc. live underneath it).
+// (events / inject / status / etc. live underneath it); MaxInjectBytes
+// advertises the body cap enforced on POST /inject and POST /resume
+// (#1678).
 type createSessionResponse struct {
 	AppName   string `json:"app"`
 	UserID    string `json:"user"`
@@ -42,6 +44,14 @@ type createSessionResponse struct {
 	// Use it as-is; if you must have a base, parse it and take what
 	// you need rather than prefixing.
 	URL string `json:"url"`
+	// MaxInjectBytes is the resolved request-body cap (in bytes) that
+	// this daemon enforces on POST /inject and POST /resume — either
+	// Options.MaxInjectBytes or DefaultMaxInjectBytes (#1678). Machine
+	// callers read it on session creation so they can fit their first
+	// inject without guessing or risking a 400. Always populated (no
+	// omitempty); callers talking to an older daemon where the key is
+	// absent should assume the pre-#1676 fixed 8 KiB cap.
+	MaxInjectBytes int64 `json:"max_inject_bytes"`
 }
 
 // createSession is the POST /sessions handler. The endpoint is the
@@ -137,10 +147,11 @@ func (h *handlers) createSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, createSessionResponse{
-		AppName:   entry.AppName,
-		UserID:    entry.UserID,
-		SessionID: entry.SessionID,
-		URL:       sessionURL(r, entry),
+		AppName:        entry.AppName,
+		UserID:         entry.UserID,
+		SessionID:      entry.SessionID,
+		URL:            sessionURL(r, entry),
+		MaxInjectBytes: h.maxInjectBytes(),
 	})
 }
 

@@ -76,7 +76,8 @@ with the old fixture kept frozen.
 |---|---|---|
 | `rest-sessions-list-v1.json` | `GET /sessions` (the `{"sessions": [...]}` envelope; one `active` + one `idle` row) | v1 |
 | `rest-sessions-list-v2.json` | `GET /sessions` with the optional `title` on rows (protocol 1.6.0, #808) — the titled row pins the field name, the untitled one pins its absence | v2 |
-| `rest-create-session-v1.json` | `POST /sessions` → 201 body | v1 |
+| `rest-create-session-v1.json` | `POST /sessions` → 201 body. Frozen: no longer emitted, still decoded (`TestConformance_RESTCreateSessionV1_StillDecodes`) | v1 |
+| `rest-create-session-v2.json` | `POST /sessions` → 201 body with `max_inject_bytes` advertising the daemon's `/inject` and `/resume` body cap (protocol 1.22.0, #1678) | v2 |
 | `rest-whoami-v1.json` | `GET /whoami` (asserted-proxy variant — populates the `omitempty` fields) | v1 |
 | `rest-subagent-events-v1.json` | `GET /sessions/{app}/{sid}/agents/{name}/events` (a truncated page — populates `next_since` + `truncated`). Frozen: no longer emitted, still decoded (`TestConformance_RESTSubagentEventsV1_StillDecodes`) | v1 |
 | `rest-subagent-events-v2.json` | Same endpoint and envelope under ADK v2: the embedded `event` uses ADK's camelCase keys with zero values omitted (`"id"`, `"content"`, `"invocationId"`, `"actions": {}`) instead of v1's untagged `"ID"`, `"Content"`, … with every zero field spelled out. The same change reaches every SSE `agent` frame | v2 |
@@ -98,6 +99,13 @@ title, not a session whose title is `""`. Clients fall back to the
 session ID, which is what they showed before v2 existed — and they will
 take that path often (pre-1.6.0 daemons, sessions before their first
 turn, deployments with titling switched off).
+
+`max_inject_bytes` on `rest-create-session-v2.json` is always present
+and positive — it reports the daemon's resolved `/inject` and `/resume`
+request-body limit in bytes (`65536` by default, or configured
+`attach.max_inject_bytes` up to `131072`). Callers talking to an older
+daemon that emits the frozen v1 shape (without `max_inject_bytes`)
+should assume the pre-#1676 fixed 8 KiB cap.
 
 `viewers` and `contributors` on the ACL fixture are the opposite
 convention to `title`: always present, `[]` rather than `null` when

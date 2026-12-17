@@ -133,6 +133,9 @@ func TestCreateSession_HappyPathStampsOwner(t *testing.T) {
 	if resp.URL != "http://core-agent.example:7777/sessions/core-agent/sess-new-1" {
 		t.Errorf("URL: got %q", resp.URL)
 	}
+	if resp.MaxInjectBytes != DefaultMaxInjectBytes {
+		t.Errorf("MaxInjectBytes: got %d, want DefaultMaxInjectBytes (%d)", resp.MaxInjectBytes, DefaultMaxInjectBytes)
+	}
 
 	// Confirm the registry has the entry, owned by alice.
 	entries := reg.List()
@@ -280,5 +283,69 @@ func TestCreateSession_DuplicateTripleReturns409(t *testing.T) {
 	h.createSession(rr, r)
 	if rr.Code != http.StatusConflict {
 		t.Errorf("triple collision: expected 409, got %d (body: %s)", rr.Code, rr.Body.String())
+	}
+}
+
+// TestCreateSession_AdvertisesMaxInjectBytes verifies that POST /sessions
+// returns the daemon's resolved /inject body cap — both the 64 KiB default
+// and configured Options.MaxInjectBytes values — and that the advertised
+// limit matches what POST /inject actually enforces on the created session
+// (#1678).
+func TestCreateSession_AdvertisesMaxInjectBytes(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		opt  int64
+		want int64
+	}{
+		{"default", 0, DefaultMaxInjectBytes},
+		{"lowered_16KiB", 16 * 1024, 16 * 1024},
+		{"ceiling_128KiB", MaxInjectBytesCeiling, MaxInjectBytesCeiling},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reg := NewSessionRegistry()
+			fs := &factoryStub{produce: func(_ auth.Caller) Registrant {
+				return &stubRegistrant{app: "core-agent", user: "u", sid: "sess-" + tc.name}
+			}}
+			base, cleanup := startTestServerOpts(t, reg, Options{
+				DefaultCaller:  auth.Caller{Identity: "lookout@example.com"},
+				SessionFactory: fs.Factory(),
+				MaxInjectBytes: tc.opt,
+			})
+			t.Cleanup(cleanup)
+
+			code, body := postBody(t, base+"/sessions", nil)
+			if code != http.StatusCreated {
+				t.Fatalf("POST /sessions status = %d, want 201 (body: %s)", code, body)
+			}
+			var resp createSessionResponse
+			if err := json.Unmarshal([]byte(body), &resp); err != nil {
+				t.Fatalf("unmarshal create response: %v (body: %s)", err, body)
+			}
+			if resp.MaxInjectBytes != tc.want {
+				t.Fatalf("max_inject_bytes = %d, want %d (body: %s)", resp.MaxInjectBytes, tc.want, body)
+			}
+			// Verify the advertised cap is the exact boundary enforced by /inject.
+			assertCap(t, resp.URL+"/inject", "message", resp.MaxInjectBytes)
+		})
+	}
+}
+
+func TestCreateSession_NoOmitEmptyOnMaxInjectBytes(t *testing.T) {
+	t.Parallel()
+	raw, err := json.Marshal(createSessionResponse{
+		AppName:   "core-agent",
+		UserID:    "u",
+		SessionID: "s1",
+		URL:       "/sessions/core-agent/s1",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	const wantKey = `"max_inject_bytes":0`
+	if !strings.Contains(string(raw), wantKey) {
+		t.Errorf("zero createSessionResponse = %s, want %s present (no omitempty)", raw, wantKey)
 	}
 }

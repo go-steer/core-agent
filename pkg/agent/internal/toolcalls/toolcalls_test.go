@@ -23,6 +23,8 @@ import (
 
 	adkmodel "google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/genai"
 )
 
@@ -58,6 +60,10 @@ func TestRecordsCallsInOrderWithArgs(t *testing.T) {
 		&genai.FunctionCall{ID: "a", Name: "kubectl_get", Args: map[string]any{"kind": "deployment", "name": "emailservice"}},
 		&genai.FunctionCall{ID: "b", Name: "kubectl_logs", Args: map[string]any{"pod": "emailservice-abc"}},
 	))
+	r.Observe(responseEvent(
+		&genai.FunctionResponse{ID: "a", Name: "kubectl_get", Response: map[string]any{"output": "ok"}},
+		&genai.FunctionResponse{ID: "b", Name: "kubectl_logs", Response: map[string]any{"output": "ok"}},
+	))
 
 	got := r.Calls()
 	if len(got) != 2 {
@@ -70,7 +76,7 @@ func TestRecordsCallsInOrderWithArgs(t *testing.T) {
 		t.Errorf("first call lost its arguments: %+v", got[0].Args)
 	}
 	if got[0].Error != "" {
-		t.Errorf("a call with no response yet reads as failed: %q", got[0].Error)
+		t.Errorf("a clean call reads as failed: %q", got[0].Error)
 	}
 }
 
@@ -108,6 +114,7 @@ func TestPartialEventsAreNotCounted(t *testing.T) {
 	r.Observe(chunk)
 	r.Observe(chunk)
 	r.Observe(callEvent(&genai.FunctionCall{ID: "a", Name: "kubectl_get"}))
+	r.Observe(responseEvent(&genai.FunctionResponse{ID: "a", Response: map[string]any{"output": "ok"}}))
 
 	if got := r.Calls(); len(got) != 1 {
 		t.Fatalf("recorded %d calls from one streamed call, want 1: %+v", len(got), got)
@@ -123,6 +130,10 @@ func TestSkippedToolsAreNotRecorded(t *testing.T) {
 		&genai.FunctionCall{ID: "a", Name: "kubectl_get"},
 		&genai.FunctionCall{ID: "b", Name: "RETURN_RESULT", Args: map[string]any{"result": "a long prose report"}},
 	))
+	r.Observe(responseEvent(
+		&genai.FunctionResponse{ID: "a", Response: map[string]any{"output": "ok"}},
+		&genai.FunctionResponse{ID: "b", Response: map[string]any{"status": "ok"}},
+	))
 
 	got := r.Calls()
 	if len(got) != 1 {
@@ -134,18 +145,21 @@ func TestSkippedToolsAreNotRecorded(t *testing.T) {
 }
 
 func TestSkippedCallsOutcomeCannotLandOnAnotherCall(t *testing.T) {
-	// Regression guard on the byID map: a skipped call records no
-	// index, so its response must find nothing rather than falling
+	// Regression guard on the pending map: a skipped call records no
+	// entry, so its response must find nothing rather than falling
 	// through onto whichever call happens to be there.
 	r := Recorder{Skip: []string{"return_result"}}
 	r.Observe(callEvent(
 		&genai.FunctionCall{ID: "a", Name: "kubectl_get"},
 		&genai.FunctionCall{ID: "b", Name: "return_result"},
 	))
-	r.Observe(responseEvent(&genai.FunctionResponse{ID: "b", Response: map[string]any{"error": "boom"}}))
+	r.Observe(responseEvent(
+		&genai.FunctionResponse{ID: "a", Response: map[string]any{"output": "ok"}},
+		&genai.FunctionResponse{ID: "b", Response: map[string]any{"error": "boom"}},
+	))
 
-	if got := r.Calls(); got[0].Error != "" {
-		t.Errorf("a skipped call's failure was attributed to %q: %q", got[0].Tool, got[0].Error)
+	if got := r.Calls(); len(got) != 1 || got[0].Error != "" {
+		t.Errorf("a skipped call's failure was attributed to another call: %+v", got)
 	}
 }
 
@@ -156,6 +170,7 @@ func TestOversizedArgumentsAreShortenedAndSaySo(t *testing.T) {
 		ID: "a", Name: "bash",
 		Args: map[string]any{"command": big, "timeout": 30},
 	}))
+	r.Observe(responseEvent(&genai.FunctionResponse{ID: "a", Response: map[string]any{"output": "ok"}}))
 
 	got := r.Calls()[0]
 	cmd, ok := got.Args["command"].(string)
@@ -183,6 +198,7 @@ func TestTruncationLeavesValidUTF8(t *testing.T) {
 		ID: "a", Name: "bash",
 		Args: map[string]any{"command": strings.Repeat("é", 4000)},
 	}))
+	r.Observe(responseEvent(&genai.FunctionResponse{ID: "a", Response: map[string]any{"output": "ok"}}))
 
 	cmd := r.Calls()[0].Args["command"].(string)
 	if !utf8.ValidString(cmd) {
@@ -196,6 +212,7 @@ func TestRecordedArgumentsDoNotAliasTheEvent(t *testing.T) {
 	args := map[string]any{"name": "emailservice"}
 	var r Recorder
 	r.Observe(callEvent(&genai.FunctionCall{ID: "a", Name: "kubectl_get", Args: args}))
+	r.Observe(responseEvent(&genai.FunctionResponse{ID: "a", Response: map[string]any{"output": "ok"}}))
 
 	r.Calls()[0].Args["name"] = "tampered"
 	if args["name"] != "emailservice" {
@@ -207,6 +224,7 @@ func TestCallsPastTheCapAreCountedNotSilentlyDropped(t *testing.T) {
 	r := Recorder{MaxCalls: 2}
 	for i := 0; i < 5; i++ {
 		r.Observe(callEvent(&genai.FunctionCall{ID: "x", Name: "kubectl_get"}))
+		r.Observe(responseEvent(&genai.FunctionResponse{ID: "x", Response: map[string]any{"output": "ok"}}))
 	}
 
 	if got := len(r.Calls()); got != 2 {
@@ -316,11 +334,134 @@ func TestARecordedCallIsSmallerThanTheReadItReplaces(t *testing.T) {
 		ID: "a", Name: "kubectl_get",
 		Args: map[string]any{"kind": "deployment", "name": "emailservice", "namespace": "online-boutique", "outputFormat": "yaml"},
 	}))
+	r.Observe(responseEvent(&genai.FunctionResponse{ID: "a", Response: map[string]any{"output": "ok"}}))
 	encoded, err := json.Marshal(r.Calls()[0])
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
 	if len(encoded) > 512 {
 		t.Errorf("one call record is %d bytes; it is meant to cost a fraction of the ~3,120-byte read it replaces", len(encoded))
+	}
+}
+
+func TestUnrespondedCallsAreNotRecorded(t *testing.T) {
+	// Regression for #1625: a FunctionCall on a turn that hits a budget
+	// before ADK dispatches tools never receives a FunctionResponse and
+	// must not be reported as having run.
+	var r Recorder
+	r.Observe(callEvent(
+		&genai.FunctionCall{ID: "a", Name: "read_file", Args: map[string]any{"path": "ran.go"}},
+		&genai.FunctionCall{ID: "b", Name: "read_file", Args: map[string]any{"path": "never_ran.go"}},
+	))
+	if got := r.Calls(); len(got) != 0 {
+		t.Fatalf("unresponded calls were recorded: %+v", got)
+	}
+	r.Observe(responseEvent(
+		&genai.FunctionResponse{ID: "a", Name: "read_file", Response: map[string]any{"content": "ok"}},
+	))
+	got := r.Calls()
+	if len(got) != 1 {
+		t.Fatalf("recorded %d calls, want only the 1 that responded: %+v", len(got), got)
+	}
+	if got[0].Args["path"] != "ran.go" {
+		t.Errorf("kept wrong call: %+v", got[0])
+	}
+}
+
+func TestUnrespondedCallsPastCapDoNotInflateDropped(t *testing.T) {
+	r := Recorder{MaxCalls: 2}
+	for _, id := range []string{"a", "b"} {
+		r.Observe(callEvent(&genai.FunctionCall{ID: id, Name: "read_file"}))
+		r.Observe(responseEvent(&genai.FunctionResponse{ID: id, Response: map[string]any{"ok": true}}))
+	}
+	// A third call emitted on a breaking turn never runs, so Dropped must
+	// stay 0 rather than claiming a third call was made.
+	r.Observe(callEvent(&genai.FunctionCall{ID: "c", Name: "read_file"}))
+	if r.Dropped() != 0 {
+		t.Fatalf("Dropped() = %d after unresponded call past cap, want 0", r.Dropped())
+	}
+	// Once a call past the cap actually responds, Dropped increments.
+	r.Observe(responseEvent(&genai.FunctionResponse{ID: "c", Response: map[string]any{"ok": true}}))
+	if r.Dropped() != 1 {
+		t.Fatalf("Dropped() = %d after responded call past cap, want 1", r.Dropped())
+	}
+}
+
+func TestDiscardPendingDropsStaleCallsAcrossPasses(t *testing.T) {
+	var r Recorder
+	// Pass 1 aborts before "x" executes.
+	r.Observe(callEvent(&genai.FunctionCall{ID: "x", Name: "read_file", Args: map[string]any{"pass": 1}}))
+	r.DiscardPending()
+
+	// Pass 2 reuses stub ID "x" and actually executes it.
+	r.Observe(callEvent(&genai.FunctionCall{ID: "x", Name: "read_file", Args: map[string]any{"pass": 2}}))
+	r.Observe(responseEvent(&genai.FunctionResponse{ID: "x", Response: map[string]any{"ok": true}}))
+
+	got := r.Calls()
+	if len(got) != 1 || got[0].Args["pass"] != 2 {
+		t.Fatalf("Calls() = %+v, want single pass-2 call", got)
+	}
+}
+
+func TestIDLessCallsMatchByNameOnlyWhenResponded(t *testing.T) {
+	var r Recorder
+	r.Observe(callEvent(
+		&genai.FunctionCall{Name: "read_file", Args: map[string]any{"path": "a.go"}},
+		&genai.FunctionCall{Name: "read_file", Args: map[string]any{"path": "b.go"}},
+	))
+	if got := r.Calls(); len(got) != 0 {
+		t.Fatalf("unresponded ID-less calls were recorded: %+v", got)
+	}
+	r.Observe(responseEvent(
+		&genai.FunctionResponse{Name: "read_file", Response: map[string]any{"error": "not found"}},
+	))
+	got := r.Calls()
+	if len(got) != 1 || got[0].Args["path"] != "a.go" || got[0].Error != "not found" {
+		t.Fatalf("Calls() = %+v, want first ID-less call with error", got)
+	}
+}
+
+func TestSameEventCallAndResponseInEitherOrder(t *testing.T) {
+	ev := session.NewEvent(context.Background(), "inv")
+	ev.LLMResponse = adkmodel.LLMResponse{
+		Content: &genai.Content{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{
+				{FunctionResponse: &genai.FunctionResponse{ID: "a", Name: "ping", Response: map[string]any{"error": "boom"}}},
+				{FunctionCall: &genai.FunctionCall{ID: "a", Name: "ping", Args: map[string]any{"k": "v"}}},
+			},
+		},
+	}
+	var r Recorder
+	r.Observe(ev)
+	got := r.Calls()
+	if len(got) != 1 || got[0].Tool != "ping" || got[0].Args["k"] != "v" || got[0].Error != "boom" {
+		t.Fatalf("Calls() = %+v, want ping(k=v, error=boom)", got)
+	}
+}
+
+func TestParkedConfirmationAndAuthResponsesAreNotRecorded(t *testing.T) {
+	var r Recorder
+	r.Observe(callEvent(
+		&genai.FunctionCall{ID: "ran", Name: "kubectl_get", Args: map[string]any{"kind": "pod"}},
+		&genai.FunctionCall{ID: "parked-confirm", Name: "kubectl_delete", Args: map[string]any{"name": "web"}},
+		&genai.FunctionCall{ID: "parked-auth", Name: "gcp_query", Args: map[string]any{"project": "p1"}},
+	))
+	respEv := responseEvent(
+		&genai.FunctionResponse{ID: "ran", Name: "kubectl_get", Response: map[string]any{"output": "ok"}},
+		&genai.FunctionResponse{ID: "parked-confirm", Name: "kubectl_delete", Response: map[string]any{"status": "awaiting_operator_approval"}},
+		&genai.FunctionResponse{ID: "parked-auth", Name: "gcp_query", Response: map[string]any{"status": "awaiting_credentials"}},
+	)
+	respEv.Actions.RequestedToolConfirmations = map[string]toolconfirmation.ToolConfirmation{
+		"parked-confirm": {Hint: "delete web?"},
+	}
+	respEv.Actions.RequestedAuthConfigs = map[string]toolauth.Config{
+		"parked-auth": {CredentialKey: "gcp"},
+	}
+	r.Observe(respEv)
+
+	got := r.Calls()
+	if len(got) != 1 || got[0].Tool != "kubectl_get" {
+		t.Fatalf("Calls() = %+v, want only kubectl_get (parked placeholder responses must not commit)", got)
 	}
 }

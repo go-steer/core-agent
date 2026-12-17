@@ -222,6 +222,7 @@ func (s *subagentInvocationState) runPass(msg *genai.Content) (contextCut bool, 
 		passCancel()
 		s.invAgent.clearCancelInFlight(cancelGen)
 		s.invAgent.drainOutOfBandEvents()
+		s.calls.DiscardPending()
 	}()
 
 	var tap usage.TurnTap

@@ -71,8 +71,8 @@ type turnPrep struct {
 	rawPrompt string
 
 	// drained is this turn's inbox batch — texts, per-message senders and
-	// proxy identities, the turn originator and the OTel span links.
-	// Produced by the drain-inbox step and read by three later ones.
+	// proxy identities, the turn originator, the batch prompt_id, and the
+	// OTel span links. Produced by the drain-inbox step and read by later ones.
 	drained inboxDrain
 
 	// hasContent is true when RunContent supplied a pre-built *genai.Content

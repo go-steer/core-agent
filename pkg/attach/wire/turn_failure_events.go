@@ -154,7 +154,8 @@ func guardrailTripFromRow(ev *session.Event) GuardrailTrip {
 // NewTurnErrorEvent builds the durable row recording one turn error. te
 // is the classified payload — the same value the typed `turn-error`
 // frame carries, so the two cannot disagree. promptID correlates the row
-// with the turn (empty when the turn never got one: a pre-turn refusal).
+// with the turn (empty when the turn never got one: an ordinary
+// pre-flight refusal above drain-inbox).
 // cutBy names the guardrail whose cut produced the error (a
 // TurnError* guardrail kind, e.g. TurnErrorCostCeiling or
 // TurnErrorRefusalStorm), empty when no guardrail was involved — the

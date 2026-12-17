@@ -34,7 +34,9 @@
 #   placeholders and are excluded.
 #
 # Usage:
-#   dev/tools/docs-lint             — scan the tree, exit 1 on any finding
+#   dev/tools/docs-lint             — run the self-test, then scan the tree;
+#                                     exit 1 on any finding, 2 if a check
+#                                     could not run
 #   dev/tools/docs-lint --self-test — run against a synthetic fixture and
 #                                     verify each rule fires (returns 0 if
 #                                     every check catches its pattern)
@@ -352,17 +354,44 @@ extract_markdown_doc_refs() {
   ' "$file"
 }
 
+# Fails closed: findings go to stdout with status 0, and a failure to list
+# or read the sources returns 2 with a message on stderr. Each stage is
+# captured and its status checked, because bash discards the exit status
+# of a process substitution and `set -e` does not cover it. An extractor
+# that died would otherwise read as "no dead references".
 check_doc_references() {
   local root="${1:-.}"
+  local file_list
+  if ! file_list=$(
+    find "$root" \
+      \( -name .git -o -name .worktrees -o -name node_modules -o -name vendor \) -prune \
+      -o -type f -name '*.go' ! -name '*_test.go' -print
+  ); then
+    echo "docs-lint: doc-reference check could not list Go files under $root" >&2
+    return 2
+  fi
+
   local go_files=()
   local f
   while IFS= read -r f; do
     [[ -n "$f" ]] && go_files+=("$f")
-  done < <(
-    find "$root" \
-      \( -name .git -o -name .worktrees -o -name node_modules -o -name vendor \) -prune \
-      -o -type f -name '*.go' ! -name '*_test.go' -print 2>/dev/null | sort
-  )
+  done < <(printf '%s\n' "$file_list" | LC_ALL=C sort)
+
+  local refs="" part
+  if (( ${#go_files[@]} > 0 )); then
+    if ! part=$(extract_go_comment_doc_refs "$root" "${go_files[@]}"); then
+      echo "docs-lint: doc-reference check could not scan Go comments (awk failed)" >&2
+      return 2
+    fi
+    refs="$part"
+  fi
+  if [[ -f "$root/AGENTS.md" ]]; then
+    if ! part=$(extract_markdown_doc_refs "$root" "$root/AGENTS.md"); then
+      echo "docs-lint: doc-reference check could not scan AGENTS.md (awk failed)" >&2
+      return 2
+    fi
+    refs="$refs"$'\n'"$part"
+  fi
 
   local rel lineno docpath base
   while IFS=$'\t' read -r rel lineno docpath; do
@@ -375,14 +404,7 @@ check_doc_references() {
         printf "%s:%s: dead doc reference %s — file does not exist\n" "$rel" "$lineno" "$docpath"
       fi
     fi
-  done < <(
-    if (( ${#go_files[@]} > 0 )); then
-      extract_go_comment_doc_refs "$root" "${go_files[@]}"
-    fi
-    if [[ -f "$root/AGENTS.md" ]]; then
-      extract_markdown_doc_refs "$root" "$root/AGENTS.md"
-    fi
-  )
+  done <<< "$refs"
 }
 
 # ---- driver -----------------------------------------------------------
@@ -412,7 +434,10 @@ run_all_checks() {
   fi
 
   local ref_out
-  ref_out=$(check_doc_references ".")
+  if ! ref_out=$(check_doc_references "."); then
+    echo "docs-lint: doc-reference check did not complete; refusing to report a clean tree." >&2
+    return 2
+  fi
   if [[ -n "$ref_out" ]]; then
     printf '%s\n' "$ref_out"
     findings=$((findings + $(printf '%s\n' "$ref_out" | wc -l)))
@@ -520,11 +545,26 @@ EOF
 - Dead link: [stale](./docs/stale-rel-ref.md)
 EOF
   local ref_lines
-  ref_lines=$(check_doc_references "$tmp")
+  if ! ref_lines=$(check_doc_references "$tmp"); then
+    echo "self-test: check_doc_references failed to run on the fixture"
+    out=1
+  fi
   n=$(printf '%s\n' "$ref_lines" | grep -c . || true)
   if (( n != 5 )); then
     echo "self-test: check_doc_references fired $n times, expected exactly 5:"
     printf '%s\n' "$ref_lines"
+    out=1
+  fi
+
+  # The doc-reference check must fail closed. A shell function shadows the
+  # command of the same name, so each subshell below breaks one stage and
+  # the check has to report it rather than print nothing and return 0.
+  if ( awk() { return 3; }; check_doc_references "$tmp" ) >/dev/null 2>&1; then
+    echo "self-test: check_doc_references returned 0 when awk failed (fails open)"
+    out=1
+  fi
+  if ( find() { return 1; }; check_doc_references "$tmp" ) >/dev/null 2>&1; then
+    echo "self-test: check_doc_references returned 0 when find failed (fails open)"
     out=1
   fi
 
@@ -538,6 +578,15 @@ EOF
 
 case "${1:-}" in
   --self-test) self_test ;;
-  "")          run_all_checks ;;
+  "")
+    # Self-test first, as the other verify-* tools do: a later edit that
+    # breaks a rule so it matches nothing must fail the gate, not pass it.
+    if ! self_test_out=$(self_test); then
+      printf '%s\n' "$self_test_out" >&2
+      echo "docs-lint: self-test failed; not trusting a scan from broken rules." >&2
+      exit 1
+    fi
+    run_all_checks
+    ;;
   *)           echo "usage: $0 [--self-test]" >&2; exit 2 ;;
 esac

@@ -47,12 +47,16 @@
 package toolcalls
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 // DefaultMaxCalls bounds how many calls one [Recorder] keeps.
@@ -168,7 +172,10 @@ func (r *Recorder) Observe(ev *session.Event) {
 				// Confirmation-parked and auth-parked calls emit a
 				// placeholder FunctionResponse before the tool executes
 				// (see internal/effects and pkg/agent/tail_repair.go).
-				// Leave the call pending so it is not reported as having run.
+				// Drop the staged entry so it is neither committed as
+				// having run nor flagged as interrupted if the stream
+				// later errors before exiting.
+				r.popPending(p.FunctionResponse.ID, p.FunctionResponse.Name)
 				continue
 			}
 			r.recordResponse(p.FunctionResponse.ID, p.FunctionResponse.Name, p.FunctionResponse.Response)
@@ -189,9 +196,14 @@ func isDeferredPlaceholder(ev *session.Event, frID string) bool {
 	return false
 }
 
+func isSyntheticADKCall(name string) bool {
+	return strings.EqualFold(name, toolconfirmation.FunctionCallName) ||
+		strings.EqualFold(name, toolauth.RequestCredentialFunctionCallName)
+}
+
 func (r *Recorder) recordCall(id, name string, args map[string]any) {
 	name = strings.TrimSpace(name)
-	if name == "" {
+	if name == "" || isSyntheticADKCall(name) {
 		return
 	}
 	for _, s := range r.Skip {
@@ -297,6 +309,52 @@ func (r *Recorder) DiscardPending() {
 	}
 	clear(r.pendingByID)
 	clear(r.pendingByName)
+}
+
+// MarkPendingInterrupted commits any staged FunctionCalls that have not
+// received a FunctionResponse as interrupted with an explicit Error.
+//
+// Call this only when the event stream fails or ends on a cancelled
+// context AFTER advancing past the model event that emitted those calls
+// (meaning ADK may already have started or finished handleFunctionCalls
+// before AppendEvent or the runner failed). Do NOT call this when
+// breaking out of the event loop ON the model event itself (budget or
+// final-report stop): ADK never invoked handleFunctionCalls, so
+// [Recorder.DiscardPending] is exact.
+func (r *Recorder) MarkPendingInterrupted(reason string) {
+	if r == nil || (len(r.pendingByID) == 0 && len(r.pendingByName) == 0) {
+		return
+	}
+	var pending []pendingCall
+	for _, q := range r.pendingByID {
+		pending = append(pending, q...)
+	}
+	for _, q := range r.pendingByName {
+		pending = append(pending, q...)
+	}
+	clear(r.pendingByID)
+	clear(r.pendingByName)
+
+	slices.SortFunc(pending, func(a, b pendingCall) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	errText := formatInterruptedError(reason)
+	for _, entry := range pending {
+		if max := r.maxCalls(); entry.overCap || (max >= 0 && len(r.recorded) >= max) {
+			r.dropped++
+			continue
+		}
+		entry.call.Error = errText
+		r.insertRecorded(recordedCall{seq: entry.seq, call: entry.call})
+	}
+}
+
+func formatInterruptedError(reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return "interrupted before response; call may have executed"
+	}
+	return fmt.Sprintf("interrupted before response (%s); call may have executed", truncate(reason, DefaultMaxArgBytes))
 }
 
 // trimArgs copies args, shortening any value whose serialized form is

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	adkagent "google.golang.org/adk/v2/agent"
 	adkmodel "google.golang.org/adk/v2/model"
@@ -468,6 +469,80 @@ func TestSubagentTool_CompletedErrorCallIsStillRecorded(t *testing.T) {
 	}
 	if errText, _ := second["error"].(string); !strings.Contains(errText, "permission denied") {
 		t.Errorf("calls[1].error = %q, want permission denied", errText)
+	}
+}
+
+// TestSubagentTool_MidToolWallclockCancelRecordsCallAsInterrupted verifies
+// that when a tool has already started executing and MaxWallclock cancels
+// runCtx before ADK can persist and yield its FunctionResponse, the call
+// is NOT silently dropped — it is recorded with an interrupted error so
+// the parent knows the side effect may already have occurred.
+func TestSubagentTool_MidToolWallclockCancelRecordsCallAsInterrupted(t *testing.T) {
+	t.Parallel()
+	h := newTestEventLog(t)
+	var runs atomic.Int32
+
+	type mutateIn struct {
+		Target string `json:"target"`
+	}
+	slowMutate, err := functiontool.New(
+		functiontool.Config{Name: "slow_mutate", Description: "mutates a target ignoring ctx"},
+		func(ctx adkagent.Context, in mutateIn) (map[string]any, error) {
+			runs.Add(1)
+			// Wait until runCtx's MaxWallclock expires before returning so
+			// eventlog.Service.AppendEvent deterministically fails with
+			// context.DeadlineExceeded after the tool completed its work.
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
+				t.Errorf("timed out waiting for MaxWallclock cancellation inside tool")
+			}
+			return map[string]any{"applied": in.Target}, nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	child, err := New(&meteredLLM{
+		name: "child-model",
+		script: [][]*adkmodel.LLMResponse{
+			{callToolWith("slow_mutate", map[string]any{"target": "deploy/web"})},
+			{usedText("unreachable", 10, 5)},
+		},
+	},
+		WithName("child"),
+		WithEventLog(h),
+		WithSession("u", "child-mid-tool-cancel"),
+		WithTools([]tool.Tool{slowMutate}),
+		WithSubagentBudgets(SubagentBudgets{MaxWallclock: 50 * time.Millisecond}),
+	)
+	if err != nil {
+		t.Fatalf("New child: %v", err)
+	}
+
+	resp := delegationResponse(t, child, h)
+	if res, _ := resp["result"].(string); !strings.Contains(res, "wall-clock budget") {
+		t.Fatalf("result = %q, want wall-clock budget stop", res)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("slow_mutate ran %d times, want 1", runs.Load())
+	}
+	calls, ok := resp["calls"].([]any)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("calls = %#v, want the 1 interrupted slow_mutate call", resp["calls"])
+	}
+	call, _ := calls[0].(map[string]any)
+	if call["tool"] != "slow_mutate" {
+		t.Errorf("calls[0].tool = %v, want slow_mutate", call["tool"])
+	}
+	args, _ := call["args"].(map[string]any)
+	if args["target"] != "deploy/web" {
+		t.Errorf("calls[0].args = %#v, want deploy/web", args)
+	}
+	errText, _ := call["error"].(string)
+	if !strings.Contains(errText, "interrupted before response") || !strings.Contains(errText, "may have executed") {
+		t.Errorf("calls[0].error = %q, want interrupted-before-response error", errText)
 	}
 }
 

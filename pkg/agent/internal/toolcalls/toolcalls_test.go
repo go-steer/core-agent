@@ -464,4 +464,67 @@ func TestParkedConfirmationAndAuthResponsesAreNotRecorded(t *testing.T) {
 	if len(got) != 1 || got[0].Tool != "kubectl_get" {
 		t.Fatalf("Calls() = %+v, want only kubectl_get (parked placeholder responses must not commit)", got)
 	}
+	// A subsequent mid-stream error must not flag already-parked calls as interrupted.
+	r.MarkPendingInterrupted("context canceled")
+	if got := r.Calls(); len(got) != 1 || got[0].Tool != "kubectl_get" {
+		t.Fatalf("Calls() after MarkPendingInterrupted = %+v, want parked calls dropped rather than marked interrupted", got)
+	}
+}
+
+func TestMarkPendingInterruptedRecordsInFlightCallsInOrderWithError(t *testing.T) {
+	var r Recorder
+	r.Observe(callEvent(
+		&genai.FunctionCall{ID: "a", Name: "kubectl_get", Args: map[string]any{"kind": "pod"}},
+	))
+	r.Observe(responseEvent(
+		&genai.FunctionResponse{ID: "a", Name: "kubectl_get", Response: map[string]any{"ok": true}},
+	))
+	// Synthetic ADK pause calls must never be staged or flagged interrupted.
+	r.Observe(callEvent(
+		&genai.FunctionCall{ID: "conf", Name: toolconfirmation.FunctionCallName},
+		&genai.FunctionCall{ID: "cred", Name: toolauth.RequestCredentialFunctionCallName},
+	))
+	// In-flight batch whose response never reaches the stream because ctx cancels.
+	r.Observe(callEvent(
+		&genai.FunctionCall{ID: "b", Name: "kubectl_patch", Args: map[string]any{"name": "web"}},
+		&genai.FunctionCall{ID: "c", Name: "kubectl_scale", Args: map[string]any{"replicas": 3}},
+	))
+
+	r.MarkPendingInterrupted("failed to add event to session: context deadline exceeded")
+	// Idempotent: a second call or DiscardPending must not duplicate entries.
+	r.MarkPendingInterrupted("again")
+	r.DiscardPending()
+
+	got := r.Calls()
+	if len(got) != 3 {
+		t.Fatalf("Calls() = %+v, want 3 (1 completed + 2 interrupted)", got)
+	}
+	if got[0].Tool != "kubectl_get" || got[0].Error != "" {
+		t.Errorf("got[0] = %+v, want clean kubectl_get", got[0])
+	}
+	for i, wantTool := range []string{"kubectl_patch", "kubectl_scale"} {
+		c := got[i+1]
+		if c.Tool != wantTool {
+			t.Errorf("got[%d].Tool = %q, want %q", i+1, c.Tool, wantTool)
+		}
+		if !strings.Contains(c.Error, "interrupted before response") || !strings.Contains(c.Error, "context deadline exceeded") || !strings.Contains(c.Error, "may have executed") {
+			t.Errorf("got[%d].Error = %q, want interrupted error with cause", i+1, c.Error)
+		}
+	}
+}
+
+func TestMarkPendingInterruptedRespectsMaxCallsAndCountsDropped(t *testing.T) {
+	r := Recorder{MaxCalls: 1}
+	r.Observe(callEvent(&genai.FunctionCall{ID: "a", Name: "read_file"}))
+	r.Observe(responseEvent(&genai.FunctionResponse{ID: "a", Response: map[string]any{"ok": true}}))
+	r.Observe(callEvent(&genai.FunctionCall{ID: "b", Name: "kubectl_patch"}))
+
+	r.MarkPendingInterrupted("context canceled")
+
+	if got := r.Calls(); len(got) != 1 || got[0].Tool != "read_file" {
+		t.Fatalf("Calls() = %+v, want [read_file]", got)
+	}
+	if r.Dropped() != 1 {
+		t.Fatalf("Dropped() = %d, want 1 (interrupted call past MaxCalls must be counted)", r.Dropped())
+	}
 }

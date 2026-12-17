@@ -283,3 +283,59 @@ func TestRunAutonomous_BudgetBreakOmitsUnexecutedCall(t *testing.T) {
 		t.Fatalf("Calls = %+v, want only [probe(shop)]", res.Calls)
 	}
 }
+
+// TestRunAutonomous_MidToolCancelRecordsCallAsInterrupted verifies that
+// when the run context is cancelled while a tool is executing (so
+// eventlog.Service.AppendEvent fails before FunctionResponse reaches the
+// stream), RunResult.Calls flags the in-flight call as interrupted
+// instead of silently dropping a call that may have executed.
+func TestRunAutonomous_MidToolCancelRecordsCallAsInterrupted(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var runs atomic.Int32
+	llm := &stubLLM{scenarios: []scenarioFn{
+		probeCallTurn("payments"),
+		textTurn("unreachable", 5, 3),
+	}}
+	build := func(extras []tool.Tool) (*agent.Agent, error) {
+		probe, err := functiontool.New(
+			functiontool.Config{Name: "probe", Description: "mutate or probe a namespace"},
+			func(_ adkagent.Context, _ probeIn) (probeOut, error) {
+				runs.Add(1)
+				// Cancel the run context while the tool executes, then return
+				// normally so eventlog.Service.AppendEvent fails on ctx.Err().
+				cancel()
+				return probeOut{Phase: "Running"}, nil
+			})
+		if err != nil {
+			return nil, err
+		}
+		return agent.New(llm,
+			agent.WithAppName("app"),
+			agent.WithName("prov-mid-cancel"),
+			agent.WithSession("u-test", "s-test-mid-cancel"),
+			agent.WithEventLog(h),
+			agent.WithTools(append(append([]tool.Tool(nil), extras...), probe)),
+			agent.WithInstruction("test agent"),
+		)
+	}
+
+	res, err := Run(ctx, build, "look around", WithMaxTurns(2))
+	if err == nil {
+		t.Fatal("Run returned nil error, want cancellation error")
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("probe ran %d times, want 1", runs.Load())
+	}
+	if len(res.Calls) != 1 || res.Calls[0].Tool != "probe" || res.Calls[0].Args["namespace"] != "payments" {
+		t.Fatalf("Calls = %+v, want 1 interrupted probe(payments)", res.Calls)
+	}
+	if !strings.Contains(res.Calls[0].Error, "interrupted before response") || !strings.Contains(res.Calls[0].Error, "may have executed") {
+		t.Errorf("Calls[0].Error = %q, want interrupted-before-response error", res.Calls[0].Error)
+	}
+}

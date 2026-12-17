@@ -52,8 +52,8 @@ import coretui "github.com/go-steer/core-tui/tui"
 //
 // Cross-check against the interfaces core-tui exports — tui/agent.go,
 // tui/capabilities.go, tui/slash.go, tui/asker.go, tui/elicitor.go,
-// tui/prompter.go — whenever the core-tui pin moves. core-tui
-// docs/design.md §3.3 ("Optional capability interfaces") is the
+// tui/prompter.go — whenever the core-tui pin moves.
+// core-tui/docs/design.md §3.3 ("Optional capability interfaces") is the
 // declared roster and prescribes exactly this. See core-agent #804.
 
 var (

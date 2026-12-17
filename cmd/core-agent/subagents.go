@@ -371,7 +371,7 @@ type namedToolset struct {
 // to buildDeclaredSubagents so each subagent can inherit it whole or take
 // a name-scoped subset. It is the single source both the parent and its
 // declarative subagents draw from — one config.json + one mcp.json + one
-// skills/ tree (docs/declarative-subagents-design.md, resolved OQ1).
+// skills/ tree (docs/archive/declarative-subagents-design.md, resolved OQ1).
 type parentSurface struct {
 	// builtinTools is the parent's built-in registry (read_file, bash,
 	// spawn tools, agentic wrappers, …) after all disable/append passes.
@@ -435,7 +435,7 @@ type subagentDeps struct {
 // buildDeclaredSubagents turns the config's declarative subagents[] block
 // into fully-constructed *agent.Agent values, ready to hand to the parent
 // via agent.WithSubagents. It is the one piece of glue that makes
-// docs/declarative-subagents-design.md real; pkg/agent's subagent
+// docs/archive/declarative-subagents-design.md real; pkg/agent's subagent
 // substrate is reused essentially unchanged.
 //
 // Each subagent gets:

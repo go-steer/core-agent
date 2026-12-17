@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package approvereval evaluates auto mode's approver against a
-// labelled corpus (#1175 phase 5, docs/auto-mode-design.md
+// labelled corpus (#1175 phase 5, docs/archive/auto-mode-design.md
 // "Evaluation"). It is the method of the #652 eval tier — labelled
 // cases, a verdict that refuses to count a case that tested nothing,
 // and a grader proven able to fail — applied to a verdict classifier

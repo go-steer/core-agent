@@ -22,7 +22,7 @@ import (
 )
 
 // The record of a served model call (#1247,
-// docs/retry-bare-invalid-argument-design.md).
+// docs/archive/retry-bare-invalid-argument-design.md).
 //
 // The provider's retry policy may retry Vertex's bare 400
 // INVALID_ARGUMENT once, but only on a run whose requests have already

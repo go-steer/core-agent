@@ -63,7 +63,7 @@ import (
 	"github.com/go-steer/core-agent/v3/internal/evals/evalcompose"
 )
 
-// Tiers, per docs/v0.3-plan.md §2. S (smoke) and U (UAT) have their own
+// Tiers, per go-steer/mast/docs/v0.3-plan.md §2. S (smoke) and U (UAT) have their own
 // harnesses — `go test` and scripts/uat-v0.2.sh — so this runner covers
 // E and J only.
 const (
@@ -186,7 +186,7 @@ type Summary struct {
 	// The judge tier records a Problem only when the *measurement* is
 	// broken — a metric that scores nothing, a scenario whose run never
 	// happened. A low score is never a Problem: J reports, it does not
-	// gate (docs/v0.3-plan.md §2).
+	// gate (go-steer/mast/docs/v0.3-plan.md §2).
 	//
 	// J-cost-tier's findings are Problems, and they are not an exception
 	// to that rule but an instance of it. What it checks is arithmetic

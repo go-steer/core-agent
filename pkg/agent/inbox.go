@@ -41,7 +41,7 @@ import (
 // arrived without an attached identity (legacy Inject path,
 // single-user deployments). When the agent loop drains a batch with
 // mixed callers, the LAST message's caller becomes the turn
-// originator per docs/multi-session-design.md (the turn answers the
+// originator per docs/archive/multi-session-design.md (the turn answers the
 // most recent ask).
 //
 // spanCtx is the OpenTelemetry span context that was active on the
@@ -400,7 +400,7 @@ func formatInboxBundle(header string, messages, senders []string) string {
 
 // FormatAutoContinueInbox renders messages with the system-note
 // framing used by the TUI's "auto-continue from queued input"
-// flow (see docs/operator-input-design.md). The framing tells the
+// flow (see docs/archive/operator-input-design.md). The framing tells the
 // model these notes arrived while it was working and gives it the
 // explicit branches in inboxHandlingGuidance — most importantly the
 // dedup case (operators frequently re-phrase the same ask while
@@ -515,7 +515,7 @@ func (a *Agent) Inject(message string) error {
 //
 // When multiple injects queue between turns, the LAST message's
 // caller wins as the turn originator (per
-// docs/multi-session-design.md "the turn answers the most recent
+// docs/archive/multi-session-design.md "the turn answers the most recent
 // ask"). Same prompt_id correlation, same SSE events as Inject.
 //
 // InjectAs carries no trace context; see InjectAsContext.
@@ -598,7 +598,7 @@ func (a *Agent) InjectAsContext(ctx context.Context, message string, caller auth
 // The id is NOT one-to-one with a turn, and callers must not treat it
 // as one. The inbox coalesces — several messages queued between turns
 // drain into a single "[Inbox]" block and run as one turn (see
-// docs/multi-session-design.md, "the turn answers the most recent
+// docs/archive/multi-session-design.md, "the turn answers the most recent
 // ask") — so N injects can share one turn, and `turn-complete` names
 // only one of the ids. What the id buys is the ability to SEE that
 // fan-in and collapse client state accordingly, which is not possible
@@ -823,7 +823,7 @@ type inboxDrain struct {
 	// the approver's task (inboxMessage.taskText).
 	taskTexts []string
 	// originator is the last non-empty caller in the batch — the
-	// turn's originator per docs/multi-session-design.md ("the turn
+	// turn's originator per docs/archive/multi-session-design.md ("the turn
 	// answers the most recent ask"). Zero when nothing carried an
 	// identity. Deferred messages (#698) yield to waking ones; see
 	// drainInboxFull.
@@ -840,7 +840,7 @@ type inboxDrain struct {
 // drainInboxFull is the internal drain variant used by Agent.Run to
 // pick up the turn originator alongside the message texts. Returns
 // the last non-empty caller in the drained batch (per
-// docs/multi-session-design.md, "the turn answers the most recent
+// docs/archive/multi-session-design.md, "the turn answers the most recent
 // ask"). Zero originator when no message carried an identity — the
 // caller then runs the turn without wrapping the context.
 //

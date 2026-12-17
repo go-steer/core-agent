@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package approver is the model-backed permissions.Approver behind
-// permission mode "auto" (#1175, docs/auto-mode-design.md).
+// permission mode "auto" (#1175, docs/archive/auto-mode-design.md).
 //
 // It makes one non-streaming, tool-less model call per call the gate
 // puts to it, and answers allow, deny or escalate. It is not what keeps

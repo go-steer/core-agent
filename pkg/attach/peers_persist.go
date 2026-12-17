@@ -15,7 +15,7 @@
 package attach
 
 // Cross-restart durability for the hub's peer registry (#595, Gap 1
-// of docs/kube-agents-platform-fit.md).
+// of docs/archive/kube-agents-platform-fit.md).
 //
 // Without it, a hub restart drops every registration and each peer
 // stays invisible until its next heartbeat fails and it re-registers

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package effects implements the recorded-effect outbox
-// (docs/durable-write-gate-design.md): the runtime guard that makes
+// (docs/archive/durable-write-gate-design.md): the runtime guard that makes
 // mutating-tool re-execution ambiguity visible and blocking instead of
 // silent.
 //

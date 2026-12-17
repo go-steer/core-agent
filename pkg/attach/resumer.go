@@ -46,7 +46,7 @@ import (
 // Return ErrSessionACLNotFound when no ACL row exists for the
 // triple — the registry maps that to ErrSessionNotFound so the
 // handler returns 404. Any other error surfaces as 500 with the
-// resume-failure message (see docs/session-resume-design.md OQ #2).
+// resume-failure message (see docs/archive/session-resume-design.md OQ #2).
 //
 // Implementations live in pkg/compose (see compose.BuildSessionResumer)
 // because they need compose.SessionFactoryDeps — model, gate

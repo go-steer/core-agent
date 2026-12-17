@@ -273,7 +273,7 @@ func (d digestingTool) Run(ctx agent.Context, args any) (map[string]any, error) 
 	// mcp.tool_call span groups the upstream HTTP round-trip
 	// (already otelhttp-instrumented via #237) with the digest
 	// child span pkg/digest.Process emits below. Attribute names
-	// use core_agent.* namespace per docs/agentic-mcp-design.md.
+	// use core_agent.* namespace per docs/archive/agentic-mcp-design.md.
 	// Span kind: internal — the wrap layer isn't itself a network
 	// egress; the underlying HTTP call is a child span in its own
 	// right.

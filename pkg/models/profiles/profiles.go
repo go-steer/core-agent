@@ -15,7 +15,7 @@
 // Package profiles is the models.Provider for provider profiles: every
 // model.provider beyond core-agent's own gemini / vertex / anthropic /
 // anthropic-vertex / echo / scripted. The adapters live in
-// github.com/go-steer/core-models (docs/model-support-design.md); this
+// github.com/go-steer/core-models (docs/archive/model-support-design.md); this
 // package opens a profile there, adapts its models to ADK v2 through
 // core-models' adkv2 shim, and re-keys its usage record into the shape
 // pkg/usage reads.

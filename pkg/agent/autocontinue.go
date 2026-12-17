@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Auto-continue support (#539, docs/auto-continue-design.md): pure
+// Auto-continue support (#539, docs/archive/auto-continue-design.md): pure
 // detection + prompt-synthesis primitives. The wiring that decides
 // WHETHER to continue (config, freshness, run lock) lives with the
 // resume paths in pkg/compose; everything here is side-effect-free so
@@ -150,7 +150,7 @@ func allReadOnlyCalls(names []string) bool {
 // happened (the timestamp of the last committed event of the broken
 // turn). Detection is derived entirely from eventlog state — no
 // write-ahead marker exists or is needed; per-event persistence means
-// the tail shape IS the marker (docs/auto-continue-design.md
+// the tail shape IS the marker (docs/archive/auto-continue-design.md
 // §Detection). The one place tail shape is insufficient is a MAX_TOKENS
 // output-cap truncation that still emitted text — indistinguishable from
 // a normal completion by shape alone — so the eventlog overlay stamps the

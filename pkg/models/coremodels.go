@@ -34,7 +34,7 @@ import (
 // Adapt turns a core-models model into the ADK v2 model.LLM core-agent
 // runs, for every backend built on the library: the provider profiles,
 // and the gemini, vertex, anthropic and anthropic-vertex facades
-// (docs/model-support-design.md).
+// (docs/archive/model-support-design.md).
 //
 // Beyond core-models' adkv2 shim it does three things core-agent needs:
 //

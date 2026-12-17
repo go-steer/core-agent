@@ -14,7 +14,7 @@
 
 // Package attachadapter bridges a *agent.Agent onto the attach-mode
 // HTTP/SSE surface (pkg/attach). It is phase 4 of the pkg/agent
-// decomposition (docs/agent-package-split-design.md): the 22 Attach*
+// decomposition (docs/archive/agent-package-split-design.md): the 22 Attach*
 // capability methods and the WithAttach* provider options that used
 // to live on the core Agent now live here, so the frozen agent
 // surface stays narrow and hosts that never serve attach-mode never

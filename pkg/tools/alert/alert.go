@@ -16,7 +16,7 @@
 // config-driven, distroless-safe way for a headless core-agent daemon to
 // fire escalations to pre-registered webhook targets (Slack, Discord,
 // PagerDuty, generic JSON) without shelling out or running a separate MCP
-// server. The design lives in docs/alert-tool-design.md.
+// server. The design lives in docs/archive/alert-tool-design.md.
 //
 // SSRF is impossible by construction: the tool exposes no arbitrary-URL
 // parameter — the model picks a target by NAME from the operator's

@@ -143,7 +143,7 @@ func SleepScheduler() Scheduler {
 // Use when external scheduling infrastructure already exists and the
 // operator prefers short-lived processes over a long-lived daemon.
 // For most monitoring shapes SleepScheduler is the cleaner default;
-// see docs/scheduled-monitoring-design.md.
+// see docs/archive/scheduled-monitoring-design.md.
 func ExitOnDeferScheduler() Scheduler {
 	return SchedulerFunc(func(_ context.Context, _ ScheduleEvent) error {
 		return ErrSchedulerDefer

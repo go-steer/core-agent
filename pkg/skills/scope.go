@@ -29,7 +29,7 @@ import (
 
 // Scoped returns a Skills exposing only the named skills — the mechanism
 // declarative subagents use to narrow the parent's skill surface
-// (docs/declarative-subagents-design.md). It builds a fresh skill toolset
+// (docs/archive/declarative-subagents-design.md). It builds a fresh skill toolset
 // over a name-filtered view of the same composed source the full toolset
 // was built from, so no filesystem re-walk and no second LoadAll happen;
 // the toolset carries the same permission gate the parent's did.

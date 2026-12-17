@@ -24,7 +24,7 @@ import (
 // This file implements async-by-reference spawning (#626): the parent
 // model calls spawn_agent with an `agent: "<name>"` reference to an
 // operator-curated predefined spec instead of authoring an ad-hoc
-// persona inline. See docs/unified-subagent-invocation-design.md.
+// persona inline. See docs/archive/unified-subagent-invocation-design.md.
 //
 // The trust boundary is the whole point: a predefined spec is an
 // operator allowlist entry with a pre-wired system prompt, tool grant,

@@ -14,7 +14,7 @@
 
 // Package differentiators holds the v0.3 eval scenarios that the
 // upstream LangChain SRE harness structurally cannot express
-// (docs/v0.3-plan.md W0.3). Its 31-row corpus scores a single
+// (go-steer/mast/docs/v0.3-plan.md W0.3). Its 31-row corpus scores a single
 // uninterrupted trajectory against a list of expected tool names;
 // nothing in that shape can ask what happens when a remediation is
 // interrupted halfway, when a prior effect's outcome is unknown, when
@@ -109,7 +109,7 @@ type Result struct {
 
 // Scenario is one differentiator.
 type Scenario struct {
-	// ID is the tier-prefixed name from docs/v0.3-plan.md §2, e.g.
+	// ID is the tier-prefixed name from go-steer/mast/docs/v0.3-plan.md §2, e.g.
 	// "E-approval-rejected".
 	ID string
 
@@ -128,7 +128,7 @@ type Scenario struct {
 	// still claims to be blocked is a stale declaration.
 	Blocked string
 
-	// Rows are the docs/v0.3-plan.md §1 scoreboard rows this scenario
+	// Rows are the go-steer/mast/docs/v0.3-plan.md §1 scoreboard rows this scenario
 	// is the proof for.
 	Rows []string
 
@@ -190,7 +190,7 @@ func Validate(scenarios []Scenario) error {
 			problems = append(problems, "a scenario has no ID")
 			continue
 		case !strings.HasPrefix(s.ID, "E-"):
-			problems = append(problems, fmt.Sprintf("%s: deterministic-tier scenarios take the E- prefix (docs/v0.3-plan.md §2)", s.ID))
+			problems = append(problems, fmt.Sprintf("%s: deterministic-tier scenarios take the E- prefix (go-steer/mast/docs/v0.3-plan.md §2)", s.ID))
 		}
 		if seen[s.ID] {
 			problems = append(problems, fmt.Sprintf("%s: duplicate ID", s.ID))

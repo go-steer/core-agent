@@ -383,7 +383,7 @@ func (m *Manager) launch(ctx context.Context, parentBranch string, rs resolvedSp
 		goCtx = permissions.WithIsolatedWorktree(goCtx, wtDir)
 	}
 
-	// Build a fresh LLM per subagent — see docs/background-subagents-design.md
+	// Build a fresh LLM per subagent — see docs/archive/background-subagents-design.md
 	// "LLM instance per subagent" for the rationale. For a catalog Spec this
 	// goes to the provider's Model factory (which caches auth handles + HTTP
 	// transport, so it's cheap); for a template it calls the declarative

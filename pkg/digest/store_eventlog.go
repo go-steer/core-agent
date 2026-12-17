@@ -85,7 +85,7 @@ func newEventID() string {
 // turn and holds through every AppendEvent that follows. Writing to
 // a derived row sidesteps the race entirely; the same technique
 // pkg/agent/subagent.go uses for the sub-runner isolation
-// documented in docs/eventlog-decisions.md.
+// documented in docs/archive/eventlog-decisions.md.
 //
 // Depends on --session-db: constructors take an *eventlog.Handle,
 // which is nil when the operator hasn't enabled the session

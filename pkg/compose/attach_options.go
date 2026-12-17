@@ -58,7 +58,7 @@ type AttachOptions struct {
 	// listener with no authentication even though the agent has a
 	// shell (#1201). CLI-only, deliberately: it is a per-invocation
 	// operator decision that should be visible on the command line that
-	// started the daemon (see docs/local-listener-auth-design.md).
+	// started the daemon (see docs/archive/local-listener-auth-design.md).
 	AllowUnauthenticatedLocal bool
 }
 

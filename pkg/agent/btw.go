@@ -32,7 +32,7 @@ import (
 // AskSideQuestion runs one tool-less LLM call that sees the agent's
 // current conversation history plus the supplied question, and
 // returns the model's answer as a single string. Intended for the
-// TUI's /btw side-question flow (docs/operator-input-design.md
+// TUI's /btw side-question flow (docs/archive/operator-input-design.md
 // layer C): the operator asks a quick context-grounded question
 // ("what was that file again?") without polluting the main
 // conversation. The call bypasses Agent.Run entirely — no inbox

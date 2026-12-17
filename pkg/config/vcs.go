@@ -33,7 +33,7 @@ const (
 )
 
 // VCSConfig configures the native VCS tool suite (`vcs_*`) backed by
-// `github.com/go-steer/core-vcs` (#1490, `docs/gitops-vcs-design.md`).
+// `github.com/go-steer/core-vcs` (#1490, `docs/archive/gitops-vcs-design.md`).
 //
 // An empty VCSConfig (no forges and no repositories) leaves the `vcs_*` tools
 // unregistered so non-VCS deployments see an unchanged tool catalog.
@@ -161,7 +161,7 @@ type VCSRepositoryConfig struct {
 // Kept separate from CredentialFiles() because CredentialFiles() is scoped by
 // its doc comment and tests to caller-to-daemon authentication files, while
 // both lists are registered on the permission gate and withheld from
-// `@include` expansion (`docs/gitops-vcs-design.md` decision 7).
+// `@include` expansion (`docs/archive/gitops-vcs-design.md` decision 7).
 func (c *Config) VCSCredentialFiles() []string {
 	if c == nil || len(c.VCS.Forges) == 0 {
 		return nil

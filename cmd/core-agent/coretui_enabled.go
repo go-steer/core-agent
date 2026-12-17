@@ -201,7 +201,7 @@ func isAllDigits(s string) bool {
 // inputs, same return contract; differs only in which TUI library
 // drives the operator surface. Picked at runtime by CORE_AGENT_TUI=
 // core-tui (see main.go). While both code paths coexist (PRs 6-9 of
-// docs/core-tui-adapter-design.md), this lets operators A/B the two
+// docs/archive/core-tui-adapter-design.md), this lets operators A/B the two
 // and stick on either until the migration settles.
 func launchTUIv2(ctx context.Context, deps tuiDeps) (didRun bool, exitCode int, err error) {
 	a, ad, err := buildAttachedAgent(deps.Model, deps.AgentOpts, deps.AdapterOpts, deps.AttachReg)
@@ -257,8 +257,7 @@ func launchTUIv2(ctx context.Context, deps tuiDeps) (didRun bool, exitCode int, 
 	_ = wrapped.WakeRequested()
 
 	// Notifier — host-side channel for framework-initiated chat rows
-	// (MCP transport state changes, shutdown notices, etc — see
-	// docs/site/content/docs/reference/notifications.md). Opt-in in
+	// (MCP transport state changes, shutdown notices, etc.). Opt-in in
 	// core-tui v0.8+: when Options.Notifier is non-nil, the TUI
 	// drains the channel and renders each Notify(text) call as a
 	// distinct RoleNotice row (◇ glyph, muted color). Constructed

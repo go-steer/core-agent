@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // File subtask.go implements Mechanism B (micro-subagents) from
-// docs/context-management-design.md. The companion mechanism to
+// docs/archive/context-management-design.md. The companion mechanism to
 // compaction: where compaction is REACTIVE (clean up bloat after
 // it lands in the parent's context), micro-subagents are
 // PROACTIVE (prevent the bloat from entering the parent's
@@ -42,7 +42,7 @@
 // budget for the narrow question; the parent's context never
 // holds the subtask's intermediate reasoning. See the
 // "fresh-context property" subsection in
-// docs/context-management-design.md for the full motivation.
+// docs/archive/context-management-design.md for the full motivation.
 
 package agent
 

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package watchdog implements the out-of-band behavioral observer
-// from docs/model-selection-design.md (issue #123, PR 2 of 2).
+// from docs/archive/model-selection-design.md (issue #123, PR 2 of 2).
 //
 // The watchdog catches sessions going off the rails — repeated
 // identical tool calls, tools without intervening assistant text,

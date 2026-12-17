@@ -63,7 +63,7 @@ type PauseState struct {
 // Idempotent: reports whether this call actually closed the gate.
 // Empty reason defaults to PauseReasonOperatorPause.
 //
-// See docs/operator-interrupt-design.md for the full state machine.
+// See docs/archive/operator-interrupt-design.md for the full state machine.
 func (a *Agent) Pause(reason string) bool {
 	if a == nil {
 		return false
@@ -111,7 +111,7 @@ func (a *Agent) pauseLocked(reason string, interrupted bool) bool {
 // Resume does NOT itself drive a turn. Callers that want the agent to
 // pick work back up pair it with an Inject (steer text or a continue
 // note) and RequestWake — see the resume dispositions in
-// docs/operator-interrupt-design.md.
+// docs/archive/operator-interrupt-design.md.
 func (a *Agent) Resume() bool { return a.ResumeWithMode("") }
 
 // ResumeWithMode is Resume carrying the operator's disposition

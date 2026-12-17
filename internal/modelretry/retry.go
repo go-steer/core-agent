@@ -82,7 +82,7 @@ import (
 var retryableCodes = map[int]bool{429: true, 503: true}
 
 // Outcome is how one call's brush with a transient rejection ended. It
-// is a metric label value; see docs/site/.../reference/metrics.md.
+// is a metric label value; see docs/site/src/content/docs/concepts/metrics.md.
 type Outcome string
 
 const (

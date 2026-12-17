@@ -150,7 +150,7 @@ func whyAPerson(req PromptRequest) string {
 // requirePlanArtifact) but carry their own per-session mutable state
 // (a runtime policy layer for patterns added while the session runs,
 // sessionAllow / sessionAllowTools / sessionAllowVerbs / approvals /
-// planRecorded / prompter / mode). See docs/multi-session-design.md.
+// planRecorded / prompter / mode). See docs/archive/multi-session-design.md.
 type Gate struct {
 	mu sync.Mutex
 
@@ -223,7 +223,7 @@ type Gate struct {
 	// gating pre-check. When requirePlanArtifact is true, mutating
 	// tool calls are denied until planRecorded flips to true (via
 	// MarkPlanRecorded, called by the record_plan tool's handler).
-	// See docs/plan-first-design.md.
+	// See docs/archive/plan-first-design.md.
 	requirePlanArtifact bool
 	planRecorded        bool
 
@@ -384,7 +384,7 @@ var planExemptTools = map[string]bool{
 	"todo":              true,
 	"record_plan":       true,
 
-	// Read-only VCS tools (#1490, docs/gitops-vcs-design.md decision 13)
+	// Read-only VCS tools (#1490, docs/archive/gitops-vcs-design.md decision 13)
 	"vcs_capabilities":  true,
 	"vcs_clone":         true,
 	"vcs_status":        true,
@@ -433,7 +433,7 @@ type Options struct {
 	//
 	// Composes with every existing Mode. Even ModeYolo respects
 	// the plan-first pre-check; once a plan is recorded, the mode's
-	// usual semantics resume. See docs/plan-first-design.md.
+	// usual semantics resume. See docs/archive/plan-first-design.md.
 	RequirePlanArtifact bool
 
 	// BashSearchGate selects what CheckBash does with a search-shaped

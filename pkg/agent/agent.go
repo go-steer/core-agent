@@ -67,7 +67,7 @@ import (
 const DefaultAppName = "core-agent"
 
 // The system prompt is assembled from ordered LAYERS, stable →
-// volatile (docs/system-prompt-layering-design.md, #459):
+// volatile (docs/archive/system-prompt-layering-design.md, #459):
 //
 //	1. CoreInstruction        — always (harness contract + unenforced safety invariants)
 //	2. provider quirks        — selected from the model identifier and enabled tool surface; WithoutProviderQuirks suppresses
@@ -137,7 +137,7 @@ const AutonomousOverlay = `You are operating autonomously: no human reads your o
 // a compositional alias through the v3.x series (deleted at v4.0
 // alongside WithSystemInstructionPrefix). Close to today's semantics
 // minus the persona and plan-sketch lines — see the disposition table
-// in docs/system-prompt-layering-design.md.
+// in docs/archive/system-prompt-layering-design.md.
 //
 // Deprecated: build with the layer options (WithMode,
 // WithExtraInstruction, WithUserInstruction) instead of composing
@@ -161,7 +161,7 @@ const (
 )
 
 // assembleInstruction builds the layered system prompt for modelName
-// (docs/system-prompt-layering-design.md): core → provider quirks →
+// (docs/archive/system-prompt-layering-design.md): core → provider quirks →
 // mode overlay → user memory → extras, blank-line joined, empty
 // layers omitted. Shared by agent.New and RunSubtask (which builds
 // its llmagent directly).
@@ -242,7 +242,7 @@ func joinLayers(layers []string) string {
 // once at construction and the provider exists to DISABLE per-request
 // rewriting, not to enable it. Anything that genuinely varies per
 // request belongs in a layer, not in a placeholder — and see
-// docs/anthropic-prompt-caching-design.md, where a system prefix that
+// docs/archive/anthropic-prompt-caching-design.md, where a system prefix that
 // changes per request also costs every prompt-cache hit.
 func literalInstruction(s string) llmagent.InstructionProvider {
 	return func(adkagent.ReadonlyContext) (string, error) { return s, nil }
@@ -267,7 +267,7 @@ func literalInstruction(s string) llmagent.InstructionProvider {
 //	    agent.WithTools(...),
 //	)
 //
-// See docs/scheduled-monitoring-design.md for the design rationale
+// See docs/archive/scheduled-monitoring-design.md for the design rationale
 // and the matching tool-description text (Layer 1 of the steering
 // pattern).
 const DefaultSchedulingInstruction = `When running a paced loop with schedule_next_turn:
@@ -420,7 +420,7 @@ type Agent struct {
 	cancelSeq            uint64 // monotonic issuer for cancel generations (#359)
 	lastDrainedIDs       []string
 	lastTurnReachedDrain bool
-	// Pause gate (see pause.go + docs/operator-interrupt-design.md).
+	// Pause gate (see pause.go + docs/archive/operator-interrupt-design.md).
 	// pauseCh non-nil IS the "paused" signal; Run blocks on it before
 	// starting a turn and Resume closes it. The rest is the operator-
 	// facing projection surfaced through PauseState.
@@ -1021,7 +1021,7 @@ func WithSideUsageTracker(t *usage.Tracker) Option {
 
 // WithCompactor wires a Compactor implementation that drives
 // context-window compaction (Mechanism A of
-// docs/context-management-design.md). When wired, the post-turn
+// docs/archive/context-management-design.md). When wired, the post-turn
 // hook in Run checks Compactor.ShouldCompact(); if true, the next
 // Run call fires Compact() before its actual work, replacing the
 // pre-summary history with a single summary event.
@@ -1040,7 +1040,7 @@ func WithCompactor(c Compactor) Option {
 
 // WithCheckpointer wires a Checkpointer implementation that drives
 // task-boundary checkpoints (Mechanism C of
-// docs/context-management-design.md). When wired, the agent
+// docs/archive/context-management-design.md). When wired, the agent
 // automatically registers the mark_task_done built-in tool — the
 // model can call it to signal task completion, and the post-turn
 // hook in Run promotes that into a pending checkpoint the next
@@ -1670,7 +1670,7 @@ func (a *Agent) Gate() *permissions.Gate {
 
 // Inner returns the underlying ADK agent the turn loop drives. It is
 // the read-only seam the split-out driver package (pkg/agent/autonomous,
-// see docs/agent-package-split-design.md) uses instead of reaching the
+// see docs/archive/agent-package-split-design.md) uses instead of reaching the
 // unexported field directly; returns nil if the agent is nil or was
 // constructed without an inner agent.
 func (a *Agent) Inner() adkagent.Agent {
@@ -1808,7 +1808,7 @@ func (a *Agent) emit(eventType string, payload any) {
 
 // Emit is the exported seam over emit() for the packages that will
 // split out of pkg/agent (pkg/agent/background's inbox lives outside
-// the core type — see docs/agent-package-split-design.md). It pushes a
+// the core type — see docs/archive/agent-package-split-design.md). It pushes a
 // typed event onto the attach SSE stream, or is a no-op when no
 // subscriber is connected. Safe on a nil receiver.
 func (a *Agent) Emit(eventType string, payload any) {

@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package attach implements live-tail + inject over HTTP/SSE for
-// headless core-agent deployments. See docs/attach-mode-design.md.
+// headless core-agent deployments. See docs/archive/attach-mode-design.md.
 //
 // Server side (agent process) — the agent is bridged onto the attach
 // surface by pkg/attachadapter, registered, and served (compiling
@@ -274,7 +274,7 @@ type SessionRegistry struct {
 	byTriple map[tripleKey]*Entry
 	// aclStore, when non-nil, persists ACL rows on RegisterOwned
 	// and deletes them on Unregister. Phase 1 of session-resume
-	// (docs/session-resume-design.md): persistence only.
+	// (docs/archive/session-resume-design.md): persistence only.
 	aclStore SessionACLStore
 	// resumer, when non-nil, reconstructs sessions on Lookup miss
 	// using the persisted ACL row + the daemon's factory shape.
@@ -334,7 +334,7 @@ type Entry struct {
 	// means "no owner" — only Admin Callers may access it, which is
 	// the documented behavior for legacy sessions registered via
 	// Register (vs. RegisterOwned). See
-	// docs/multi-session-design.md §"Migration story".
+	// docs/archive/multi-session-design.md §"Migration story".
 	//
 	// Read through CurrentACL, written through setACL, and held as an
 	// atomic pointer rather than a plain field because PATCH
@@ -875,7 +875,7 @@ func (r *SessionRegistry) lookupSingleGated(ctx context.Context, sessionID strin
 // resumerDefaultApp is the AppName passed to SessionResumer.Resume
 // when LookupSingle resolves the shortcut form (which carries no
 // app). Matches the single-app-per-daemon assumption documented in
-// docs/attach-mode-design.md — there's no production deployment
+// docs/archive/attach-mode-design.md — there's no production deployment
 // today with multiple apps sharing one daemon.
 const resumerDefaultApp = "core-agent"
 

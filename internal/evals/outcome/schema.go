@@ -18,7 +18,7 @@
 //
 // The tier itself is a real model against a real cluster with a red that
 // blocks a merge — the one combination S, U, E, J and C between them do
-// not cover. docs/outcome-evals-design.md is the settled design; this
+// not cover. go-steer/mast/docs/outcome-evals-design.md is the settled design; this
 // package is its first half.
 //
 // # Why the loader is this strict
@@ -226,7 +226,7 @@ const (
 // unbuilt maps a named-but-unavailable verifier to why.
 var unbuilt = map[SpecType]string{
 	TypeEffectRecorded: "the capture record it reads shipped with #296, but nothing verifies it yet (#298)",
-	TypeManifestDryRun: "deferred until the admitted roster is stable (docs/outcome-evals-design.md §3.3)",
+	TypeManifestDryRun: "deferred until the admitted roster is stable (go-steer/mast/docs/outcome-evals-design.md §3.3)",
 }
 
 // Spec is the verifier body: the `check:` block. Exactly one of the

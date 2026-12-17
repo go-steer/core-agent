@@ -35,7 +35,7 @@ import (
 )
 
 // recordPlanDir is the subdirectory under agentsDir where plan
-// artifacts are persisted. Per docs/plan-first-design.md Q4:
+// artifacts are persisted. Per docs/archive/plan-first-design.md Q4:
 // `.agents/plans/` always, regardless of where the session DB lives.
 const recordPlanDir = "plans"
 
@@ -178,7 +178,7 @@ func recordPlanDescRequired(gate *permissions.Gate) string {
 // gating. It does not call the gate; it writes directly to
 // agentsDir/plans/ via atomic-rename.
 //
-// Per docs/plan-first-design.md Q2 ("any non-empty string"), no
+// Per docs/archive/plan-first-design.md Q2 ("any non-empty string"), no
 // schema validation beyond non-empty-after-trim. Plan quality is
 // the operator's judgment, enforced via /replan when needed.
 func RecordPlan(gate *permissions.Gate, agentsDir string) (tool.Tool, error) {

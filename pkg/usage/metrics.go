@@ -14,7 +14,7 @@
 
 package usage
 
-// Metric export for the usage subsystem. See docs/metrics-design.md
+// Metric export for the usage subsystem. See docs/archive/metrics-design.md
 // for the full instrument catalog and semantic-convention rationale.
 //
 // This file wires async observable instruments over Tracker
@@ -84,7 +84,7 @@ func (s SingleTracker) Trackers() []TrackedSession {
 }
 
 // Metric names — GenAI semconv where a stable name exists, otherwise
-// core_agent.* for our own surface. See docs/metrics-design.md for
+// core_agent.* for our own surface. See docs/archive/metrics-design.md for
 // the full rationale on why we adopt GenAI semconv (cloud vendor
 // dashboards render token / cost panels automatically).
 const (

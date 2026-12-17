@@ -17,7 +17,7 @@
 // ModeAuto is ModeAsk with one optional step in front of the prompt.
 // A call that ask would have put to a person can go first to an
 // Approver, which allows it once, denies it, or passes it on to the
-// person. docs/auto-mode-design.md is the design of record; the
+// person. docs/archive/auto-mode-design.md is the design of record; the
 // decision numbers below refer to its "Settled decisions".
 //
 // Nothing here relies on the approver's judgement for safety. What
@@ -44,7 +44,7 @@ import (
 
 // ModeAuto routes eligible prompts through the gate's Approver before
 // a person sees them. See the package comment above and
-// docs/auto-mode-design.md.
+// docs/archive/auto-mode-design.md.
 const ModeAuto Mode = "auto"
 
 // ErrAutoNeedsApprovalTimeout rejects ModeAuto on a gate with no

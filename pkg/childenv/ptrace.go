@@ -44,7 +44,7 @@ type PtraceCaps struct {
 // without root.
 //
 // It warns rather than refuses on purpose; see
-// docs/credential-files-design.md ("Settled decisions").
+// docs/archive/credential-files-design.md ("Settled decisions").
 func PtraceWarning(holds, root bool, caps PtraceCaps, capsErr error) string {
 	if !holds {
 		return ""

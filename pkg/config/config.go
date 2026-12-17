@@ -85,7 +85,7 @@ type Config struct {
 	// Ollama server, a Vertex AI partner model. The schema is
 	// core-models' profile.Profile; a declared profile is selected by
 	// name with model.provider or --provider, exactly like a built-in
-	// one. See providers.go and docs/model-support-design.md.
+	// one. See providers.go and docs/archive/model-support-design.md.
 	Providers []profile.Profile `json:"providers,omitempty"`
 
 	// ContentRoots are operator-declared external directories trusted as
@@ -96,7 +96,7 @@ type Config struct {
 	// root, and skills compose at precedence project > content_roots (listed
 	// order) > home-agents > user. Empty = only the project root is trusted
 	// (today's behavior exactly). CLI: --agents-content-dir (repeatable),
-	// merged with this field. See docs/external-content-root-design.md.
+	// merged with this field. See docs/archive/external-content-root-design.md.
 	ContentRoots []string `json:"content_roots,omitempty"`
 
 	// workspaceUntrusted is set at runtime by ClampUntrustedWorkspace
@@ -170,7 +170,7 @@ type SafetyConfig struct {
 	//
 	// Bash-as-grep is a training prior strong enough that advisory
 	// tool-description hints bounce off it: probe data in
-	// docs/gemini-tier1-followup-plan.md measured a Gemini variant
+	// docs/archive/gemini-tier1-followup-plan.md measured a Gemini variant
 	// picking `bash` for search 15/27 times with the structured tools
 	// right there in its catalog, and the description literally saying
 	// "PREFERRED over bash grep". A description is read once at
@@ -419,7 +419,7 @@ type CompactionConfig struct {
 }
 
 // CheckpointConfig configures task-boundary checkpointing — Mechanism
-// C of docs/context-management-design.md. Distinct from compaction:
+// C of docs/archive/context-management-design.md. Distinct from compaction:
 // compaction fires on context-window utilization with no model
 // involvement, while a checkpoint slices at a *task boundary* and
 // frames the handover record as "this task is now done". Turning
@@ -551,7 +551,7 @@ const (
 // PricingFileConfig governs the pricing-catalog refresh behavior —
 // distinct from ModelConfig.Pricing (which is the per-model rate
 // override map). Defaults: refresh enabled, daily cadence, LiteLLM
-// upstream. See pkg/pricing and docs/pricing-design.md.
+// upstream. See pkg/pricing and docs/archive/pricing-design.md.
 type PricingFileConfig struct {
 	// Refresh enables the daily background fetch from Source into
 	// ~/.core-agent/pricing.json's external section. Defaults to
@@ -752,7 +752,7 @@ type VertexConfig struct {
 	// or Enabled != false, caching is ON — the daemon creates a
 	// CachedContent resource on the first turn and stamps it onto
 	// every subsequent turn's GenerateContentConfig.CachedContent.
-	// See docs/vertex-context-caching-design.md and
+	// See docs/archive/vertex-context-caching-design.md and
 	// internal/vertexcache/manager.go.
 	ContextCache *ContextCacheConfig `json:"context_cache,omitempty" yaml:"context_cache,omitempty"`
 }
@@ -802,7 +802,7 @@ func (c *ContextCacheConfig) IsEnabled() bool {
 // or Enabled != false, caching is ON. Unlike Vertex context caching
 // this needs no separate resource — the breakpoints ride the ordinary
 // Messages request — so it applies to both backends in the family.
-// See docs/anthropic-prompt-caching-design.md.
+// See docs/archive/anthropic-prompt-caching-design.md.
 type AnthropicConfig struct {
 	APIKey      string             `json:"api_key,omitempty" yaml:"api_key,omitempty"`
 	Vertex      *VertexConfig      `json:"vertex,omitempty" yaml:"vertex,omitempty"`
@@ -963,7 +963,7 @@ type PermissionsConfig struct {
 	// actually call record_plan in advisory mode is the recipe's job
 	// (AGENTS.md / skill instructions) — the runtime only guarantees
 	// the tool is there and the artifact lands.
-	// See docs/plan-first-design.md.
+	// See docs/archive/plan-first-design.md.
 	PlanMode string `json:"plan_mode,omitempty"`
 
 	// ApprovalTimeout bounds how long one gated call waits for an
@@ -1024,7 +1024,7 @@ type PermissionsConfig struct {
 	ApprovalNotifyAfter string `json:"approval_notify_after,omitempty"`
 
 	// Auto configures the approver model that permission mode "auto"
-	// puts in front of a person (#1175, docs/auto-mode-design.md).
+	// puts in front of a person (#1175, docs/archive/auto-mode-design.md).
 	// nil, the default, wires no approver, and permissions.mode "auto"
 	// is then a config error.
 	Auto *AutoApproverConfig `json:"auto,omitempty"`
@@ -1359,7 +1359,7 @@ type AgentConfig struct {
 	MaxDailyCostUSD *float64 `json:"max_daily_cost_usd,omitempty"`
 
 	// AutoContinue controls continuing restart-interrupted turns
-	// automatically (#539, #559, docs/auto-continue-design.md). Nil/absent
+	// automatically (#539, #559, docs/archive/auto-continue-design.md). Nil/absent
 	// leaves the feature at its precondition-gated default (on for a
 	// multi-session or --no-repl daemon with a durable eventlog, off
 	// elsewhere — see AutoContinueConfig.Enabled). A session interrupted
@@ -1417,7 +1417,7 @@ type AgentConfig struct {
 }
 
 // AutoContinueConfig tunes opt-in continuation of restart-interrupted
-// turns (#539). See docs/auto-continue-design.md for the full
+// turns (#539). See docs/archive/auto-continue-design.md for the full
 // semantics, including the crash-loop breaker that ships with the
 // boot scan.
 type AutoContinueConfig struct {
@@ -1581,7 +1581,7 @@ type SpawnAgentConfig struct {
 
 // CallPeerConfig configures the `call_peer` built-in — named
 // delegation to another core-agent daemon registered with this one's
-// peer hub (#595, docs/kube-agents-platform-fit.md Gap 2).
+// peer hub (#595, docs/archive/kube-agents-platform-fit.md Gap 2).
 //
 // Off by default, and Enabled alone is not enough: the daemon must
 // also be running as a peer hub (--attach-peer-hub), because the
@@ -1659,7 +1659,7 @@ type WaitAndVerifyConfig struct {
 // SubagentSpec declares one in-process subagent the parent agent may call
 // by name. Subagents are wired in cmd/core-agent onto the shipped subagent
 // substrate (agent.WithSubagents / agent.NewSubagentTool) — see
-// docs/declarative-subagents-design.md. This type is the on-disk schema;
+// docs/archive/declarative-subagents-design.md. This type is the on-disk schema;
 // it carries no runtime behavior.
 //
 // A subagent runs on its own Model (or the parent's, when Model is nil)
@@ -1682,7 +1682,7 @@ type WaitAndVerifyConfig struct {
 //     single-cluster specialist under a fleet parent). With Root set, MCP
 //     and Skills (when non-empty) filter WITHIN the root; Tools remains a
 //     built-in allowlist (built-ins live in the binary, not a directory).
-//     See docs/declarative-subagents-design.md, "Per-subagent content root".
+//     See docs/archive/declarative-subagents-design.md, "Per-subagent content root".
 //
 // A declarative subagent is operator-authored and trusted, but still bound
 // by the same permission gate (and require_plan_artifact) as the parent, so
@@ -1968,7 +1968,7 @@ type MockConfig struct {
 //
 // Exporter/Endpoint govern trace export. Metrics is an independent
 // nested block for the metric pipeline — separate because the traces
-// path delegates to ADK while metrics do not (see docs/metrics-design.md).
+// path delegates to ADK while metrics do not (see docs/archive/metrics-design.md).
 type OTELConfig struct {
 	Exporter string            `json:"exporter,omitempty"` // "none" | "console" | "otlp"
 	Endpoint string            `json:"endpoint,omitempty"`
@@ -2149,7 +2149,7 @@ type AttachConfig struct {
 	// daemon in single-user mode — the listener treats every request
 	// as the same anonymous Caller and TokenEnv / BearerToken still
 	// gate at the transport layer as today. See
-	// docs/multi-session-design.md.
+	// docs/archive/multi-session-design.md.
 	MultiSession MultiSessionConfig `json:"multi_session,omitempty"`
 
 	// CostRateLimit tunes the per-caller token bucket that bounds the
@@ -2208,7 +2208,7 @@ func (a *AttachConfig) validateTuning() error {
 // resolved Caller through audit logs, per-session permission grants,
 // and outbound MCP context.
 //
-// Field-by-field detail in docs/multi-session-design.md §"Config
+// Field-by-field detail in docs/archive/multi-session-design.md §"Config
 // surface".
 // CostRateLimitConfig is the config-file form of the attach
 // listener's per-caller cost rate limit (attach.CostRateLimit).
@@ -2286,7 +2286,7 @@ type MultiSessionConfig struct {
 	//
 	// Only meaningful when Enabled=true and the daemon has an
 	// aclStore wired (i.e., --session-db is set). See
-	// docs/session-resume-design.md §"Lifecycle primitive".
+	// docs/archive/session-resume-design.md §"Lifecycle primitive".
 	SessionIdleTimeout string `json:"session_idle_timeout,omitempty"`
 
 	// AllowNonAdminYolo, when true, lets a non-admin session Owner or
@@ -2309,7 +2309,7 @@ type MultiSessionConfig struct {
 // MultiSessionAuthConfig selects which Authenticator implementation
 // the multi-session attach listener uses. Only "bearer_table" is
 // shipped in v2.4; the other kinds are designed but deferred (see
-// docs/multi-session-design.md §"Non-goals").
+// docs/archive/multi-session-design.md §"Non-goals").
 type MultiSessionAuthConfig struct {
 	// Kind selects the Authenticator implementation.
 	// Recognized values:
@@ -2350,7 +2350,7 @@ const (
 	PermissionModePlan        = "plan"
 	PermissionModeAcceptEdits = "acceptEdits"
 	// PermissionModeAuto is ask with an approver model in front of the
-	// person (#1175, docs/auto-mode-design.md). It needs
+	// person (#1175, docs/archive/auto-mode-design.md). It needs
 	// permissions.auto and permissions.approval_timeout.
 	PermissionModeAuto = "auto"
 )
@@ -2689,7 +2689,7 @@ func (c *Config) validateMultiSession() error {
 	if c.Attach.MultiSession.Enabled {
 		// Only "bearer_table" (or empty → bearer_table default) is
 		// shipped in v2.4. Future kinds (oidc / mtls / k8s_sa) are
-		// designed in docs/multi-session-design.md but the
+		// designed in docs/archive/multi-session-design.md but the
 		// implementations are explicitly deferred.
 		switch c.Attach.MultiSession.Auth.Kind {
 		case "", MultiSessionAuthKindBearerTable:

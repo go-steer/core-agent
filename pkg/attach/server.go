@@ -53,7 +53,7 @@ type Options struct {
 	// (POST /peers, GET /peers, etc.) — turning this listener into a
 	// discovery hub for other agents. Nil means the peer endpoints
 	// are not registered and POST /peers returns 404. See
-	// docs/peer-registration-design.md.
+	// docs/archive/peer-registration-design.md.
 	PeerRegistry *PeerRegistry
 
 	// Auth controls TLS + bearer + read-only enforcement. Zero value
@@ -103,7 +103,7 @@ type Options struct {
 	// AgentCard, when its Description and ExternalURL are both
 	// non-empty, enables the unauthenticated discovery endpoint
 	// GET /.well-known/agent-card.json. Zero value disables the
-	// endpoint (404). See docs/agent-card-design.md.
+	// endpoint (404). See docs/archive/agent-card-design.md.
 	AgentCard AgentCardConfig
 
 	// A2A configures inbound A2A v0.3 JSON-RPC 2.0 server exposure on
@@ -125,7 +125,7 @@ type Options struct {
 	// session-scoped handlers authorize each action against the
 	// session ACL — including pre-resume (#484) — and unauthenticated
 	// requests are rejected unless AllowAnonymous. See
-	// docs/multi-session-design.md.
+	// docs/archive/multi-session-design.md.
 	Authenticator auth.Authenticator
 
 	// DefaultCaller is the Caller stamped onto requests when
@@ -195,7 +195,7 @@ type Options struct {
 	// single-session deployment model where the daemon constructs
 	// exactly one agent at startup.
 	//
-	// Per docs/multi-session-design.md §"Open questions" #1
+	// Per docs/archive/multi-session-design.md §"Open questions" #1
 	// (resolved 2026-06-12): explicit session-creation API is the
 	// preferred pattern; the factory closure lives in cmd-level
 	// wiring so the daemon can capture model/gate-template/tools/
@@ -207,7 +207,7 @@ type Options struct {
 	// disk but not in the in-memory registry. Wired by the daemon
 	// from compose.BuildSessionResumer; nil leaves the legacy "miss = 404"
 	// behavior in place (pre-v2.5 deployments). See
-	// docs/session-resume-design.md.
+	// docs/archive/session-resume-design.md.
 	Resumer SessionResumer
 
 	// CostRateLimit bounds the COST-BEARING endpoints only — the
@@ -227,7 +227,7 @@ type Options struct {
 	// Evicted sessions remain resumable via the Resumer — eviction
 	// is memory-only, not delete-from-disk. Zero (the default)
 	// disables the sweep: sessions stay in memory until the daemon
-	// stops. See docs/session-resume-design.md §"Lifecycle
+	// stops. See docs/archive/session-resume-design.md §"Lifecycle
 	// primitive".
 	SessionIdleTimeout time.Duration
 

@@ -15,9 +15,12 @@ live in [`archive/`](archive/).
 > [#1388](https://github.com/go-steer/core-agent/issues/1388), every
 > design doc carries a `**Status:** shipped | proposed | abandoned | superseded`
 > line near the top and is registered in this file in the same PR. When
-> a design ships or is superseded/abandoned, flip its `Status:` line and
-> `git mv` it to [`docs/archive/`](archive/). Enforced by
-> `dev/tools/docs-lint` (`verify-docs-lint`).
+> a design ships or is superseded/abandoned, flip its `Status:` line,
+> `git mv` it to [`docs/archive/`](archive/), and repoint any Go comments
+> (or `AGENTS.md` links) citing the old path in the same PR — turning an
+> archive PR with Go citations into a Go PR with full CI and the
+> adversarial review gate ([#1681](https://github.com/go-steer/core-agent/issues/1681)).
+> Enforced by `dev/tools/docs-lint` (`verify-docs-lint`).
 
 ## Architecture, policy & release
 

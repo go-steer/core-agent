@@ -35,7 +35,7 @@ import (
 //
 // WithMetadataExtractor wires the auth-aware extractor that reads
 // auth.Caller / proxy_by off the request context and stamps them onto
-// each event's metadata sidecar (docs/multi-session-design.md). In
+// each event's metadata sidecar (docs/archive/multi-session-design.md). In
 // single-user mode the extractor returns nil maps (no Caller on
 // context), so no sidecar is written; multi-session deployments get
 // per-event identity threading in the audit log automatically.

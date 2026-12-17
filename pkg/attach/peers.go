@@ -26,7 +26,7 @@ import (
 	"time"
 )
 
-// Default TTL bounds. See docs/peer-registration-design.md "TTL +
+// Default TTL bounds. See docs/archive/peer-registration-design.md "TTL +
 // heartbeat policy" for the rationale.
 const (
 	defaultHeartbeatTTL = 60 * time.Second

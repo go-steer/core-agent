@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Example: the supervision-tree topology from
-// docs/scheduled-monitoring-design.md, end-to-end with no LLM
+// docs/archive/scheduled-monitoring-design.md, end-to-end with no LLM
 // credentials. Three parts run in sequence:
 //
 //  1. The bare Scheduler primitives (SleepScheduler,

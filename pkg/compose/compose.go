@@ -15,7 +15,7 @@
 // Package compose lifts reusable substrate wiring out of
 // cmd/core-agent so library consumers can build the same agent
 // stack the bundled binary does, per
-// docs/compose-extraction-design.md (#386): substrate builders
+// docs/archive/compose-extraction-design.md (#386): substrate builders
 // (compactor, agentic tools, MCP digest LLM fallback, context
 // cache, Anthropic prompt cache), operator-visible formatters,
 // pricing operations, grant

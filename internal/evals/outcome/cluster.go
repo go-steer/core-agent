@@ -31,7 +31,7 @@ import (
 )
 
 // The cluster half of the provisioner. Substrate is kind, settled in
-// docs/outcome-evals-design.md §4 by measurement rather than by cost:
+// go-steer/mast/docs/outcome-evals-design.md §4 by measurement rather than by cost:
 // testdata/evals/intents.yaml has no rows for the hosted GKE MCP surface,
 // so on GKE every intent_satisfied check in the corpus is vacuous and the
 // aggregate would red on a fact about the table.

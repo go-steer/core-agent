@@ -65,7 +65,7 @@ const DefaultMaxTerminalHandles = 64
 //   - constructs each spawned subagent against the parent's session
 //     service (with branch isolation), the parent's permissions gate
 //     (inherited wholesale), and a fresh model.LLM (one client per
-//     spawn, see docs/background-subagents-design.md);
+//     spawn, see docs/archive/background-subagents-design.md);
 //
 //   - runs each subagent in its own goroutine via RunAutonomous with
 //     per-subagent budgets;

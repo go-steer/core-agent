@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Command outcome runs the O tier: the outcome evals (#1403,
-// docs/mast-fold-design.md §3.8).
+// docs/archive/mast-fold-design.md §3.8).
 //
 // It is the only tier that needs all three of a real model, a real
 // cluster and a release-gating verdict. Everything the S/U/E tiers gate

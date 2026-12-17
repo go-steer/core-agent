@@ -112,7 +112,7 @@ func (m *Manager) PrependPendingAlerts(prompt string) string {
 //
 // It used to say "check its status (list_agents)". #625 removed
 // list_agents as a model tool — its content is served by the pre-turn
-// push digest (docs/unified-subagent-invocation-design.md:197) — so
+// push digest (docs/archive/unified-subagent-invocation-design.md:197) — so
 // this was the #215/#758 defect in a third form: a tool the model
 // wrongly believes it has, named inside the one message it reads
 // precisely when it is confused about a subagent's state (#909).

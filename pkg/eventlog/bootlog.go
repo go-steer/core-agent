@@ -23,7 +23,7 @@ import (
 
 // bootLogRow is the GORM model for the agent_boot_log table — one row
 // per daemon boot that ran the auto-continue boot scan (#539,
-// docs/auto-continue-design.md §crash-loop breaker). Lives in the
+// docs/archive/auto-continue-design.md §crash-loop breaker). Lives in the
 // eventlog database (rather than a file) so it survives pod
 // replacement and reads identically for every daemon sharing the DB.
 type bootLogRow struct {

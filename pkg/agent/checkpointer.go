@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // File checkpointer.go implements Mechanism C (task-boundary
-// checkpoints) from docs/context-management-design.md. NOT to be
+// checkpoints) from docs/archive/context-management-design.md. NOT to be
 // confused with agent/checkpoint.go — that file's "checkpoint" is
 // the autonomous-driver's per-turn resume snapshot (entirely
 // different concept). The naming collision is unfortunate but

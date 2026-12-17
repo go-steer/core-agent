@@ -109,7 +109,7 @@ skip cleanly without credentials.
   never the fix, and neither is `//nolint`. The one exemption,
   `cmd/core-agent`'s `run` (#685), is named in the config. Don't grow it:
   reusable substrate goes in `pkg/compose` (see
-  `docs/compose-extraction-design.md`), and binary-only glue goes in a named
+  `docs/archive/compose-extraction-design.md`), and binary-only glue goes in a named
   helper in `cmd/core-agent`, not inline in `run()`.
 - **Commits.** Make them small and self-contained, with Conventional Commits
   subjects (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`, `ci:`,

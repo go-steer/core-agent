@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package auth defines the per-caller identity primitive used by the
-// multi-session attach layer. See docs/multi-session-design.md for the
+// multi-session attach layer. See docs/archive/multi-session-design.md for the
 // full design.
 //
 // The package is intentionally substrate-only: it defines Caller,

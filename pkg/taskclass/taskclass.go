@@ -14,7 +14,7 @@
 
 // Package taskclass implements the --task flag's profile lookup —
 // the operator-declared task-class story from
-// docs/model-selection-design.md (issue #123).
+// docs/archive/model-selection-design.md (issue #123).
 //
 // Five canonical classes (debug, implement, chat, research, review)
 // each map to a Profile that wraps a model-tier hint, compaction
@@ -145,7 +145,7 @@ type Profile struct {
 }
 
 // canonical is the source-of-truth profile table. Numbers track the
-// design doc (docs/model-selection-design.md §"Piece 1"). Bumping a
+// design doc (docs/archive/model-selection-design.md §"Piece 1"). Bumping a
 // threshold here changes default behavior across every consumer that
 // uses --task=<that class>; do it with intent.
 func canonical() map[string]Profile {

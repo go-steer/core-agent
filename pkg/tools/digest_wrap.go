@@ -110,7 +110,7 @@ func (o *DigestOptions) threshold() int {
 
 // Digester wraps built-in tools so oversize responses reach the model
 // as a digest plus a retrievable call_id instead of inline
-// (docs/digest-design.md; #706). Same shape as DurationInstrumenter:
+// (docs/archive/digest-design.md; #706). Same shape as DurationInstrumenter:
 // construct once, apply to the assembled tool slice.
 //
 // A nil *Digester passes tools through, so a caller that decided not

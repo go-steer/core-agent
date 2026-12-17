@@ -15,7 +15,7 @@
 package agent
 
 // The agent's half of permission mode "auto" (#1175,
-// docs/auto-mode-design.md): what a turn tells the approver.
+// docs/archive/auto-mode-design.md): what a turn tells the approver.
 //
 // The gate decides in code which calls may reach the approver, and it
 // asks the turn's permissions.ApproverContext for four things: the

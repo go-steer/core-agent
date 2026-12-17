@@ -15,7 +15,7 @@
 // Package instruction loads project + user "agent memory" files (typically
 // AGENTS.md) into the system prompt.
 //
-// Loader v2 (docs/instruction-loader-v2-design.md) supports two
+// Loader v2 (docs/archive/instruction-loader-v2-design.md) supports two
 // composition primitives on top of the v1 single-file shape:
 //
 //   - @include <relative-path> directive: a line that matches the

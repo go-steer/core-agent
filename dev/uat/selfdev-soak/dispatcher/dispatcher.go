@@ -23,9 +23,9 @@ import (
 	"time"
 )
 
-// dispatcher runs A7's steps 0–3 and 7 of docs/selfdev-soak-design.md.
+// dispatcher runs A7's steps 0–3 and 7 of docs/archive/selfdev-soak-design.md.
 // Steps 4–6 (CI, review and rebase re-wakes) and 8 (the nightly harvest)
-// are not here; see docs/selfdev-soak-dispatcher-design.md for where each
+// are not here; see docs/archive/selfdev-soak-dispatcher-design.md for where each
 // one attaches.
 type dispatcher struct {
 	cfg    config

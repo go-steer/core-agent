@@ -233,10 +233,12 @@ const (
 // InboxEvent fires when an operator-typed prompt changes inbox
 // state. PromptID is the correlation handle that links this event
 // to downstream turn-complete / turn-error for the same turn.
+// QueuedAt is populated on queued events and omitted on dequeued
+// events (protocol 1.22.0, #939).
 type InboxEvent struct {
 	State    string    `json:"state"`
 	PromptID string    `json:"prompt_id"`
-	QueuedAt time.Time `json:"queued_at,omitempty"`
+	QueuedAt time.Time `json:"queued_at,omitzero"`
 }
 
 // Pause states carried on PauseEvent.State (v1.5.0).

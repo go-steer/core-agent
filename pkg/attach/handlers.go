@@ -425,8 +425,10 @@ type sessionDescriptor struct {
 	// sessions this comes from the in-memory Entry (bumped by
 	// broadcaster.pump + Lookup hits). For idle sessions it
 	// comes from the persisted ACL row. Zero when neither
-	// source has it.
-	LastTouchedAt time.Time `json:"last_touched_at,omitempty"`
+	// source has it — intentionally NOT omitzero (#939), since
+	// the GET /sessions contract documents "0001-01-01T00:00:00Z"
+	// as meaningfully carrying "never touched".
+	LastTouchedAt time.Time `json:"last_touched_at"`
 	// Title is the short operator-facing label for this session —
 	// what a picker shows instead of the ID (#808). Derived from
 	// the session's first prompt, or set by hand. Sourced from the

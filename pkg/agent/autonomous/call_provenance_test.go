@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	adkagent "google.golang.org/adk/v2/agent"
@@ -27,6 +28,7 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/pkg/agent"
+	"github.com/go-steer/core-agent/v3/pkg/usage"
 )
 
 type probeIn struct {
@@ -215,5 +217,125 @@ func TestResumeAutonomous_CallsRollUpThroughSharedTurnLoop(t *testing.T) {
 	}
 	if len(res.Calls) != 1 || res.Calls[0].Tool != "probe" || res.Calls[0].Args["namespace"] != "payments" {
 		t.Errorf("Resume Calls = %+v, want [probe(payments)]", res.Calls)
+	}
+}
+
+// TestRunAutonomous_BudgetBreakOmitsUnexecutedCall verifies the async/
+// background half of #1625: when an in-turn cost cap breaks out of
+// runOneTurn on a model event holding a FunctionCall, ADK never runs
+// that call and RunResult.Calls must omit it.
+func TestRunAutonomous_BudgetBreakOmitsUnexecutedCall(t *testing.T) {
+	t.Parallel()
+	var runs atomic.Int32
+	pricedProbeTurn := func(ns string, inTokens int32) scenarioFn {
+		return func(_ context.Context, _ *adkmodel.LLMRequest) []stubResp {
+			fc := &genai.FunctionCall{Name: "probe", Args: map[string]any{"namespace": ns}}
+			content := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: fc}}}
+			return []stubResp{
+				{resp: &adkmodel.LLMResponse{
+					Content:      content,
+					TurnComplete: true,
+					FinishReason: genai.FinishReasonStop,
+					UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+						PromptTokenCount: inTokens,
+					},
+				}},
+			}
+		}
+	}
+	llm := &stubLLM{scenarios: []scenarioFn{
+		pricedProbeTurn("shop", 1_000_000),      // $1.00 < $1.50: runs
+		pricedProbeTurn("never_ran", 1_000_000), // $2.00 >= $1.50: breaks before dispatch
+	}}
+	build := func(extras []tool.Tool) (*agent.Agent, error) {
+		probe, err := functiontool.New(
+			functiontool.Config{Name: "probe", Description: "look at a namespace"},
+			func(_ adkagent.Context, _ probeIn) (probeOut, error) {
+				runs.Add(1)
+				return probeOut{Phase: "Pending"}, nil
+			})
+		if err != nil {
+			return nil, err
+		}
+		return agent.New(llm,
+			agent.WithName("prov-budget"),
+			agent.WithSession("u-test", "s-test-prov-budget"),
+			agent.WithTools(append(append([]tool.Tool(nil), extras...), probe)),
+			agent.WithInstruction("test agent"),
+		)
+	}
+
+	res, err := Run(context.Background(), build, "look around",
+		WithMaxTurns(4),
+		WithPricing(usage.Pricing{InputPerMTok: 1.0}),
+		WithMaxCost(1.5),
+	)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Reason != StopReasonMaxCost {
+		t.Fatalf("Reason = %s, want %s", res.Reason, StopReasonMaxCost)
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("probe ran %d times, want 1", runs.Load())
+	}
+	if len(res.Calls) != 1 || res.Calls[0].Args["namespace"] != "shop" {
+		t.Fatalf("Calls = %+v, want only [probe(shop)]", res.Calls)
+	}
+}
+
+// TestRunAutonomous_MidToolCancelRecordsCallAsInterrupted verifies that
+// when the run context is cancelled while a tool is executing (so
+// eventlog.Service.AppendEvent fails before FunctionResponse reaches the
+// stream), RunResult.Calls flags the in-flight call as interrupted
+// instead of silently dropping a call that may have executed.
+func TestRunAutonomous_MidToolCancelRecordsCallAsInterrupted(t *testing.T) {
+	t.Parallel()
+	h, cleanup := openTestEventLog(t)
+	defer cleanup()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var runs atomic.Int32
+	llm := &stubLLM{scenarios: []scenarioFn{
+		probeCallTurn("payments"),
+		textTurn("unreachable", 5, 3),
+	}}
+	build := func(extras []tool.Tool) (*agent.Agent, error) {
+		probe, err := functiontool.New(
+			functiontool.Config{Name: "probe", Description: "mutate or probe a namespace"},
+			func(_ adkagent.Context, _ probeIn) (probeOut, error) {
+				runs.Add(1)
+				// Cancel the run context while the tool executes, then return
+				// normally so eventlog.Service.AppendEvent fails on ctx.Err().
+				cancel()
+				return probeOut{Phase: "Running"}, nil
+			})
+		if err != nil {
+			return nil, err
+		}
+		return agent.New(llm,
+			agent.WithAppName("app"),
+			agent.WithName("prov-mid-cancel"),
+			agent.WithSession("u-test", "s-test-mid-cancel"),
+			agent.WithEventLog(h),
+			agent.WithTools(append(append([]tool.Tool(nil), extras...), probe)),
+			agent.WithInstruction("test agent"),
+		)
+	}
+
+	res, err := Run(ctx, build, "look around", WithMaxTurns(2))
+	if err == nil {
+		t.Fatal("Run returned nil error, want cancellation error")
+	}
+	if runs.Load() != 1 {
+		t.Fatalf("probe ran %d times, want 1", runs.Load())
+	}
+	if len(res.Calls) != 1 || res.Calls[0].Tool != "probe" || res.Calls[0].Args["namespace"] != "payments" {
+		t.Fatalf("Calls = %+v, want 1 interrupted probe(payments)", res.Calls)
+	}
+	if !strings.Contains(res.Calls[0].Error, "interrupted before response") || !strings.Contains(res.Calls[0].Error, "may have executed") {
+		t.Errorf("Calls[0].Error = %q, want interrupted-before-response error", res.Calls[0].Error)
 	}
 }

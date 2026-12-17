@@ -309,7 +309,7 @@ type subagentResult struct {
 // the path a second copy of this logic would be likeliest to miss.
 func (r subagentResult) withCalls(rec *toolcalls.Recorder) subagentResult {
 	r.Calls, r.CallsTruncated = rec.Calls(), rec.Dropped()
-	r.CallsNote = toolcalls.Note(len(r.Calls), r.CallsTruncated)
+	r.CallsNote = toolcalls.NoteForCalls(r.Calls, r.CallsTruncated)
 	return r
 }
 

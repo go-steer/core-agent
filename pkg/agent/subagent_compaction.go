@@ -222,17 +222,28 @@ func (s *subagentInvocationState) runPass(msg *genai.Content) (contextCut bool, 
 		passCancel()
 		s.invAgent.clearCancelInFlight(cancelGen)
 		s.invAgent.drainOutOfBandEvents()
+		s.calls.DiscardPending()
 	}()
 
-	var tap usage.TurnTap
+	var (
+		tap   usage.TurnTap
+		broke bool
+	)
 	for ev, runErr := range s.runFn(passCtx, s.innerUserID, s.subSessionID, msg, adkagent.RunConfig{
 		StreamingMode: s.opts.Inner.streaming,
 	}) {
 		if runErr != nil {
+			s.calls.MarkPendingInterrupted(runErr.Error())
 			return s.handlePassError(runErr)
 		}
 		if s.observePassEvent(ev, &tap) {
+			broke = true
 			break
+		}
+	}
+	if !broke {
+		if ctxErr := passCtx.Err(); ctxErr != nil {
+			s.calls.MarkPendingInterrupted(ctxErr.Error())
 		}
 	}
 	return s.invAgent.ContextBudgetCut(), nil

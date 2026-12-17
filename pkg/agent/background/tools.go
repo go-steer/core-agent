@@ -303,7 +303,7 @@ func completionResult(h *Handle) spawnAgentResult {
 		// call is the only thing about the child worth citing.
 		res.Calls = r.Calls
 		res.CallsTruncated = r.CallsDropped
-		res.CallsNote = toolcalls.Note(len(res.Calls), res.CallsTruncated)
+		res.CallsNote = toolcalls.NoteForCalls(res.Calls, res.CallsTruncated)
 	}
 	if runErr != nil {
 		// A result the subagent returned before the run died is the

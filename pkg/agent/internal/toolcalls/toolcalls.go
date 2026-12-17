@@ -32,11 +32,14 @@
 // The fix is not a bigger or better-compressed payload. What the parent
 // lacks is PROVENANCE — "the child ran this, with these arguments, and
 // it succeeded" — and provenance is metadata the runtime already sees:
-// every FunctionCall part in the child's event stream. A [Recorder]
-// collects them so a delegation result can carry what the child DID
-// alongside what it concluded, at roughly a hundred bytes per call
-// against the several thousand a re-read costs. The parent keeps its
-// isolation, because provenance is not payload.
+// every FunctionCall part paired with its FunctionResponse in the
+// child's event stream. A [Recorder] stages each FunctionCall and
+// commits it only once its matching FunctionResponse arrives, so a
+// delegation result carries what the child actually RAN alongside what
+// it concluded (and omits calls from a turn that hit a budget before
+// ADK dispatched them), at roughly a hundred bytes per call against the
+// several thousand a re-read costs. The parent keeps its isolation,
+// because provenance is not payload.
 //
 // The child is never asked to report on itself. A self-report is
 // another claim in need of evidence; these are observations, and a
@@ -44,12 +47,16 @@
 package toolcalls
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 // DefaultMaxCalls bounds how many calls one [Recorder] keeps.
@@ -76,6 +83,15 @@ const DefaultMaxArgBytes = 256
 // a truncated argument from a tool that genuinely returned an ellipsis.
 const truncationMarker = "…[truncated by toolcalls]"
 
+// interruptedErrorPrefix tags Call.Error values synthesized by
+// [Recorder.MarkPendingInterrupted] when a stream cancels mid-tool.
+const interruptedErrorPrefix = "interrupted before response"
+
+// adkRequestInputFunctionCallName matches ADK's
+// workflow.WorkflowInputFunctionCallName without pulling the workflow
+// package into this leaf package.
+const adkRequestInputFunctionCallName = "adk_request_input"
+
 // Call is one tool invocation, as observed rather than as reported.
 type Call struct {
 	// Tool is the tool's registered name.
@@ -96,7 +112,23 @@ type Call struct {
 	Error string `json:"error,omitempty"`
 }
 
-// Recorder accumulates the tool calls in an event stream.
+type pendingCall struct {
+	seq     int
+	call    Call
+	overCap bool
+}
+
+type recordedCall struct {
+	seq  int
+	call Call
+}
+
+// Recorder accumulates the tool calls that ran in an event stream.
+//
+// FunctionCall parts are staged as pending and committed only once a
+// matching FunctionResponse is observed, so a call emitted on a turn
+// where a budget stops the loop before ADK executes tools is never
+// reported as having run (#1625).
 //
 // The zero value is usable and applies the package defaults. Not safe
 // for concurrent use — one Recorder belongs to one agent's event loop,
@@ -115,9 +147,11 @@ type Recorder struct {
 	// values are never shortened.
 	MaxArgBytes int
 
-	calls   []Call
-	byID    map[string]int
-	dropped int
+	nextSeq       int
+	pendingByID   map[string][]pendingCall
+	pendingByName map[string][]pendingCall
+	recorded      []recordedCall
+	dropped       int
 }
 
 // Observe records any tool calls and tool outcomes carried by ev.
@@ -127,29 +161,59 @@ type Recorder struct {
 // partials would report a single call several times — the same
 // discipline the text collectors in pkg/agent and pkg/agent/autonomous
 // follow, and for the same reason.
+//
+// FunctionCall parts are staged before FunctionResponse parts are
+// matched so an event carrying both works in either part order. Calls
+// that never receive a matching FunctionResponse remain pending and are
+// excluded from [Recorder.Calls] and [Recorder.Dropped].
 func (r *Recorder) Observe(ev *session.Event) {
 	if r == nil || ev == nil || ev.Partial || ev.Content == nil {
 		return
 	}
 	for _, p := range ev.Content.Parts {
-		if p == nil {
-			continue
+		if p != nil && p.FunctionCall != nil {
+			r.recordCall(p.FunctionCall.ID, p.FunctionCall.Name, p.FunctionCall.Args)
 		}
-		if fc := p.FunctionCall; fc != nil {
-			r.recordCall(fc.ID, fc.Name, fc.Args)
-		}
-		// Not an else: ADK is free to put both in one event, and a
-		// response is matched by ID rather than by position, so the
-		// order the two arrive in does not matter.
-		if fr := p.FunctionResponse; fr != nil {
-			r.recordResponse(fr.ID, fr.Response)
+	}
+	for _, p := range ev.Content.Parts {
+		if p != nil && p.FunctionResponse != nil {
+			if isDeferredPlaceholder(ev, p.FunctionResponse.ID) {
+				// Confirmation-parked and auth-parked calls emit a
+				// placeholder FunctionResponse before the tool executes
+				// (see internal/effects and pkg/agent/tail_repair.go).
+				// Drop the staged entry so it is neither committed as
+				// having run nor flagged as interrupted if the stream
+				// later errors before exiting.
+				r.popPending(p.FunctionResponse.ID, p.FunctionResponse.Name)
+				continue
+			}
+			r.recordResponse(p.FunctionResponse.ID, p.FunctionResponse.Name, p.FunctionResponse.Response)
 		}
 	}
 }
 
+func isDeferredPlaceholder(ev *session.Event, frID string) bool {
+	if frID == "" {
+		return false
+	}
+	if _, ok := ev.Actions.RequestedToolConfirmations[frID]; ok {
+		return true
+	}
+	if _, ok := ev.Actions.RequestedAuthConfigs[frID]; ok {
+		return true
+	}
+	return false
+}
+
+func isSyntheticADKCall(name string) bool {
+	return strings.EqualFold(name, toolconfirmation.FunctionCallName) ||
+		strings.EqualFold(name, toolauth.RequestCredentialFunctionCallName) ||
+		strings.EqualFold(name, adkRequestInputFunctionCallName)
+}
+
 func (r *Recorder) recordCall(id, name string, args map[string]any) {
 	name = strings.TrimSpace(name)
-	if name == "" {
+	if name == "" || isSyntheticADKCall(name) {
 		return
 	}
 	for _, s := range r.Skip {
@@ -157,7 +221,39 @@ func (r *Recorder) recordCall(id, name string, args map[string]any) {
 			return
 		}
 	}
-	if max := r.maxCalls(); max >= 0 && len(r.calls) >= max {
+	entry := pendingCall{seq: r.nextSeq}
+	r.nextSeq++
+	if max := r.maxCalls(); max >= 0 && len(r.recorded) >= max {
+		// Already at capacity: defer incrementing r.dropped until a
+		// matching FunctionResponse proves the call actually ran, and
+		// avoid copying/trimming arguments that will never be emitted.
+		entry.overCap = true
+	} else {
+		entry.call = Call{Tool: name, Args: r.trimArgs(args)}
+	}
+	if id != "" {
+		if r.pendingByID == nil {
+			r.pendingByID = make(map[string][]pendingCall)
+		}
+		r.pendingByID[id] = append(r.pendingByID[id], entry)
+		return
+	}
+	key := strings.ToLower(name)
+	if r.pendingByName == nil {
+		r.pendingByName = make(map[string][]pendingCall)
+	}
+	r.pendingByName[key] = append(r.pendingByName[key], entry)
+}
+
+func (r *Recorder) recordResponse(id, name string, resp map[string]any) {
+	entry, ok := r.popPending(id, name)
+	if !ok {
+		// Either the call was skipped, belongs to an earlier turn whose
+		// recorder is gone, or is a duplicate response. Nothing to
+		// attach the outcome to.
+		return
+	}
+	if max := r.maxCalls(); entry.overCap || (max >= 0 && len(r.recorded) >= max) {
 		// Counted, not silently dropped. Truncating a provenance
 		// record without saying so would make the list quietly
 		// unreliable, which is the failure this package exists to fix
@@ -165,27 +261,116 @@ func (r *Recorder) recordCall(id, name string, args map[string]any) {
 		r.dropped++
 		return
 	}
-	r.calls = append(r.calls, Call{Tool: name, Args: r.trimArgs(args)})
+	entry.call.Error = ResponseError(resp)
+	r.insertRecorded(recordedCall{seq: entry.seq, call: entry.call})
+}
+
+func (r *Recorder) popPending(id, name string) (pendingCall, bool) {
 	if id != "" {
-		if r.byID == nil {
-			r.byID = make(map[string]int)
+		return popPendingFrom(r.pendingByID, id)
+	}
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		return pendingCall{}, false
+	}
+	return popPendingFrom(r.pendingByName, key)
+}
+
+func popPendingFrom(m map[string][]pendingCall, key string) (pendingCall, bool) {
+	q := m[key]
+	if len(q) == 0 {
+		return pendingCall{}, false
+	}
+	entry := q[0]
+	q[0] = pendingCall{}
+	if len(q) == 1 {
+		delete(m, key)
+	} else {
+		m[key] = q[1:]
+	}
+	return entry, true
+}
+
+func (r *Recorder) insertRecorded(rc recordedCall) {
+	n := len(r.recorded)
+	if n == 0 || r.recorded[n-1].seq < rc.seq {
+		r.recorded = append(r.recorded, rc)
+		return
+	}
+	// Out-of-order response (e.g., parallel calls answered out of call
+	// order): preserve the order the calls were observed.
+	r.recorded = append(r.recorded, recordedCall{})
+	i := n
+	for i > 0 && r.recorded[i-1].seq > rc.seq {
+		r.recorded[i] = r.recorded[i-1]
+		i--
+	}
+	r.recorded[i] = rc
+}
+
+// DiscardPending drops any staged FunctionCalls that have not received
+// a matching FunctionResponse. Callers that drive multiple runner
+// passes into one Recorder (such as post-compaction resume) call
+// DiscardPending at each pass boundary so an unexecuted call from an
+// aborted pass cannot match a later pass reusing the same call ID.
+func (r *Recorder) DiscardPending() {
+	if r == nil {
+		return
+	}
+	clear(r.pendingByID)
+	clear(r.pendingByName)
+}
+
+// MarkPendingInterrupted commits any staged FunctionCalls that have not
+// received a FunctionResponse as interrupted with an explicit Error.
+//
+// Call this only when the event stream fails or ends on a cancelled
+// context AFTER advancing past the model event that emitted those calls
+// (meaning ADK may already have started or finished handleFunctionCalls
+// before AppendEvent or the runner failed). Do NOT call this when
+// breaking out of the event loop ON the model event itself (budget or
+// final-report stop): ADK never invoked handleFunctionCalls, so
+// [Recorder.DiscardPending] is exact.
+func (r *Recorder) MarkPendingInterrupted(reason string) {
+	if r == nil || (len(r.pendingByID) == 0 && len(r.pendingByName) == 0) {
+		return
+	}
+	var pending []pendingCall
+	for _, q := range r.pendingByID {
+		pending = append(pending, q...)
+	}
+	for _, q := range r.pendingByName {
+		pending = append(pending, q...)
+	}
+	clear(r.pendingByID)
+	clear(r.pendingByName)
+
+	slices.SortFunc(pending, func(a, b pendingCall) int {
+		return cmp.Compare(a.seq, b.seq)
+	})
+	errText := formatInterruptedError(reason)
+	for _, entry := range pending {
+		if max := r.maxCalls(); entry.overCap || (max >= 0 && len(r.recorded) >= max) {
+			r.dropped++
+			continue
 		}
-		r.byID[id] = len(r.calls) - 1
+		entry.call.Error = errText
+		r.insertRecorded(recordedCall{seq: entry.seq, call: entry.call})
 	}
 }
 
-func (r *Recorder) recordResponse(id string, resp map[string]any) {
-	if id == "" {
-		return
+func formatInterruptedError(reason string) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return interruptedErrorPrefix + "; call may have executed"
 	}
-	i, ok := r.byID[id]
-	if !ok {
-		// Either the call was skipped, dropped past the cap, or
-		// belongs to an earlier turn whose recorder is gone. Nothing
-		// to attach the outcome to.
-		return
-	}
-	r.calls[i].Error = ResponseError(resp)
+	return fmt.Sprintf("%s (%s); call may have executed", interruptedErrorPrefix, truncate(reason, DefaultMaxArgBytes))
+}
+
+// isInterruptedCall reports whether c was synthesized by
+// [Recorder.MarkPendingInterrupted] rather than completed with a response.
+func isInterruptedCall(c Call) bool {
+	return strings.HasPrefix(c.Error, interruptedErrorPrefix)
 }
 
 // trimArgs copies args, shortening any value whose serialized form is
@@ -282,28 +467,63 @@ func Append(dst, src []Call, max int) (out []Call, dropped int) {
 // something subtly different depending on which door a recipe wired is
 // worse than no note.
 func Note(n, truncated int) string {
+	return noteText(n, truncated, 0)
+}
+
+// NoteForCalls builds the provenance note for calls, adding a caveat
+// whenever any entry was marked interrupted before a response arrived so
+// the parent does not cite an unconfirmed in-flight call as evidence.
+func NoteForCalls(calls []Call, truncated int) string {
+	interrupted := 0
+	for _, c := range calls {
+		if isInterruptedCall(c) {
+			interrupted++
+		}
+	}
+	return noteText(len(calls), truncated, interrupted)
+}
+
+func noteText(n, truncated, interrupted int) string {
 	if n <= 0 {
 		return ""
 	}
-	note := fmt.Sprintf("The %d call(s) above are what the subagent actually ran, recorded by the runtime rather than reported by the subagent. "+
-		"Cite them as evidence for what was observed. "+
-		"Re-run one only if you need its CURRENT value; re-running it to obtain a citation you already have is redundant.", n)
+	var note string
+	switch {
+	case interrupted <= 0:
+		note = fmt.Sprintf("The %d call(s) above are what the subagent actually ran, recorded by the runtime rather than reported by the subagent. "+
+			"Cite them as evidence for what was observed. "+
+			"Re-run one only if you need its CURRENT value; re-running it to obtain a citation you already have is redundant.", n)
+	case interrupted >= n:
+		note = fmt.Sprintf("The %d call(s) above were in flight when the subagent was interrupted before a response arrived, recorded by the runtime rather than reported by the subagent. "+
+			"Do not cite them as confirmed observations, and verify state before re-issuing any mutation — they may already have executed.", n)
+	default:
+		completed := n - interrupted
+		note = fmt.Sprintf("The %d call(s) above were recorded by the runtime rather than reported by the subagent: "+
+			"%d completed and may be cited as evidence for what was observed (re-run one only if you need its CURRENT value), "+
+			"while %d marked %q were in flight when cancelled — do not cite those as confirmed results, and verify state before re-issuing any mutation since they may already have executed.",
+			n, completed, interrupted, interruptedErrorPrefix)
+	}
 	if truncated > 0 {
 		note += fmt.Sprintf(" %d further call(s) were made but not recorded — absence from this list does not mean it did not happen.", truncated)
 	}
 	return note
 }
 
-// Calls returns the recorded calls in the order they were observed.
+// Calls returns the completed calls in the order they were observed.
+// Calls that never received a matching FunctionResponse are omitted.
 func (r *Recorder) Calls() []Call {
-	if r == nil {
+	if r == nil || len(r.recorded) == 0 {
 		return nil
 	}
-	return r.calls
+	out := make([]Call, len(r.recorded))
+	for i, rc := range r.recorded {
+		out[i] = rc.call
+	}
+	return out
 }
 
-// Dropped returns how many calls were seen past [Recorder.MaxCalls] and
-// therefore not recorded.
+// Dropped returns how many completed calls were seen past
+// [Recorder.MaxCalls] and therefore not recorded.
 func (r *Recorder) Dropped() int {
 	if r == nil {
 		return 0

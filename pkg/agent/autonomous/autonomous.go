@@ -414,9 +414,13 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 		ctx = agent.WithDeadlineExemptTools(ctx, finalDoneTools...)
 	}
 
-	var tap usage.TurnTap
+	var (
+		tap   usage.TurnTap
+		broke bool
+	)
 	for ev, err := range a.Run(ctx, prompt) {
 		if err != nil {
+			calls.MarkPendingInterrupted(err.Error())
 			out.contextBudgetCut = a.ContextBudgetCut()
 			out.text = textCol.text()
 			out.sawConsolidatedText = textCol.sawFinals
@@ -540,7 +544,13 @@ func runOneTurn(ctx context.Context, a *agent.Agent, prompt string, doneCh chan 
 		// wrap-up notice enforcement (#729, #1304). Placed at the bottom
 		// of the body so this event's text and usage are recorded first.
 		if evalModelStepBudget(ev, bc, cfg, &out, turnNo, priorCostUSD, startedAt, finalDoneTools, driverTools, &deferredForDone, &pendingSoftCalls) {
+			broke = true
 			break
+		}
+	}
+	if !broke {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			calls.MarkPendingInterrupted(ctxErr.Error())
 		}
 	}
 

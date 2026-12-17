@@ -372,6 +372,18 @@ func (c *Client) Agents(ctx context.Context, sessionPath string) ([]attach.Agent
 	return out.Agents, nil
 }
 
+// Subagents calls GET <base>/sessions/<sid>/subagents and returns the
+// daemon's configured subagent catalog.
+func (c *Client) Subagents(ctx context.Context, sessionPath string) ([]attach.SubagentCatalogInfo, error) {
+	var out struct {
+		Subagents []attach.SubagentCatalogInfo `json:"subagents"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, sessionPath+"/subagents", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Subagents, nil
+}
+
 // SubagentEvents calls GET <base>/sessions/<sid>/agents/<name>/events —
 // one subagent's inner turns, paged from the seq cursor `since` (0 for
 // the whole history). limit <= 0 leaves the page size to the server.
@@ -514,6 +526,62 @@ func (c *Client) Perms(ctx context.Context, sessionPath string) (attach.PermsInf
 	var out attach.PermsInfo
 	if err := c.doJSON(ctx, http.MethodGet, sessionPath+"/perms", nil, &out); err != nil {
 		return attach.PermsInfo{}, err
+	}
+	return out, nil
+}
+
+// Guardrails calls GET <base>/sessions/<sid>/guardrails. Backs the
+// remote TUI's /guardrail slash.
+func (c *Client) Guardrails(ctx context.Context, sessionPath string) (attach.GuardrailInfo, error) {
+	var out attach.GuardrailInfo
+	if err := c.doJSON(ctx, http.MethodGet, sessionPath+"/guardrails", nil, &out); err != nil {
+		return attach.GuardrailInfo{}, err
+	}
+	return out, nil
+}
+
+// ResetGuardrails calls POST <base>/sessions/<sid>/guardrails/reset.
+// When the daemon refuses the reset with 409 Conflict because the
+// session or daily cost ceiling would immediately re-trip, the decoded
+// GuardrailResetResponse is returned alongside an error wrapping
+// attach.ErrGuardrailRetrip so callers can render the post-refusal
+// spend and ceiling without a follow-up GET.
+func (c *Client) ResetGuardrails(ctx context.Context, sessionPath string, req attach.GuardrailResetRequest) (attach.GuardrailResetResponse, error) {
+	suffix := sessionPath + "/guardrails/reset"
+	resp, err := c.do(ctx, http.MethodPost, suffix, req)
+	if err != nil {
+		return attach.GuardrailResetResponse{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusConflict {
+		b, _ := io.ReadAll(resp.Body)
+		var out attach.GuardrailResetResponse
+		msg := ""
+		if err := json.Unmarshal(b, &out); err == nil && out.Message != "" {
+			msg = out.Message
+		} else {
+			msg = strings.TrimSpace(string(b))
+		}
+		// Strip any leading sentinel prefix the daemon already embedded so
+		// callers reading err.Error() don't see it repeated.
+		prefix := attach.ErrGuardrailRetrip.Error()
+		msg = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(msg, prefix), ":"))
+		if msg == "" {
+			return out, attach.ErrGuardrailRetrip
+		}
+		return out, fmt.Errorf("%w: %s", attach.ErrGuardrailRetrip, msg)
+	}
+	if resp.StatusCode >= 400 {
+		b, _ := io.ReadAll(resp.Body)
+		return attach.GuardrailResetResponse{}, asRateLimit(&httpStatusError{
+			op:         fmt.Sprintf("%s %s", http.MethodPost, suffix),
+			statusCode: resp.StatusCode,
+			body:       string(b),
+		}, resp.Header)
+	}
+	var out attach.GuardrailResetResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return attach.GuardrailResetResponse{}, fmt.Errorf("decode %s: %w", suffix, err)
 	}
 	return out, nil
 }

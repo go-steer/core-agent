@@ -1307,9 +1307,10 @@ func (a *Adapter) SlashCommands() []coretui.SlashCommandSpec {
 		{Name: "compact", Description: "Force a context-window compaction"},
 		{Name: "done", Description: "Mark the current task as done; checkpoint the session"},
 		{Name: "btw", Description: "Ask a side question without polluting conversation history"},
-		{Name: "subagent", Description: "Spawn a background subagent"},
+		{Name: "subagent", Aliases: []string{"sub"}, Description: "Spawn a background subagent: /subagent <name> <goal> (run /subagent with no args to list configured subagents)"},
 		{Name: "context", Description: "Show context-management snapshot (compactions / checkpoints / subtasks)"},
 		{Name: "usage", Description: "Show cache-hit attribution + per-turn cost breakdown"},
+		{Name: "guardrail", Aliases: []string{"guardrails"}, Description: "Show watchdog + cost-ceiling state; /guardrail reset [watchdog|cost_ceiling|all] [+<usd>] to clear a halt"},
 		{Name: "pricing", Description: "Show current pricing snapshot; sub: refresh / set"},
 		{Name: "reload", Description: "Reload memory + skills + MCP from disk"},
 		{Name: "perms", Description: "Show permission gate state"},
@@ -1339,6 +1340,9 @@ func (a *Adapter) InvokeSlash(ctx context.Context, name, args string) (coretui.S
 			return coretui.SlashResult{}, err
 		}
 		return coretui.SlashResult{SystemMessage: attach.RenderUsage(info)}, nil
+
+	case "guardrail", "guardrails":
+		return a.invokeGuardrail(ctx, strings.TrimSpace(args))
 
 	case "pricing":
 		args = strings.TrimSpace(args)
@@ -1436,8 +1440,12 @@ func (a *Adapter) InvokeSlashAsync(ctx context.Context, name, args string) (stri
 		preamble = "Capturing checkpoint summary…"
 	case "btw":
 		preamble = "Asking the agent…"
-	case "subagent":
-		preamble = "Spawning subagent…"
+	case "subagent", "sub":
+		if strings.TrimSpace(args) == "" {
+			preamble = "Fetching configured subagents…"
+		} else {
+			preamble = "Spawning subagent…"
+		}
 	case "new":
 		preamble = "Creating new session…"
 	case "attach":
@@ -1494,7 +1502,10 @@ func (a *Adapter) invokeAsyncSlash(ctx context.Context, name, args string) (core
 			Answer:   resp.AnswerText(),
 		}}, nil
 
-	case "subagent":
+	case "subagent", "sub":
+		if strings.TrimSpace(args) == "" {
+			return a.invokeSubagentCatalog(ctx)
+		}
 		spec, err := parseSubagentSpec(args)
 		if err != nil {
 			return coretui.SlashResult{SystemMessage: "/subagent: " + err.Error()}, nil

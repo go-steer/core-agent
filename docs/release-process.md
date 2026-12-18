@@ -36,6 +36,7 @@ Both trigger on `push: tags: ['v*.*.*']`.
    for img in $(go run ./internal/evals/cmd/outcome --print-images); do docker pull "$img"; done
    go run ./internal/evals/cmd/outcome
    ```
+   *(On Docker 29+ with the containerd image store enabled, strip foreign-platform OCI index entries via `docker save --platform linux/<arch> -o /tmp/fixture.tar "$img" && docker rmi "$img" && docker load -i /tmp/fixture.tar` before `go run`, matching `.github/workflows/evals-outcome.yml`.)*
    The command creates an isolated throwaway `kind` cluster, side-loads the pre-pulled fixture images via `kind load docker-image`, runs the 3 admitted K8s troubleshooting cases (15 runs total, 5 repetitions per case) over `lookout`'s read-only MCP server, and tears the cluster and scratch directory down on exit. An exit code of `0` ("the board is green") is required before tagging.
 
    For any milestone release that also cites live GKE drill or soak boxes (`dev/uat/gke-drill/runs/`), confirm that every cited scorecard satisfies the re-gradable evidence contract ([`dev/uat/gke-drill/README.md`](../dev/uat/gke-drill/README.md#re-gradable-evidence-1382), [#1382](https://github.com/go-steer/core-agent/issues/1382)): the `grader commit` SHA is recorded and was not modified in the run-note commit, the raw run bundle is archived and linked in `artifact archive`, two passing runs on distinct seeds/days are present, and a second maintainer has re-run the grader and countersigned (`countersigned by`).

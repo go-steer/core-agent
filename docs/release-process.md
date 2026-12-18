@@ -53,6 +53,7 @@ Both trigger on `push: tags: ['v*.*.*']`.
        docker rmi "$img"
        docker load -i "$tmpdir/image.tar"
        rm -f "$tmpdir/image.tar"
+       docker image inspect "$img" >/dev/null
      done
    )
    ```

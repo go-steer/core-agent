@@ -1,1 +1,0 @@
-- **Bump `core-models` and `core-models/adkv2` to `v0.17.2` (`go.mod`).** Refreshes the built-in LiteLLM price table (2026-12-17, dropping removed `openai/gpt-4o-*search-preview` rows) ahead of v3.3.0. ([#259](https://github.com/go-steer/core-agent/issues/259))

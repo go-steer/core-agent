@@ -1,0 +1,1 @@
+- **Add on-demand `evals-outcome.yml` workflow for the pre-release O-tier gate (`docs/release-process.md`).** Runs `cmd/outcome` on `ubuntu-latest` with `kind`, pinned `lookout`, and WIF Vertex creds. ([#1403](https://github.com/go-steer/core-agent/issues/1403))

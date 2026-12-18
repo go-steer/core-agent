@@ -1,0 +1,164 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Pre-release outcome evaluation gate (O tier, #1403, docs/release-process.md §0).
+#
+# Stands up an isolated throwaway kind cluster on ubuntu-latest, installs the
+# pinned k8s-lookout MCP binary, side-loads the fixture images from
+# testdata/outcome/, and runs internal/evals/cmd/outcome (3 admitted K8s
+# troubleshooting cases × 5 repetitions = 15 live runs).
+#
+# On-demand only (workflow_dispatch): spends live model API quota and runs
+# before cutting a minor or major release. Credential-gated via keyless
+# Workload Identity Federation using the same secrets/vars as evals-nightly.yml;
+# when WIF secrets are absent (for example on a fork), the job skips cleanly.
+
+name: Evals outcome (O-tier)
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'Model under test (empty uses cmd/outcome default: claude-sonnet-5)'
+        required: false
+        default: ''
+      provider:
+        description: 'Provider override (gemini, vertex, anthropic, or anthropic-vertex)'
+        required: false
+        default: ''
+      ceiling:
+        description: 'Optional wall-clock ceiling override (e.g. 25m; empty uses outcome.DefaultCeiling)'
+        required: false
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  outcome:
+    name: outcome
+    runs-on: ubuntu-latest
+    # DefaultCeiling is 20m against a measured ~4m pass; 35m leaves headroom
+    # for toolchain setup, lookout build, image pulls, kind startup, and teardown.
+    timeout-minutes: 35
+    env:
+      HAS_WIF: ${{ secrets.CORE_AGENT_E2E_WIF_PROVIDER != '' && secrets.CORE_AGENT_E2E_SERVICE_ACCOUNT != '' }}
+      GOOGLE_CLOUD_PROJECT: ${{ vars.GOOGLE_CLOUD_PROJECT }}
+      GOOGLE_GENAI_USE_VERTEXAI: 'true'
+      GOOGLE_CLOUD_LOCATION: ${{ vars.GOOGLE_CLOUD_LOCATION }}
+      ANTHROPIC_VERTEX_PROJECT_ID: ${{ vars.ANTHROPIC_VERTEX_PROJECT_ID }}
+      CLOUD_ML_REGION: ${{ vars.CLOUD_ML_REGION }}
+      OUTCOME_MODEL: ${{ inputs.model }}
+      OUTCOME_PROVIDER: ${{ inputs.provider }}
+      OUTCOME_CEILING: ${{ inputs.ceiling }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/go-toolchain
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        if: env.HAS_WIF == 'true'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        with:
+          workload_identity_provider: ${{ secrets.CORE_AGENT_E2E_WIF_PROVIDER }}
+          service_account: ${{ secrets.CORE_AGENT_E2E_SERVICE_ACCOUNT }}
+
+      - name: Skip when no credentials are configured
+        if: env.HAS_WIF != 'true'
+        run: |
+          echo "evals-outcome: SKIP — no WIF credentials configured" | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      - name: Install kind
+        if: env.HAS_WIF == 'true'
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          # cmd/outcome owns cluster creation, isolation checks, and teardown.
+          install_only: true
+          version: v0.24.0
+
+      - name: Install kubectl
+        if: env.HAS_WIF == 'true'
+        uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        with:
+          version: v1.30.0
+
+      - name: Install pinned lookout and pre-pull fixture images
+        if: env.HAS_WIF == 'true'
+        run: |
+          set -euo pipefail
+          pin="$(go run ./internal/evals/cmd/outcome --print-lookout-pin)"
+          echo "Installing k8s-lookout@${pin}"
+          go install "github.com/go-steer/k8s-lookout/cmd/lookout@${pin}"
+          gobin="$(go env GOBIN)"
+          if [[ -z "${gobin}" ]]; then
+            gobin="$(go env GOPATH)/bin"
+          fi
+          echo "${gobin}" >> "${GITHUB_PATH}"
+          images="$(go run ./internal/evals/cmd/outcome --print-images)"
+          while IFS= read -r img; do
+            [[ -n "${img}" ]] || continue
+            echo "Pulling fixture image: ${img}"
+            docker pull "${img}"
+          done <<< "${images}"
+
+      - name: Tool versions
+        if: env.HAS_WIF == 'true'
+        run: |
+          docker --version
+          kind --version
+          kubectl version --client
+          lookout --version || true
+
+      - name: Run outcome tier
+        if: env.HAS_WIF == 'true'
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "${OUTCOME_MODEL}" ]]; then
+            args+=(--model="${OUTCOME_MODEL}")
+          fi
+          if [[ -n "${OUTCOME_PROVIDER}" ]]; then
+            args+=(--provider="${OUTCOME_PROVIDER}")
+          fi
+          if [[ -n "${OUTCOME_CEILING}" ]]; then
+            args+=(--ceiling="${OUTCOME_CEILING}")
+          fi
+          status=0
+          # Progress streams to stderr in real time; the final board prints to stdout.
+          go run ./internal/evals/cmd/outcome "${args[@]}" \
+            > "${RUNNER_TEMP}/outcome-board.txt" || status=$?
+          if [[ -s "${RUNNER_TEMP}/outcome-board.txt" ]]; then
+            cat "${RUNNER_TEMP}/outcome-board.txt"
+            {
+              echo "### Outcome evaluation board (exit ${status})"
+              echo '```'
+              cat "${RUNNER_TEMP}/outcome-board.txt"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "### Outcome evaluation board (exit ${status} — no board output; see job log)" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          exit "${status}"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.HAS_WIF == 'true' && always()
+        with:
+          name: evals-outcome-board
+          path: ${{ runner.temp }}/outcome-board.txt
+          retention-days: 30
+          if-no-files-found: ignore

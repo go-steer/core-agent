@@ -36,13 +36,32 @@ Both trigger on `push: tags: ['v*.*.*']`.
    for img in $(go run ./internal/evals/cmd/outcome --print-images); do docker pull "$img"; done
    go run ./internal/evals/cmd/outcome
    ```
-   *(On Docker 29+ with the containerd image store enabled, strip foreign-platform OCI index entries via `docker save --platform linux/<arch> -o /tmp/fixture.tar "$img" && docker rmi "$img" && docker load -i /tmp/fixture.tar` before `go run`, matching `.github/workflows/evals-outcome.yml`.)*
+   On Docker 29+ with the containerd image store enabled, replace the `for` line above with a single-platform round-trip before `go run` (matching `.github/workflows/evals-outcome.yml`):
+   ```bash
+   (
+     set -euo pipefail
+     arch="$(docker version --format '{{.Server.Arch}}')"
+     tmpdir="$(mktemp -d /tmp/fixture.XXXXXX)"
+     trap 'rm -rf "$tmpdir"' EXIT
+     trap 'exit 130' INT
+     trap 'exit 143' TERM
+     images="$(go run ./internal/evals/cmd/outcome --print-images)"
+     printf '%s\n' "$images" | while IFS= read -r img; do
+       [ -n "$img" ] || continue
+       docker pull --platform "linux/${arch}" "$img"
+       docker save --platform "linux/${arch}" -o "$tmpdir/image.tar" "$img"
+       docker rmi "$img"
+       docker load -i "$tmpdir/image.tar"
+       rm -f "$tmpdir/image.tar"
+     done
+   )
+   ```
    The command creates an isolated throwaway `kind` cluster, side-loads the pre-pulled fixture images via `kind load docker-image`, runs the 3 admitted K8s troubleshooting cases (15 runs total, 5 repetitions per case) over `lookout`'s read-only MCP server, and tears the cluster and scratch directory down on exit. An exit code of `0` ("the board is green") is required before tagging.
 
    For any milestone release that also cites live GKE drill or soak boxes (`dev/uat/gke-drill/runs/`), confirm that every cited scorecard satisfies the re-gradable evidence contract ([`dev/uat/gke-drill/README.md`](../dev/uat/gke-drill/README.md#re-gradable-evidence-1382), [#1382](https://github.com/go-steer/core-agent/issues/1382)): the `grader commit` SHA is recorded and was not modified in the run-note commit, the raw run bundle is archived and linked in `artifact archive`, two passing runs on distinct seeds/days are present, and a second maintainer has re-run the grader and countersigned (`countersigned by`).
 1. **Update `CHANGELOG.md`** — cumulative since the last GA. Run [`dev/release/cut-ga-tag.sh vX.Y.Z`](../dev/release/cut-ga-tag.sh); it folds every pre-release section between `## [Unreleased]` and the previous GA plus any remaining `changelog.d/*.md` fragments into a new `## [X.Y.Z] — YYYY-MM-DD` entry, hoists `.breaking.md` / `**BREAKING:**` bullets to a `### Breaking Changes` section, groups merged PRs by kind (`#### Feature` / `#### Bug or Regression` / `#### Documentation` / `#### Other (Cleanup)` / `#### Security` / `#### Changed`), removes the folded fragment files, leaves `## [Unreleased]` static, and appends a pre-release-history trailer listing the dev/rc tags folded. Two things the script leaves for you: (a) replace the `<HEADLINE — ...>` placeholder with a 3-5 sentence operator-facing summary; (b) optionally sub-group bullets under theme headers within a kind (e.g. `_Digest + cost attribution stack:_`) — see v2.7.0 for the pattern. **Do NOT hand-carve** — the manual "promote [Unreleased] verbatim" path is how v2.7.0's first-cut notes ended up covering only ~5 post-dev.5 bullets instead of the full v2.6.0 → v2.7.0 delta, requiring a full rewrite. The whole entry becomes the GitHub Release body verbatim.
-2. **Bump `internal/version.Version`** in [`internal/version/version.go`](../internal/version/version.go) to `vX.Y.Z` (the tag you're about to cut), commit.
-3. **Tag and push:**
+2. **Merge the release-prep PR (leave `internal/version.Version` at its `-dev` fallback).** Commit `CHANGELOG.md` and the removed `changelog.d/` fragments and merge to `main`. Do **not** bump [`internal/version/version.go`](../internal/version/version.go) to `vX.Y.Z` before tagging: `verify-version-fallback` always expects the next-target `-dev` fallback (`vX.Y.0-dev` before a minor/major tag, or `vX.(Y+1).0-dev` for a patch release) — it never accepts a bare `vX.Y.Z`, so setting `vX.Y.Z` on the PR fails required CI. GoReleaser and the Dockerfiles inject `vX.Y.Z` via `-ldflags` on tag builds, and `go install …@vX.Y.Z` reads the exact tag from module `BuildInfo`.
+3. **Tag and push** on the merged `main` commit:
    ```bash
    git -c tag.gpgsign=false tag vX.Y.Z
    git push origin vX.Y.Z
@@ -50,7 +69,7 @@ Both trigger on `push: tags: ['v*.*.*']`.
    **Every tag in this repo is lightweight** (`git cat-file -t v2.9.0-dev.3` → `commit`). A local `tag.gpgsign true` forces an annotated tag and then fails with "no tag message?", so pass `-c tag.gpgsign=false` rather than reaching for `-m`.
 
    **Dry-running the release body requires the tag to already exist.** `compose-release-notes.sh TAG OUT` resolves `LAST_STABLE..$TAG` through git, so on a tag that does not exist yet it **exits 128 having written a full-size file and printed nothing** — the failing `git log` sits inside a `2>/dev/null` command substitution, so there is no error and the half-written output looks like a result. A "dry run" done before tagging therefore proves nothing, and in particular never exercises the 125,000-character shed. Create the tag locally first, compose, read the output, then `git tag -d` it and re-create it on the merge commit. A correct run prints `wrote release notes for … (N characters)` on stderr.
-4. **Bump `internal/version.Version`** to `v<next-minor>.0-dev` (e.g. `v2.4.0` release → main becomes `v2.5.0-dev`) so post-release builds report their next-target version. Commit + push. Enforced by [`dev/ci/presubmits/verify-version-fallback`](../dev/ci/presubmits/verify-version-fallback) — the next PR after a release will fail CI until this bump lands, so drift can't rot silently (this was retroactive after the bump was skipped for v2.5.0 + v2.6.0).
+4. **Bump `internal/version.Version`** to `v<next-minor>.0-dev` (e.g. `v2.4.0` release → main becomes `v2.5.0-dev`) so post-release builds report their next-target version. Open and merge the post-tag PR (no-op on patch releases `vX.Y.Z` with `Z > 0`, where `main` is already on `vX.(Y+1).0-dev`). Enforced by [`dev/ci/presubmits/verify-version-fallback`](../dev/ci/presubmits/verify-version-fallback) — the next PR after a minor or major release will fail CI until this bump lands, so drift can't rot silently (this was retroactive after the bump was skipped for v2.5.0 + v2.6.0).
 5. **Verify both workflows went green** on the [Actions tab](https://github.com/go-steer/core-agent/actions):
    - `Release` → produces 8 archives (`core-agent` + `core-agent-tui`, each in linux/darwin × amd64/arm64), `checksums.txt` and its Sigstore bundle `checksums.txt.sigstore.json`. All attached to the GitHub Release.
    - `Release images` → publishes `:X.Y.Z`, `:X.Y`, `:X`, `:latest` tags for each of the three images plus their cosign signatures (Sigstore bundles attached to the digest as OCI referrers, beside the SLSA provenance from #1408; `cosign verify` lists both).

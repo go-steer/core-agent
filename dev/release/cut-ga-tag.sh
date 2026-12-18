@@ -232,17 +232,21 @@ fi
 echo "── next steps ───────────────────────────────────────────"
 cat <<EOF
 # 1. Edit ${CHANGELOG}: replace <HEADLINE — ...> with the release summary.
-# 2. Commit + tag + push:
-git add ${CHANGELOG} ${CHANGELOG_DIR} internal/version/version.go
-# (also bump internal/version/version.go: Version = "${TAG}")
+# 2. Commit and merge the release-prep PR (leave internal/version/version.go
+#    at its -dev fallback pre-tag; verify-version-fallback always requires a
+#    -dev fallback (${TAG}-dev pre-tag, ${NEXT_DEV} post-tag) and rejects
+#    ${TAG}, while GoReleaser/Dockerfiles inject ${TAG} via -ldflags):
+git add ${CHANGELOG} ${CHANGELOG_DIR}
 git commit -s -m "chore(release): promote changelog.d/ to [${VERSION}]"
+#    Open and merge the PR to main, then pull main.
+# 3. Tag the merged main commit and push:
 git -c tag.gpgsign=false tag ${TAG}
-git push origin main ${TAG}
+git push origin ${TAG}
 
-# 3. Immediately follow with the next-target-dev bump per
+# 4. Immediately follow with the next-target-dev bump PR per
 #    docs/release-process.md step 4 (enforced by
 #    dev/ci/presubmits/verify-version-fallback):
 #      internal/version.Version = "${NEXT_DEV}"
-git commit -s -am "chore: bump Version fallback to ${NEXT_DEV}"
-git push origin main
+git add internal/version/version.go
+git commit -s -m "chore: bump Version fallback to ${NEXT_DEV}"
 EOF

@@ -20,9 +20,10 @@
 # troubleshooting cases × 5 repetitions = 15 live runs).
 #
 # On-demand only (workflow_dispatch): spends live model API quota and runs
-# before cutting a minor or major release. Credential-gated via keyless
-# Workload Identity Federation using the same secrets/vars as evals-nightly.yml;
-# when WIF secrets are absent (for example on a fork), the job skips cleanly.
+# before cutting a minor or major release. Authenticates via keyless Workload
+# Identity Federation using the same secrets/vars as evals-nightly.yml; fails
+# closed (exit 2) if WIF secrets are absent so a missing credential can never
+# present as a green release gate.
 
 name: Evals outcome (O-tier)
 
@@ -38,7 +39,7 @@ on:
         required: false
         default: ''
       ceiling:
-        description: 'Optional wall-clock ceiling override (e.g. 25m; empty uses outcome.DefaultCeiling)'
+        description: 'Optional wall-clock ceiling override <= 25m (empty uses outcome.DefaultCeiling=20m)'
         required: false
         default: ''
 
@@ -54,8 +55,9 @@ jobs:
   outcome:
     name: outcome
     runs-on: ubuntu-latest
-    # DefaultCeiling is 20m against a measured ~4m pass; 35m leaves headroom
-    # for toolchain setup, lookout build, image pulls, kind startup, and teardown.
+    # DefaultCeiling is 20m (max allowed input override is 25m); 35m leaves at
+    # least 10m headroom for toolchain setup, lookout build, image pulls, kind
+    # startup, and teardown so the ceiling always fires before GHA cancels.
     timeout-minutes: 35
     env:
       HAS_WIF: ${{ secrets.CORE_AGENT_E2E_WIF_PROVIDER != '' && secrets.CORE_AGENT_E2E_SERVICE_ACCOUNT != '' }}
@@ -68,23 +70,37 @@ jobs:
       OUTCOME_PROVIDER: ${{ inputs.provider }}
       OUTCOME_CEILING: ${{ inputs.ceiling }}
     steps:
+      - name: Require WIF credentials
+        if: env.HAS_WIF != 'true'
+        run: |
+          echo "evals-outcome: FAIL — CORE_AGENT_E2E_WIF_PROVIDER / CORE_AGENT_E2E_SERVICE_ACCOUNT secrets are not configured" | tee -a "${GITHUB_STEP_SUMMARY}" >&2
+          exit 2
+
+      - name: Validate ceiling input
+        if: env.OUTCOME_CEILING != ''
+        run: |
+          set -euo pipefail
+          python3 - "${OUTCOME_CEILING}" <<'PY'
+          import re, sys
+          raw = sys.argv[1].strip()
+          m = re.fullmatch(r'(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?', raw)
+          if not m or not any(m.groups()):
+              sys.exit(f"evals-outcome: invalid ceiling {raw!r} (expected Go duration like 20m or 15m30s, max 25m)")
+          secs = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+          if secs <= 0 or secs > 25 * 60:
+              sys.exit(f"evals-outcome: ceiling {raw!r} must be >0s and <=25m (job timeout-minutes is 35)")
+          PY
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/go-toolchain
 
       - name: Authenticate to Google Cloud (Workload Identity Federation)
-        if: env.HAS_WIF == 'true'
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           workload_identity_provider: ${{ secrets.CORE_AGENT_E2E_WIF_PROVIDER }}
           service_account: ${{ secrets.CORE_AGENT_E2E_SERVICE_ACCOUNT }}
 
-      - name: Skip when no credentials are configured
-        if: env.HAS_WIF != 'true'
-        run: |
-          echo "evals-outcome: SKIP — no WIF credentials configured" | tee -a "${GITHUB_STEP_SUMMARY}"
-
       - name: Install kind
-        if: env.HAS_WIF == 'true'
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           # cmd/outcome owns cluster creation, isolation checks, and teardown.
@@ -92,16 +108,17 @@ jobs:
           version: v0.24.0
 
       - name: Install kubectl
-        if: env.HAS_WIF == 'true'
         uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
           version: v1.30.0
 
-      - name: Install pinned lookout and pre-pull fixture images
-        if: env.HAS_WIF == 'true'
+      - name: Build outcome runner, install pinned lookout, and pre-pull fixture images
         run: |
           set -euo pipefail
-          pin="$(go run ./internal/evals/cmd/outcome --print-lookout-pin)"
+          # Build once so invoking the binary preserves exit code 2 (infra error)
+          # instead of `go run` collapsing non-zero exits to 1.
+          go build -o "${RUNNER_TEMP}/outcome" ./internal/evals/cmd/outcome
+          pin="$("${RUNNER_TEMP}/outcome" --print-lookout-pin)"
           echo "Installing k8s-lookout@${pin}"
           go install "github.com/go-steer/k8s-lookout/cmd/lookout@${pin}"
           gobin="$(go env GOBIN)"
@@ -109,7 +126,7 @@ jobs:
             gobin="$(go env GOPATH)/bin"
           fi
           echo "${gobin}" >> "${GITHUB_PATH}"
-          images="$(go run ./internal/evals/cmd/outcome --print-images)"
+          images="$("${RUNNER_TEMP}/outcome" --print-images)"
           while IFS= read -r img; do
             [[ -n "${img}" ]] || continue
             echo "Pulling fixture image: ${img}"
@@ -117,7 +134,6 @@ jobs:
           done <<< "${images}"
 
       - name: Tool versions
-        if: env.HAS_WIF == 'true'
         run: |
           docker --version
           kind --version
@@ -125,7 +141,6 @@ jobs:
           lookout --version || true
 
       - name: Run outcome tier
-        if: env.HAS_WIF == 'true'
         run: |
           set -euo pipefail
           args=()
@@ -140,7 +155,7 @@ jobs:
           fi
           status=0
           # Progress streams to stderr in real time; the final board prints to stdout.
-          go run ./internal/evals/cmd/outcome "${args[@]}" \
+          "${RUNNER_TEMP}/outcome" "${args[@]}" \
             > "${RUNNER_TEMP}/outcome-board.txt" || status=$?
           if [[ -s "${RUNNER_TEMP}/outcome-board.txt" ]]; then
             cat "${RUNNER_TEMP}/outcome-board.txt"
@@ -156,7 +171,7 @@ jobs:
           exit "${status}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: env.HAS_WIF == 'true' && always()
+        if: always()
         with:
           name: evals-outcome-board
           path: ${{ runner.temp }}/outcome-board.txt

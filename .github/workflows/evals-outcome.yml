@@ -104,13 +104,15 @@ jobs:
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           # cmd/outcome owns cluster creation, isolation checks, and teardown.
+          # Pin matches helm/kind-action v1.15.2 default (Docker 29 containerd
+          # store compat is handled by the save/load step below).
           install_only: true
-          version: v0.24.0
+          version: v0.33.0
 
       - name: Install kubectl
         uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
-          version: v1.30.0
+          version: v1.37.1
 
       - name: Build outcome runner, install pinned lookout, and pre-pull fixture images
         run: |
@@ -126,11 +128,22 @@ jobs:
             gobin="$(go env GOPATH)/bin"
           fi
           echo "${gobin}" >> "${GITHUB_PATH}"
+          arch="$(dpkg --print-architecture)"
           images="$("${RUNNER_TEMP}/outcome" --print-images)"
           while IFS= read -r img; do
             [[ -n "${img}" ]] || continue
-            echo "Pulling fixture image: ${img}"
-            docker pull "${img}"
+            echo "Pulling fixture image: ${img} (linux/${arch})"
+            docker pull --platform "linux/${arch}" "${img}"
+            # Docker 29's containerd image store retains the multi-arch OCI index
+            # on `docker pull --platform`, which breaks `kind load docker-image`
+            # (`ctr images import --all-platforms` fails on unpulled arch digests).
+            # Round-trip through `docker save --platform` -> `docker load` to strip
+            # foreign-platform entries while preserving the exact tag.
+            docker save --platform "linux/${arch}" -o "${RUNNER_TEMP}/fixture.tar" "${img}"
+            docker rmi "${img}"
+            docker load -i "${RUNNER_TEMP}/fixture.tar"
+            rm -f "${RUNNER_TEMP}/fixture.tar"
+            docker image inspect "${img}" >/dev/null
           done <<< "${images}"
 
       - name: Tool versions

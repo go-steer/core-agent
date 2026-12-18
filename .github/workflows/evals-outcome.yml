@@ -104,13 +104,15 @@ jobs:
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           # cmd/outcome owns cluster creation, isolation checks, and teardown.
+          # Pin matches helm/kind-action v1.15.2 default (Docker 29 containerd
+          # store compat for `kind load docker-image` on multi-arch images).
           install_only: true
-          version: v0.24.0
+          version: v0.33.0
 
       - name: Install kubectl
         uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
         with:
-          version: v1.30.0
+          version: v1.37.1
 
       - name: Build outcome runner, install pinned lookout, and pre-pull fixture images
         run: |
@@ -126,11 +128,12 @@ jobs:
             gobin="$(go env GOPATH)/bin"
           fi
           echo "${gobin}" >> "${GITHUB_PATH}"
+          arch="$(dpkg --print-architecture)"
           images="$("${RUNNER_TEMP}/outcome" --print-images)"
           while IFS= read -r img; do
             [[ -n "${img}" ]] || continue
-            echo "Pulling fixture image: ${img}"
-            docker pull "${img}"
+            echo "Pulling fixture image: ${img} (linux/${arch})"
+            docker pull --platform "linux/${arch}" "${img}"
           done <<< "${images}"
 
       - name: Tool versions

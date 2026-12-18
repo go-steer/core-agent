@@ -134,6 +134,16 @@ jobs:
             [[ -n "${img}" ]] || continue
             echo "Pulling fixture image: ${img} (linux/${arch})"
             docker pull --platform "linux/${arch}" "${img}"
+            # Docker 29's containerd image store retains the multi-arch OCI index
+            # on `docker pull --platform`, which breaks `kind load docker-image`
+            # (`ctr images import --all-platforms` fails on unpulled arch digests).
+            # Round-trip through `docker save --platform` -> `docker load` to strip
+            # foreign-platform entries while preserving the exact tag.
+            docker save --platform "linux/${arch}" -o "${RUNNER_TEMP}/fixture.tar" "${img}"
+            docker rmi "${img}"
+            docker load -i "${RUNNER_TEMP}/fixture.tar"
+            rm -f "${RUNNER_TEMP}/fixture.tar"
+            docker image inspect "${img}" >/dev/null
           done <<< "${images}"
 
       - name: Tool versions

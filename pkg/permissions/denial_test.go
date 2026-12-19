@@ -111,6 +111,9 @@ func TestGateRefusalsCarryASentinel(t *testing.T) {
 			if err.Error() != tc.text {
 				t.Errorf("text changed:\n got %q\nwant %q", err.Error(), tc.text)
 			}
+			if IsRepeatRefusal(err) {
+				t.Errorf("first refusal unexpectedly matched IsRepeatRefusal: %v", err)
+			}
 			for _, other := range []error{ErrOutsideScope, ErrPlanMode, ErrPlanRequired} {
 				if other != tc.want && errors.Is(err, other) {
 					t.Errorf("err also matches %v", other)
@@ -143,9 +146,52 @@ func TestDeniesAndTheirRepeatsCarryTheSameSentinel(t *testing.T) {
 			if !errors.Is(err, ErrDeniedByUser) {
 				t.Fatalf("%s call: err = %v, want one matching %v", label, err, ErrDeniedByUser)
 			}
+			if got, want := IsRepeatRefusal(err), i == 1; got != want {
+				t.Errorf("%s call: IsRepeatRefusal = %v, want %v", label, got, want)
+			}
 			if i == 1 && !strings.Contains(err.Error(), "not attempted") {
 				t.Errorf("repeat was asked again: %v", err)
 			}
+		}
+	})
+
+	t.Run("operator deny of a control-plane write", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		cpFile := filepath.Join(root, "AGENTS.md")
+		scope, err := NewPathScope(root, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := New(Options{Mode: ModeAsk, Scope: scope, Prompter: &fakePrompter{decision: DecisionDeny}})
+		ctx := context.Background()
+		for i, label := range []string{"first", "repeat"} {
+			err := g.CheckFileWrite(ctx, "write_file", cpFile)
+			if !errors.Is(err, ErrDeniedByUser) {
+				t.Fatalf("%s call: err = %v, want one matching %v", label, err, ErrDeniedByUser)
+			}
+			if got, want := IsRepeatRefusal(err), i == 1; got != want {
+				t.Errorf("%s call: IsRepeatRefusal = %v, want %v", label, got, want)
+			}
+			if i == 1 && !strings.Contains(err.Error(), "not attempted") {
+				t.Errorf("repeat was asked again: %v", err)
+			}
+		}
+	})
+
+	t.Run("RecordMutationVerdict deny", func(t *testing.T) {
+		t.Parallel()
+		g := New(Options{Mode: ModeAsk})
+		err := g.RecordMutationVerdict(context.Background(), "deploy", "restart deploy/api", DecisionDeny)
+		if !errors.Is(err, ErrDeniedByUser) {
+			t.Fatalf("err = %v, want one matching %v", err, ErrDeniedByUser)
+		}
+		if IsRepeatRefusal(err) {
+			t.Errorf("RecordMutationVerdict deny unexpectedly matched IsRepeatRefusal")
+		}
+		want := `deploy denied by operator: "restart deploy/api"`
+		if err.Error() != want {
+			t.Errorf("text changed:\n got %q\nwant %q", err.Error(), want)
 		}
 	})
 
@@ -159,6 +205,9 @@ func TestDeniesAndTheirRepeatsCarryTheSameSentinel(t *testing.T) {
 			if !errors.Is(err, ErrDeniedByApprover) {
 				t.Fatalf("%s call: err = %v, want one matching %v", label, err, ErrDeniedByApprover)
 			}
+			if got, want := IsRepeatRefusal(err), i == 1; got != want {
+				t.Errorf("%s call: IsRepeatRefusal = %v, want %v", label, got, want)
+			}
 			if errors.Is(err, ErrDeniedByUser) {
 				t.Errorf("%s call: an approver deny matches the operator's sentinel: %v", label, err)
 			}
@@ -168,7 +217,8 @@ func TestDeniesAndTheirRepeatsCarryTheSameSentinel(t *testing.T) {
 		}
 	})
 
-	// Every repeat kind carries the sentinel of the refusal that armed it.
+	// Every repeat kind carries the sentinel of the refusal that armed it
+	// and is recognized by IsRepeatRefusal (including through wrapping).
 	for kind, want := range map[refusalKind]error{
 		refusedByDeny:        ErrDeniedByUser,
 		refusedByExpiry:      ErrPromptExpired,
@@ -176,8 +226,22 @@ func TestDeniesAndTheirRepeatsCarryTheSameSentinel(t *testing.T) {
 		refusedNoPerson:      ErrNoPrompter,
 		refusedNoPersonAsked: ErrEscalationRefused,
 	} {
-		if err := repeatRefusalError(kind, "bash", "ls"); !errors.Is(err, want) {
+		err := repeatRefusalError(kind, "bash", "ls")
+		if !errors.Is(err, want) {
 			t.Errorf("repeat of kind %d: err = %v, want one matching %v", kind, err, want)
+		}
+		if !IsRepeatRefusal(err) {
+			t.Errorf("repeat of kind %d: IsRepeatRefusal = false, want true", kind)
+		}
+		if !IsRepeatRefusal(fmt.Errorf("wrapped: %w", err)) {
+			t.Errorf("wrapped repeat of kind %d: IsRepeatRefusal = false, want true", kind)
+		}
+		nonRepeat := denial(ErrPlanMode, "first refusal")
+		if !IsRepeatRefusal(errors.Join(nonRepeat, err)) {
+			t.Errorf("errors.Join(nonRepeat, repeat %d): IsRepeatRefusal = false, want true", kind)
+		}
+		if !IsRepeatRefusal(errors.Join(err, nonRepeat)) {
+			t.Errorf("errors.Join(repeat %d, nonRepeat): IsRepeatRefusal = false, want true", kind)
 		}
 	}
 }

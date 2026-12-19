@@ -1624,7 +1624,7 @@ func (g *Gate) checkControlPlaneWrite(ctx context.Context, toolName, path string
 	}
 	if approval.Decision == DecisionDeny {
 		g.rememberTurnRefusal(PromptRequest{ToolName: toolName, Detail: detail}, refusedByDeny)
-		return fmt.Errorf("%s denied by user: control-plane write to %s.%s %s", toolName, path, operatorReason(approval), denyGuidance)
+		return denial(ErrDeniedByUser, "%s denied by user: control-plane write to %s.%s %s", toolName, path, operatorReason(approval), denyGuidance)
 	}
 	// Any non-deny decision authorizes exactly this write. We record
 	// the approval for the audit log but intentionally do NOT remember

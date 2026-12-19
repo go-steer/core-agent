@@ -1038,7 +1038,7 @@ func (g *Gate) RecordMutationVerdict(ctx context.Context, toolName, key string, 
 	g = g.resolveSessionGate(ctx)
 	switch d {
 	case DecisionDeny:
-		return fmt.Errorf("%s denied by operator: %q", toolName, key)
+		return denial(ErrDeniedByUser, "%s denied by operator: %q", toolName, key)
 	case DecisionAllowOnce:
 		g.recordApproval(toolName, key, d, "")
 		g.authorizeMutationCallKind(ctx, authOperatorVerdict)

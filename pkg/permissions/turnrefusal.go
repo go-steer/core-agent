@@ -230,19 +230,19 @@ func (g *Gate) ObserveTurnStart(ctx context.Context) {
 func repeatRefusalError(kind refusalKind, toolName, detail string) error {
 	switch kind {
 	case refusedByExpiry:
-		return denial(ErrPromptExpired, "%s not attempted: an identical request expired unanswered earlier in this turn, so this one was not put to anybody either (detail=%q). %s",
+		return repeatDenial(ErrPromptExpired, "%s not attempted: an identical request expired unanswered earlier in this turn, so this one was not put to anybody either (detail=%q). %s",
 			toolName, detail, expiryGuidance)
 	case refusedNoPerson:
-		return denial(ErrNoPrompter, "%s not attempted: an identical request earlier in this turn needed a person's approval and no person can be asked in this session, so this one was not put to the approver either (detail=%q). %s",
+		return repeatDenial(ErrNoPrompter, "%s not attempted: an identical request earlier in this turn needed a person's approval and no person can be asked in this session, so this one was not put to the approver either (detail=%q). %s",
 			toolName, detail, expiryGuidance)
 	case refusedNoPersonAsked:
-		return denial(ErrEscalationRefused, "%s not attempted: an identical request earlier in this turn needed a person's approval, and this deployment asks no person, so this one was refused without asking anybody (detail=%q). %s",
+		return repeatDenial(ErrEscalationRefused, "%s not attempted: an identical request earlier in this turn needed a person's approval, and this deployment asks no person, so this one was refused without asking anybody (detail=%q). %s",
 			toolName, detail, refusedGuidance)
 	case refusedByApprover:
-		return denial(ErrDeniedByApprover, "%s not attempted: the approver model denied an identical request earlier in this turn, so this one was not put to the approver or to a person (detail=%q). %s",
+		return repeatDenial(ErrDeniedByApprover, "%s not attempted: the approver model denied an identical request earlier in this turn, so this one was not put to the approver or to a person (detail=%q). %s",
 			toolName, detail, denyGuidance)
 	default:
-		return denial(ErrDeniedByUser, "%s not attempted: an identical request was denied earlier in this turn, so this one was not put to a human again (detail=%q). %s",
+		return repeatDenial(ErrDeniedByUser, "%s not attempted: an identical request was denied earlier in this turn, so this one was not put to a human again (detail=%q). %s",
 			toolName, detail, denyGuidance)
 	}
 }

@@ -58,3 +58,23 @@ func (d *sentinelDenial) Unwrap() error { return d.class }
 func denial(class error, format string, args ...any) error {
 	return &sentinelDenial{msg: fmt.Sprintf(format, args...), class: class}
 }
+
+// repeatSentinelDenial marks a turn-scoped repeat refusal as a distinct
+// type so errors.As finds it even when joined after a non-repeat
+// sentinelDenial via errors.Join.
+type repeatSentinelDenial struct {
+	sentinelDenial
+}
+
+// repeatDenial formats a turn-scoped repeat refusal sentence and classes
+// it under the sentinel of the refusal that armed it.
+func repeatDenial(class error, format string, args ...any) error {
+	return &repeatSentinelDenial{sentinelDenial: sentinelDenial{msg: fmt.Sprintf(format, args...), class: class}}
+}
+
+// IsRepeatRefusal reports whether err is a turn-scoped repeat refusal
+// returned without re-prompting or re-invoking the approver.
+func IsRepeatRefusal(err error) bool {
+	var d *repeatSentinelDenial
+	return errors.As(err, &d)
+}

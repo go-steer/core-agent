@@ -151,7 +151,7 @@ func TestDefaultSmallModel(t *testing.T) {
 	if got, want := p.DefaultSmallModel(), DefaultSmallModelID; got != want {
 		t.Errorf("DefaultSmallModel() = %q, want %q", got, want)
 	}
-	if DefaultSmallModelID != "gemini-3.5-flash-lite" {
-		t.Errorf("DefaultSmallModelID = %q; expected gemini-3.5-flash-lite (the cheap-tier alias used across the codebase; moves in lockstep with taskclass's gemini small tier)", DefaultSmallModelID)
+	if DefaultSmallModelID != "gemini-4-hydrogen" {
+		t.Errorf("DefaultSmallModelID = %q; expected gemini-4-hydrogen (temporary cheap-tier default until gemini-4-helium lands in go-steer/core-models#126; moves in lockstep with taskclass's gemini small tier)", DefaultSmallModelID)
 	}
 }

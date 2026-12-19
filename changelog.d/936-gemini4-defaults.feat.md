@@ -1,0 +1,1 @@
+- **Migrate Gemini defaults to Gemini 4 (`pkg/config`, `pkg/taskclass`, `pkg/models/gemini`, `pkg/modeltier`).** Frontier uses `gemini-4-neon`; default config, mid/small tiers, and `DefaultSmallModelID` use `gemini-4-hydrogen` (`mid`). ([#936](https://github.com/go-steer/core-agent/issues/936))

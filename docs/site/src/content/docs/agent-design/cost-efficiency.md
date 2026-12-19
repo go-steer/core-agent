@@ -31,7 +31,7 @@ Frontier models (Gemini Pro, Claude Opus) cost up to 40x more per token than Fla
 
 The intended cost model for tool-heavy work: **parent on Pro/Opus for reasoning, subtasks on Flash/Haiku for content digestion.**
 
-This now activates by default. `--agentic-tools` is on by default (since v2.1) and `--agentic-small-model` auto-defaults to the provider's cheap-tier model (`gemini-3.5-flash-lite` on Gemini/Vertex, `claude-haiku-5-5` on Anthropic) since v2.5. So with `--model claude-opus-5` (or any Pro/Opus parent), the split is in effect with no extra flags:
+This now activates by default. `--agentic-tools` is on by default (since v2.1) and `--agentic-small-model` auto-defaults to the provider's cheap-tier model (`gemini-4-hydrogen` on Gemini/Vertex, `claude-haiku-5-5` on Anthropic) since v2.5. So with `--model claude-opus-5` (or any Pro/Opus parent), the split is in effect with no extra flags:
 
 ```bash
 # v2.5+: default behavior — Pro/Opus parent, Flash/Haiku subtasks

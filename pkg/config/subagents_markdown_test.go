@@ -498,14 +498,14 @@ func TestLoadOutputSchema_ContainmentAndValidation(t *testing.T) {
 func TestResolveTierModel(t *testing.T) {
 	t.Parallel()
 	cfg := DefaultConfig()
-	cfg.Model = ModelConfig{Provider: ProviderGemini, Name: "gemini-3.7-flash"}
+	cfg.Model = ModelConfig{Provider: ProviderGemini, Name: "gemini-4-hydrogen"}
 
 	small, err := cfg.ResolveTierModel("small")
 	if err != nil {
 		t.Fatalf("ResolveTierModel(small): %v", err)
 	}
-	if small.Name != "gemini-3.5-flash-lite" || small.Provider != ProviderGemini {
-		t.Errorf("ResolveTierModel(small) = %+v, want gemini-3.5-flash-lite on gemini", small)
+	if small.Name != "gemini-4-hydrogen" || small.Provider != ProviderGemini {
+		t.Errorf("ResolveTierModel(small) = %+v, want gemini-4-hydrogen on gemini", small)
 	}
 
 	cfgClaude := DefaultConfig()

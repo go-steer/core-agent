@@ -605,7 +605,7 @@ type PathScopeAllowEntry struct {
 //
 // Provider: one of "gemini", "vertex", "anthropic". When empty, the resolver
 // auto-detects from the environment (see models.Resolve).
-// Name: a model ID, e.g. "gemini-3.7-flash" or "claude-opus-5".
+// Name: a model ID, e.g. "gemini-4-hydrogen" or "claude-opus-5-5".
 // APIKey: optional inline key for Provider="gemini"; usually unset and
 // read from GOOGLE_API_KEY at runtime.
 // Vertex: required when Provider="vertex"; project + location.
@@ -2372,27 +2372,14 @@ func DefaultConfig() *Config {
 		Version: SchemaVersion,
 		Model: ModelConfig{
 			// Provider intentionally empty — resolver auto-detects from env.
-			// gemini-3.7-flash is the zero-config default (#571): a
-			// current-generation, generally-available flash model (the
-			// taskclass `frontier` tier) that combines server-side search
-			// built-ins with function tools out of the box — a better
-			// first impression than the prior 3.1-pro *preview* /
-			// `-customtools` build. It satisfies Gemini's "3.0+ required
-			// when combining built-ins with function tools" constraint, so
-			// zero-config users need not think about it. Override via
-			// Model.Name for a pro-class model or the `-customtools`
-			// variant (which prefers registered tools over raw bash) when a
-			// consumer wants that behavior; revisit the default toward
-			// gemini-3.6-pro when it ships.
-			//
-			// Tracks the frontier tier deliberately — this and
-			// ModelForTier("gemini", frontier) answer the same question
-			// ("what do we pick when nobody said") and were bumped
-			// together off 3.6-flash. Not pinned by a test: the comment
-			// above contemplates moving this one to a pro-class model
-			// while the tier stays flash-first, and a hard coupling
-			// would block that.
-			Name: "gemini-3.7-flash",
+			// gemini-4-hydrogen is the zero-config default (#936 Phase 1): a
+			// current-generation Gemini 4 mid-tier model ($1.50/$7.50 per
+			// MTok, $0.075 cached, 1M window) that combines server-side
+			// search built-ins with function tools out of the box and
+			// balances cost/latency for default sessions. Override via
+			// Model.Name (or --task=debug/implement/review) for the frontier
+			// tier (gemini-4-neon).
+			Name: "gemini-4-hydrogen",
 		},
 		Permissions: PermissionsConfig{
 			Mode: PermissionModeAsk,

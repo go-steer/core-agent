@@ -252,36 +252,21 @@ func ModelForTier(provider, tier string) string {
 	case "gemini", "vertex":
 		switch tier {
 		case TierFrontier:
-			// gemini-3.7-flash, and cheaper than the 3.6-flash it
-			// replaced ($0.75/$3.75 vs $1.50/$7.50 per MTok) on the
-			// same 1M window. The table used to say gemini-3.5-pro —
-			// a model id that never shipped (3.5 went flash-first);
-			// caught by mast's first live-credential run (#530).
-			//
-			// NOT the top of the flash line any more: gemini-3.8-flash
-			// is priced, at identical rates on the same window, and is
-			// held off this slot by a deferredPromotions entry in
-			// latest_in_line_test.go pending a live UAT (#936). Read
-			// that entry before bumping this line.
-			return "gemini-3.7-flash"
+			// gemini-4-neon: current Gemini 4 frontier default ($3/$15 per
+			// MTok, $0.15 cached, 1M window; #936 Phase 1). Replaces the
+			// retired 3.x-flash line.
+			return "gemini-4-neon"
 		case TierMid:
-			// gemini-3.5-flash, not the older 2.5-pro: mid-tier
-			// classes (research, chat) need built-in grounding to
-			// coexist with function tools, which Gemini supports only
-			// from 3.0 on — on 2.5-pro the research class literally
-			// could not search (#531). Also cheaper per the pricing
-			// catalog, and modeltier already classifies the
-			// 3.5-flash line as mid.
-			return "gemini-3.5-flash"
+			// gemini-4-hydrogen: current Gemini 4 mid-tier default
+			// ($1.50/$7.50 per MTok, $0.075 cached, 1M window; #936 Phase 1).
+			// Reclassified to TierMid in pkg/modeltier.
+			return "gemini-4-hydrogen"
 		case TierSmall:
-			// gemini-3.5-flash-lite: current-gen budget tier at the
-			// same price point as the 2.5-flash it replaced
-			// ($0.30/$2.50 per MTok), with far stronger agentic
-			// scores (OSWorld 74.0, Terminal-bench 54.0) and a
-			// March 2026 knowledge cutoff. Moves in lockstep with
-			// pkg/models/gemini's DefaultSmallModelID — pinned by
-			// TestModelForTier_ConsistentWithSmallModelDefaulters.
-			return "gemini-3.5-flash-lite"
+			// gemini-4-hydrogen: temporary small-tier default until
+			// go-steer/core-models#126 adds gemini-4-helium (#936 Phase 2).
+			// Moves in lockstep with pkg/models/gemini's DefaultSmallModelID —
+			// pinned by TestModelForTier_ConsistentWithSmallModelDefaulters.
+			return "gemini-4-hydrogen"
 		}
 	case "anthropic", "anthropic-vertex":
 		switch tier {

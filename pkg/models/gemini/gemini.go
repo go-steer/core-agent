@@ -99,9 +99,11 @@ func (p *Provider) Name() string { return p.name }
 
 // DefaultSmallModelID is the Gemini cheap-tier model used by default
 // for agentic subtasks when the operator hasn't pinned one with
-// --agentic-small-model. Moves in lockstep with taskclass's gemini
-// small tier (TestModelForTier_ConsistentWithSmallModelDefaulters).
-const DefaultSmallModelID = "gemini-3.5-flash-lite"
+// --agentic-small-model. Temporarily gemini-4-hydrogen until
+// go-steer/core-models#126 adds gemini-4-helium (#936 Phase 2).
+// Moves in lockstep with taskclass's gemini small tier
+// (TestModelForTier_ConsistentWithSmallModelDefaulters).
+const DefaultSmallModelID = "gemini-4-hydrogen"
 
 // DefaultSmallModel satisfies models.SmallModelDefaulter so core-agent
 // can route subtask digesting to a cheap-tier Gemini model without

@@ -72,11 +72,11 @@ func TestPinRecognition(t *testing.T) {
 	}
 }
 
-// Inside a dispatched command string the lexer splits on whitespace
-// without tracking quotes, so the words of an argument become tokens of
-// their own. Crediting a `-c` among them marks the site pinned forever —
-// and these are the two sites (dev/uat/attach/run.sh) the whole check
-// was built for, so this is the miss that would matter most.
+// Inside a dispatched command string, a `-c` inside a quoted argument
+// must never be credited as a pin — crediting it would mark the site
+// pinned forever, and these are the two sites (dev/uat/attach/run.sh)
+// the whole check was built for, so this is the miss that would matter
+// most.
 func TestNestedPinsAreNotCreditedFromInsideAnArgument(t *testing.T) {
 	cases := []struct {
 		name   string

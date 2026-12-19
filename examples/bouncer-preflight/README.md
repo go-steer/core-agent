@@ -20,7 +20,7 @@ the Go code is what moves.
 
 ## Why a library port, not a config recipe
 
-core-agent's config/recipe path (see `examples/gke-parallel-triage`) covers
+core-agent's config/recipe path (see `examples/gke-deploy` or `examples/plan-first`) covers
 "give an agent a persona, some MCP tools, and a permissions policy". bouncer
 needs four things a recipe cannot express:
 

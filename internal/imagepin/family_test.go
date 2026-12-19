@@ -15,10 +15,25 @@
 package imagepin
 
 import (
+	"os"
 	"path/filepath"
-	"regexp"
 	"testing"
 )
+
+func writeTree(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for rel, body := range files {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
 
 // TestResolve_IsScopedByFamily is the claim the whole refactor rests
 // on: the image-name predicate is a PARAMETER, not a constant the
@@ -66,28 +81,6 @@ func TestResolve_IsScopedByFamily(t *testing.T) {
 				t.Errorf("Resolve tag = %q, want %q", pin.Tag, tc.wantTag)
 			}
 		})
-	}
-}
-
-// TestSites_IsScopedByFamily is the same claim for the enumeration
-// entry point, which is a separate code path.
-func TestSites_IsScopedByFamily(t *testing.T) {
-	root := writeTree(t, map[string]string{
-		"recipes/demo/deploy.yaml": "image: ghcr.io/example/daemon:2.9.0\n" +
-			"image: example.test/widget:v1.0.0\n",
-	})
-	tr := testTracked("recipes")
-	if got, want := siteKeys(mustSites(t, tr, root)),
-		[]string{"recipes/demo/deploy.yaml:image reference:v1.0.0"}; !equal(got, want) {
-		t.Errorf("widget family found %v, want %v", got, want)
-	}
-
-	tr.Family = NewFamily(nil, "ghcr.io/example/daemon")
-	tr.ImageRefRe = regexp.MustCompile(`ghcr\.io/example/daemon:([0-9]+\.[0-9]+\.[0-9]+)`)
-	tr.TagRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
-	if got, want := siteKeys(mustSites(t, tr, root)),
-		[]string{"recipes/demo/deploy.yaml:image reference:2.9.0"}; !equal(got, want) {
-		t.Errorf("daemon family found %v, want %v", got, want)
 	}
 }
 

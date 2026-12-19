@@ -208,12 +208,10 @@ For MCP header values that carry tokens, the existing `mcp.json` redaction alrea
 
 ## Migration recipe
 
-Migrating a bundle that currently uses sed-based placeholders (e.g. the `gke-troubleshoot-agent` recipe used `__GCP_PROJECT__` before #322):
+Migrating a bundle that currently uses sed-based placeholders (e.g. `__GCP_PROJECT__`):
 
-1. Add `.agents/env.yaml` declaring the three variables (`required: true`).
+1. Add `.agents/env.yaml` declaring the variables (`required: true`).
 2. Replace `__GCP_PROJECT__` → `${env:GCP_PROJECT}` throughout the bundle files.
 3. Remove any operator-facing sed step from setup scripts / docs.
 4. Populate the env vars via ConfigMap `envFrom` / Deployment `env:` / whatever the runtime already uses.
 5. Deploy and rely on fail-loud validation to catch missed values.
-
-See `examples/gke-troubleshoot-agent/deploy/base/config/env.yaml` for the canonical shape.

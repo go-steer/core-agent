@@ -14,7 +14,7 @@ Run them before every push. Not before every commit — before every push.
 
 ## The sweep
 
-**Run everything in `dev/ci/presubmits/` except the two `e2e-*` scripts.**
+**Run everything in `dev/ci/presubmits/` except `e2e-*` scripts.**
 That is the whole rule for the local sweep, and it stays simpler than
 maintaining a conditional table: every non-`e2e-*` script runs without
 credentials on CI's full Go route (ordinary non-Go PRs take `ci.yml`'s fast
@@ -22,8 +22,7 @@ path and skip the heavy Go build/test/lint/vuln steps, while `CHANGELOG.md`-only
 and `changelog.d/*.breaking.md` PRs still enable `go-toolchain` for apidiff
 (plus changelog invariant checks for `CHANGELOG.md`), and any `changelog.d/`
 change runs `verify-release-notes`),
-and only `e2e-real-provider` and `e2e-recipe-gke-troubleshoot-agent` are gated
-on live credentials or a cluster.
+and only `e2e-real-provider` is gated on live credentials.
 
 ```bash
 for s in dev/ci/presubmits/*; do
@@ -57,9 +56,9 @@ Several of them are the ones most often wrongly assumed to be conditional:
   that an example consumes turns it red without anything under `examples/`
   being touched — exactly the case a paths filter would miss, which is why it
   does not have one.
-- **`verify-gke-drill`** is the *offline* check. It runs on the full Go route
-  as "GKE drill (offline)" and needs no cluster and no credentials. The
-  scripts that need a live cluster are the `e2e-*` pair.
+- **`verify-selfdev-soak`** is the *offline* check. It runs on the full Go
+  route as "Selfdev soak (offline)" and needs no cluster and no credentials.
+  Only `e2e-real-provider` needs live credentials.
 - **`verify-docs-lint`** and **`verify-version-fallback`** live in their own
   workflows with **no** `paths:` filter, running fast on every PR even when
   `ci.yml` takes its non-Go fast path.
@@ -67,9 +66,8 @@ Several of them are the ones most often wrongly assumed to be conditional:
   scans the commits in `origin/main..HEAD`, so run it after you commit. CI
   also scans the PR title and body, which a local run can't see.
 
-`e2e-real-provider` and `e2e-recipe-gke-troubleshoot-agent` need credentials
-or a live cluster. Run them only when asked, and never assume their absence
-means the change is unverified.
+`e2e-real-provider` needs live provider credentials. Run it only when asked,
+and never assume its absence means the change is unverified.
 
 ## Reading a failure
 

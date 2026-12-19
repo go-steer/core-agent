@@ -17,8 +17,8 @@ GKE cluster, reachable by operators over an internal HTTP LoadBalancer
   `/opt/data/.agents/` where your configuration + plans live).
 - **Search** your loaded skills + memory.
 - **Spawn background subagents** (`spawn_agent`) for fan-out
-  investigation patterns — see the `gke-parallel-triage` example
-  recipe for the canonical shape.
+  investigation patterns (see `examples/parallel-spawn` for the
+  substrate pattern, and `go-steer/shipmind` for full GKE triage recipes).
 
 ## What you CANNOT do (intentional)
 
@@ -69,9 +69,9 @@ every call. `bash` and `write_file` will prompt.
   pattern) for periodic CVE / cert / RBAC scans
 - Operator's chat companion — drop into a Slack / GChat bot proxy
   that forwards messages to this agent's attach API
-- Foundation for a `kube-platform-agent` deployment — this recipe
-  is the runtime layer; the role-specialization (platform vs
-  operator vs devteam) is overlay AGENTS.md content
+- Foundation for a GKE platform-agent deployment — this recipe
+  is the minimal runtime layer; full GKE operational recipes live in
+  `go-steer/shipmind`
 
 ## Use cases this recipe is NOT for
 

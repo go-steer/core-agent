@@ -54,9 +54,9 @@ permissions:
 # need its outputs nor feed it now ride the lanes that had room:
 #
 #   test                  build, guards, unit tests, evals, examples,
-#                         terraform, release notes
+#                         release notes
 #   lint                  gofmt, golangci-lint, go vet
-#   go mod tidy is clean  go mod tidy, the offline GKE drill
+#   go mod tidy is clean  go mod tidy, the offline selfdev-soak graders
 #   govulncheck           govulncheck, licenses, apidiff, flow-symbols
 #
 # A check is placed by where there is time for it, not by the lane's
@@ -94,10 +94,6 @@ jobs:
           # the `tar: File exists` collision an explicit actions/cache@v4
           # caused when both tried to restore the same directories.
           cache-dependency-path: '**/go.sum'
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        if: steps.classify.outputs.go_required != 'false'
-        with:
-          terraform_wrapper: false
       - if: steps.classify.outputs.go_required != 'false'
         run: go mod download
       - name: Build
@@ -165,9 +161,6 @@ jobs:
       - name: Examples smoke
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/examples-smoke
-      - name: Terraform
-        if: steps.classify.outputs.go_required != 'false'
-        run: dev/ci/presubmits/verify-terraform
       # The release-notes composer degrades an over-long body instead of
       # handing GitHub one it will 422 into an empty release (#894), and
       # validates changelog.d/ fragments + static [Unreleased] (#1387, #1619).
@@ -248,15 +241,12 @@ jobs:
       - name: Verify tidy
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-mod-tidy
-      # The offline GKE drill is five minutes of bash, jq and python3
-      # that mostly waits on its own timers. It uses no Go and nothing
-      # another step produces, so it runs in the lane that otherwise
-      # finishes in twenty seconds. It also wants a quiet machine: its
-      # cases assert on elapsed time, and its cleanup is a
-      # `pkill -f socket.socket`, so it is not run beside the Go tests.
-      - name: GKE drill (offline)
+      # The offline selfdev-soak graders (a2_count_selftest.py and
+      # grade_a7_selftest.py) are pure Python + git and use nothing from
+      # `test`, so they ride the shortest required lane.
+      - name: Selfdev soak (offline)
         if: steps.classify.outputs.go_required != 'false'
-        run: dev/ci/presubmits/verify-gke-drill
+        run: dev/ci/presubmits/verify-selfdev-soak
       - name: Non-Go fast path
         if: steps.classify.outputs.go_required == 'false'
         run: echo "non-Go change — go.mod unaffected"

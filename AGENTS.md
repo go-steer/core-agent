@@ -199,7 +199,7 @@ There is one long-lived branch, `main`. Work happens on short-lived branches
   full Go pipeline (#1271). The other required checks run in their own
   workflows on every PR.
 - **Run presubmits before every push.** Run everything in
-  `dev/ci/presubmits/` except the two `e2e-*` scripts. They are the same
+  `dev/ci/presubmits/` except `e2e-*` scripts. They are the same
   scripts CI runs, so a green local sweep is the same green run. Glob the
   directory rather than trusting any hand-kept list. Skill:
   [`presubmit-sweep`](./.agents/skills/presubmit-sweep/SKILL.md).

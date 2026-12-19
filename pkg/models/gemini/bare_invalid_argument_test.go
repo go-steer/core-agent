@@ -101,7 +101,7 @@ func servedCtx() context.Context {
 	return models.WithPriorSuccess(context.Background(), rec)
 }
 
-// a2RetryRE is dev/uat/gke-drill/a2_count.py's RETRY_RE. Box A2 counts
+// a2RetryRE is dev/uat/selfdev-soak/a2_count.py's RETRY_RE. Box A2 counts
 // a retry by this line; a bare-400 retry that it missed would be a
 // transcript-only retry and fail the comparison.
 var a2RetryRE = regexp.MustCompile(`transient provider error \(.*?\) (— retrying once after|NOT retried)`)

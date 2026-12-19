@@ -50,8 +50,7 @@ dev/
 │   ├── verify-flow-symbols # docs/flows/*.md Go symbol resolution via `go doc`
 │   ├── verify-no-agent-attribution # no agent co-author or attribution trailers
 │   ├── verify-release-notes # release notes composition + changelog.d/ fragment checks
-│   ├── verify-gke-drill   # offline GKE drill harness verification
-│   ├── verify-terraform   # terraform fmt + validate + test on gke-platform-agent
+│   ├── verify-selfdev-soak # offline selfdev-soak grader self-tests
 │   ├── docs-lint          # docs freshness linter
 │   ├── evals              # offline eval suite
 │   ├── examples-smoke     # the credential-free examples still run
@@ -80,8 +79,7 @@ dev/
         ├── verify-flow-symbols
         ├── verify-no-agent-attribution
         ├── verify-release-notes
-        ├── verify-gke-drill
-        ├── verify-terraform
+        ├── verify-selfdev-soak
         ├── verify-docs-lint
         ├── evals
         ├── examples-smoke
@@ -105,13 +103,11 @@ That's it — the delegator pattern means the GitHub workflow never has
 to know what the check actually does.
 
 A check with real logic puts that logic in a Go program under `dev/`
-rather than in the bash — `dev/lookout-pin-check` and
-`dev/coretui-guard-check` are the two — and the `dev/tools/` script
-becomes a `go run` wrapper over it. (`lookout-pin-check` predates the
-convention and is still invoked straight from its own scheduled
-workflow; `verify-coretui-guards` is the wrapped shape.) Go programs
-there are part of the main module, so `go build ./...`, `go vet` and
-`go test` cover them like anything else.
+rather than in the bash — `dev/coretui-guard-check`, `dev/code-map`,
+and `dev/harness-config-check` follow this pattern — and the `dev/tools/`
+script becomes a `go run` wrapper over it. Go programs there are part of
+the main module, so `go build ./...`, `go vet` and `go test` cover them
+like anything else.
 
 `examples-smoke` is the one exception to "the Go program lives under
 `dev/`": its manifest is `examples/internal/smokeset`, and Go's
@@ -299,56 +295,22 @@ PR.
 
 ## Scheduled automation
 
-A weekly job keeps an externally-owned value from drifting silently,
-and a new one should copy its shape:
-
-| Workflow | Schedule | Tool | Answers |
-|----------|----------|------|---------|
-| `lookout-pin-check.yml` | Tuesdays 06:23 UTC | `dev/lookout-pin-check` | is the recipe's pin of `ghcr.io/go-steer/lookout` still upstream's current release? |
-
-The built-in price table used to be the other one (`pricing-regen.yml`,
+The built-in price table used to run as a weekly job (`pricing-regen.yml`,
 `dev/regen-builtin-pricing`). It now lives in
 [go-steer/core-models](https://github.com/go-steer/core-models), which
 runs the same weekly regen for both core-agent and mast; core-agent
 takes the result by bumping its core-models pin.
 `dev/tools/verify-pricing-fresh` runs core-models' generator in
 `--check` mode against the pinned table, and the release guards call
-it.
-
-The shared conventions, each of which exists because of a specific
-failure:
-
-- **`--check` reports on stdout, not through the exit code.** Exactly
-  `drift=true` or `drift=false`, and exit 0 either way. A non-zero exit
-  always means the tool broke. The tool is invoked via `go run`, which
-  collapses every non-zero child status to 1 — so an exit-code
-  convention would make a network hiccup indistinguishable from real
-  drift, and the job would open a pull request on nothing.
-- **Default mode writes the change.** The auto-PR carries a real diff,
-  so it is reviewable and so path-filtered workflows (the recipe's kind
-  e2e, for one) actually run on it.
-- **Presubmits run on the rewritten tree before the PR opens.** A
-  generator that produces something lint or tests reject should fail
-  the workflow, not open a bad pull request.
-- **The App token is minted unconditionally.** Most weeks there is no
-  drift; gating the mint would leave the credentials unexercised until
-  the one run that needs them.
-
-Run it locally the same way CI does, and the pricing check the same
-way the release guards do:
+it:
 
 ```
-go run ./dev/lookout-pin-check --check
 dev/tools/verify-pricing-fresh
 ```
 
-`dev/lookout-pin-check` additionally takes `--releases=<file.json>` to
-replay a captured release list with no network at all, which is how its
-own tests and any offline reproduction work, and `--resolved=<file.json>`
-to write out what a live run resolved. The workflow uses the pair to
-resolve upstream exactly once: the `--check` step records its answer and
-the rewrite step replays it, so a release cut between the two steps
-cannot leave the tree written to a tag the drift verdict never saw.
+(The former weekly `lookout-pin-check.yml` workflow was retired with the
+GKE operational recipes in #1555; pin management for `k8s-lookout` now
+lives in [go-steer/shipmind](https://github.com/go-steer/shipmind).)
 
 ## License headers
 

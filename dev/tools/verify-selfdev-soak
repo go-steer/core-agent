@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Check the selfdev-soak graders without a cluster.
+#
+#   a2_count_selftest.py
+#                 failure-visibility counter (a2_count.py) over synthetic
+#                 and recorded SSE/log fixtures
+#   grade_a7_selftest.py
+#                 box A7's grader over a recorded passing run and a
+#                 doctored copy per way a run fails or is void
+#
+# Needs python3 and git. No credentials, no network, no cluster.
+set -euo pipefail
+
+ROOT=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )/../.." &> /dev/null && pwd )
+SOAK="${ROOT}/dev/uat/selfdev-soak"
+
+for t in python3 git; do
+    command -v "${t}" >/dev/null 2>&1 || {
+        echo "✗ ${t} is not on PATH — verify-selfdev-soak needs python3 and git." >&2
+        exit 1
+    }
+done
+
+python3 -B "${SOAK}/a2_count_selftest.py"
+python3 -B "${SOAK}/grade_a7_selftest.py"

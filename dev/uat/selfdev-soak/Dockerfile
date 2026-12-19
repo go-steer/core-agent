@@ -201,8 +201,7 @@ LABEL org.opencontainers.image.source="https://github.com/go-steer/core-agent" \
 # A fixed non-root uid/gid, numeric so a pod's runAsNonRoot can verify
 # it. Give the pod fsGroup: 10001 so the mounted volumes are writable.
 #
-# jq is the one tool the presubmit sweep needs that the base lacks
-# (verify-gke-drill hard-fails without it). It comes from bookworm's
+# jq is kept for helper scripts and UAT tooling. It comes from bookworm's
 # archive at build time, so it is the one package this file does not
 # pin by digest; nothing the agent is measured on depends on its patch
 # level.

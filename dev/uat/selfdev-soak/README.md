@@ -16,7 +16,8 @@ which deploys that image as a daemon and a dispatcher on GKE.
 | `seed.sh` | Creates seed issues in the mirror from the private seed list. See [Seeding](#seeding). |
 | `grade_a7.py` | The grader for v3.0 box A7, run over one run's artifacts. See [Grading A7](#grading-a7). |
 | `oracle/` | A7's task oracle for seed 0. The grader runs it; nothing else compiles it. |
-| `grade_a7_selftest.py`, `testdata/a7/` | The grader's self-test and fixtures. `verify-gke-drill` runs them. |
+| `a2_count.py`, `a2_count_selftest.py`, `adkv2_fixture.py` | Failure-visibility counter and its self-test (rescued from `gke-drill`). `verify-selfdev-soak` runs them. |
+| `grade_a7_selftest.py`, `testdata/a7/` | The grader's self-test and fixtures. `verify-selfdev-soak` runs them. |
 | `*_test.go` | Checks that the files above still follow the rules on this page. They run in `test-unit`. |
 
 ## Why it is separate from the release image
@@ -41,7 +42,7 @@ The image contains:
 - **git, `sh`/`bash`, coreutils, ca-certificates, python3 and gcc** (for
   `go test -race`), all from the same base image, plus **jq** from
   bookworm's archive. jq is the one package not pinned by digest.
-  `verify-gke-drill` needs both jq and python3, and the presubmit sweep runs
+  `verify-selfdev-soak` needs python3 and git, and the presubmit sweep runs
   it.
 - **A Go module proxy for the image's ref, and the presubmits' dev tools
   prebuilt.** The builder runs `go mod download all` and copies the download
@@ -681,7 +682,7 @@ dev/uat/selfdev-soak/grade_a7.py \
 | Flag | What it is | How to capture it |
 |---|---|---|
 | `--log` | The daemon's log from its start | `kubectl logs --timestamps` on the daemon pod. After a restart, put the `--previous` log first. The boot lines are printed once, at start. The timestamps place each line inside or outside the run. |
-| `--replay` | The session's events | `GET /sessions/<app>/<sid>/events?since=0`. The stream tails, so stop it with a `--max-time` long enough to read everything; the grader fails a replay that lacks any of the DB's rows. `dev/uat/gke-drill/replay_sessions.sh` writes the same file. |
+| `--replay` | The session's events | `GET /sessions/<app>/<sid>/events?since=0`. The stream tails, so stop it with a `--max-time` long enough to read everything; the grader fails a replay that lacks any of the DB's rows. |
 | `--perms` | The session's mode, allow and deny lists, and approval log | `GET /sessions/<app>/<sid>/perms`, before the daemon restarts and within the session idle timeout. The approval log is held in memory, and an evicted session comes back with an empty one. |
 | `--perms-baseline` | The same for a fresh session on the same daemon | `POST /sessions` as any identity, then `GET` its `/perms`. `POST /perms/allow` and `/perms/deny` write no row, so a pattern the run's session has and a fresh one lacks is the only trace they leave. |
 | `--eventlog-db` | The session database | `kubectl cp` of `/var/lib/core-agent/sessions.db` and its `-wal` file. The grader reads a private copy. |

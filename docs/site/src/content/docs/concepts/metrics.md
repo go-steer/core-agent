@@ -240,7 +240,7 @@ These are properties of the design, not bugs — worth knowing before you write 
 
 ### GKE, via Managed OpenTelemetry (OTLP)
 
-The [`example-otel`](https://github.com/go-steer/core-agent/tree/main/examples/gke-troubleshoot-agent/deploy/overlays/example-otel) overlay of the GKE troubleshooting recipe wires metrics alongside traces. The [`components/otel`](https://github.com/go-steer/core-agent/tree/main/examples/gke-troubleshoot-agent/deploy/components/otel) component sets `OTEL_METRICS_EXPORTER=otlp` on the daemon; the `Instrumentation` CR supplies `OTEL_EXPORTER_OTLP_ENDPOINT` (the in-cluster managed collector) and `OTEL_METRIC_EXPORT_INTERVAL`, and the managed collector forwards to Cloud Monitoring.
+Set `OTEL_METRICS_EXPORTER=otlp` on the daemon alongside an `Instrumentation` CR (which supplies `OTEL_EXPORTER_OTLP_ENDPOINT` for the in-cluster managed collector and `OTEL_METRIC_EXPORT_INTERVAL`, forwarding to Cloud Monitoring). Full GKE deployment overlays with Managed OpenTelemetry live in [go-steer/shipmind](https://github.com/go-steer/shipmind).
 
 Two prerequisites beyond the trace ones:
 

@@ -1378,14 +1378,13 @@ func TestBuildDeclaredSubagents_HonorsTierAndMCPTools(t *testing.T) {
 }
 
 // TestNewSubagentTool_ModeUnsetIsChat verifies the #1401 zero-regression
-// requirement across shipped recipes (.agents and examples/gke-platform-agent):
+// requirement on the repo's self-dev recipe (.agents):
 // every declared subagent with mode unset builds an identical tool surface
 // and NewSubagentTool declaration to explicit mode: "chat".
 func TestNewSubagentTool_ModeUnsetIsChat(t *testing.T) {
 	t.Parallel()
 	recipes := []string{
 		filepath.Join("..", "..", ".agents"),
-		filepath.Join("..", "..", "examples", "gke-platform-agent", ".agents"),
 	}
 	builtin := []adktool.Tool{
 		fakeTool{name: "read_file"},

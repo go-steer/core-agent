@@ -217,8 +217,8 @@ behaviour.
 dev/uat/approval-gate/run.sh
 ```
 
-Cluster coordinates come from `~/.gke-platform-agent.env`, the same file
-the [GKE drill](../gke-drill/README.md) uses. Expect roughly 6–8 minutes:
+Cluster coordinates come from `~/.gke-platform-agent.env` (originally
+populated by the retired GKE drill). Expect roughly 6–8 minutes:
 most of it is leg 3 waiting out `approval_timeout` in real time, twice
 over — once for the deadline, once for the grace window that proves
 nothing fired late.

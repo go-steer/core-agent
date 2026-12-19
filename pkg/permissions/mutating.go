@@ -345,7 +345,7 @@ func (g *Gate) CheckMutatingToolCallWithArgs(ctx context.Context, toolName, key 
 		return fmt.Errorf("%s denied by config policy: %q", toolName, key)
 	}
 	if g.Mode() == ModePlan {
-		return fmt.Errorf("%s denied: tool execution disabled in 'plan' mode (%q)", toolName, key)
+		return denial(ErrPlanMode, "%s denied: tool execution disabled in 'plan' mode (%q)", toolName, key)
 	}
 	switch g.MutatingMode() {
 	case MutatingModeApply:
@@ -453,7 +453,7 @@ func (g *Gate) checkMutatingFileScope(ctx context.Context, toolName, path string
 		return err
 	}
 	if !access.Allows(AccessWrite) && (mode == ModeAllow || g.MutatingMode() == MutatingModeApply || g.isPolicyApplyAuth(ctx)) {
-		return fmt.Errorf("%s denied: path %q is outside scope and current mode does not prompt", toolName, path)
+		return denial(ErrOutsideScope, "%s denied: path %q is outside scope and current mode does not prompt", toolName, path)
 	}
 	return nil
 }
@@ -1038,7 +1038,7 @@ func (g *Gate) RecordMutationVerdict(ctx context.Context, toolName, key string, 
 	g = g.resolveSessionGate(ctx)
 	switch d {
 	case DecisionDeny:
-		return fmt.Errorf("%s denied by operator: %q", toolName, key)
+		return denial(ErrDeniedByUser, "%s denied by operator: %q", toolName, key)
 	case DecisionAllowOnce:
 		g.recordApproval(toolName, key, d, "")
 		g.authorizeMutationCallKind(ctx, authOperatorVerdict)

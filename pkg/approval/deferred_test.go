@@ -608,3 +608,156 @@ func TestDeferredMutation_UnhandledToolParksCaptureAndToolErrors(t *testing.T) {
 		}
 	})
 }
+
+// TestDeferredModeAutoRepeatRefusalDoesNotPark verifies that a turn-scoped
+// repeat of a no-prompter refusal (which carries permissions.ErrNoPrompter
+// for callers classing failures, and matches permissions.IsRepeatRefusal)
+// stays refused instead of being parked for operator approval.
+func TestDeferredModeAutoRepeatRefusalDoesNotPark(t *testing.T) {
+	t.Parallel()
+
+	runRepeatCase := func(t *testing.T, toolName string, toolArgs map[string]any, gate *permissions.Gate, ttool tool.Tool) (parked, sawRepeat bool) {
+		t.Helper()
+		ctx := permissions.WithApproverContext(context.Background(), deferredApproverCtx{task: "run"})
+		p, err := New(Config{
+			Policy:         OnMutationRequireApproval,
+			PolicyResolver: RuntimePolicyResolver(gate, nil),
+			Mutating:       func(name string) bool { return name == toolName },
+			Gate:           gate,
+		})
+		if err != nil {
+			t.Fatalf("approval.New: %v", err)
+		}
+		m := &scriptedModel{name: "repeat-model", calls: []*model.LLMResponse{
+			{
+				Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{genai.NewPartFromFunctionCall(toolName, toolArgs)},
+				},
+				TurnComplete: true,
+			},
+			{Content: genai.NewContentFromText("done", genai.RoleModel), TurnComplete: true},
+		}}
+		a, err := llmagent.New(llmagent.Config{Name: "test_agent", Model: m, Tools: []tool.Tool{ttool}})
+		if err != nil {
+			t.Fatalf("llmagent.New: %v", err)
+		}
+		svc := adksession.InMemoryService()
+		if _, err := svc.Create(ctx, &adksession.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"}); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		r, err := runner.New(runner.Config{
+			AppName:        "app",
+			Agent:          a,
+			SessionService: svc,
+			PluginConfig:   runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+		for ev, rerr := range r.Run(ctx, "u", "s", genai.NewContentFromText("go", genai.RoleUser), adkagent.RunConfig{}) {
+			if rerr != nil {
+				t.Fatalf("runner.Run: %v", rerr)
+			}
+			if ev == nil || ev.Content == nil {
+				continue
+			}
+			for _, part := range ev.Content.Parts {
+				if part == nil {
+					continue
+				}
+				if part.FunctionCall != nil && part.FunctionCall.Name == toolconfirmation.FunctionCallName {
+					parked = true
+				}
+				if part.FunctionResponse != nil {
+					if msg, _ := part.FunctionResponse.Response["error"].(string); strings.Contains(msg, "not attempted") {
+						sawRepeat = true
+					}
+				}
+			}
+		}
+		return parked, sawRepeat
+	}
+
+	t.Run("handleDeferredMutation_refuses_repeat", func(t *testing.T) {
+		t.Parallel()
+		ctx := permissions.WithApproverContext(context.Background(), deferredApproverCtx{task: "deploy"})
+		gate := permissions.New(permissions.Options{
+			Mode:            permissions.ModeAuto,
+			Approver:        &deferredStubApprover{verdict: permissions.Verdict{Outcome: permissions.VerdictEscalate, Reason: "needs person"}},
+			ApprovalTimeout: time.Minute,
+		})
+		// Arm refusedNoPerson on the gate via a non-deferred check (no require-live),
+		// e.g. a subagent sharing the gate without the approval plugin.
+		args := map[string]any{"command": "kubectl apply -f prod.yaml"}
+		if err := gate.CheckBash(ctx, "kubectl apply -f prod.yaml"); !errors.Is(err, permissions.ErrNoPrompter) {
+			t.Fatalf("arming check: got %v, want ErrNoPrompter", err)
+		}
+
+		var execCount atomic.Int32
+		bashTool, err := functiontool.New(functiontool.Config{
+			Name:        "bash",
+			Description: "test bash",
+		}, func(_ adkagent.Context, _ struct {
+			Command string `json:"command"`
+		}) (map[string]any, error) {
+			execCount.Add(1)
+			return map[string]any{"ok": true}, nil
+		})
+		if err != nil {
+			t.Fatalf("functiontool.New: %v", err)
+		}
+
+		parked, sawRepeat := runRepeatCase(t, "bash", args, gate, bashTool)
+		if parked {
+			t.Fatalf("repeat refusal was parked for approval; want refusal without parking")
+		}
+		if execCount.Load() != 0 {
+			t.Fatalf("bash executed %d times, want 0", execCount.Load())
+		}
+		if !sawRepeat {
+			t.Fatalf("expected repeat refusal error in tool response")
+		}
+	})
+
+	t.Run("onToolError_refuses_repeat", func(t *testing.T) {
+		t.Parallel()
+		ctx := permissions.WithApproverContext(context.Background(), deferredApproverCtx{task: "publish"})
+		gate := permissions.New(permissions.Options{
+			Mode:            permissions.ModeAuto,
+			Approver:        &deferredStubApprover{verdict: permissions.Verdict{Outcome: permissions.VerdictEscalate, Reason: "needs person"}},
+			ApprovalTimeout: time.Minute,
+		})
+		if err := gate.CheckGeneric(ctx, "vcs_publish", "org/repo:agent/fix"); !errors.Is(err, permissions.ErrNoPrompter) {
+			t.Fatalf("arming check: got %v, want ErrNoPrompter", err)
+		}
+
+		var execCount atomic.Int32
+		vcsTool, err := functiontool.New(functiontool.Config{
+			Name:        "vcs_publish",
+			Description: "test runtime-keyed vcs_publish",
+		}, func(tctx adkagent.Context, args struct {
+			Branch string `json:"branch"`
+		}) (map[string]any, error) {
+			if gerr := gate.CheckGeneric(tctx, "vcs_publish", "org/repo:"+args.Branch); gerr != nil {
+				return nil, gerr
+			}
+			execCount.Add(1)
+			return map[string]any{"ok": true}, nil
+		})
+		if err != nil {
+			t.Fatalf("functiontool.New: %v", err)
+		}
+
+		parked, sawRepeat := runRepeatCase(t, "vcs_publish", map[string]any{"branch": "agent/fix"}, gate, vcsTool)
+		if parked {
+			t.Fatalf("repeat refusal was parked via OnToolError; want refusal without parking")
+		}
+		if execCount.Load() != 0 {
+			t.Fatalf("vcs_publish executed %d times, want 0", execCount.Load())
+		}
+		if !sawRepeat {
+			t.Fatalf("expected repeat refusal error in tool response")
+		}
+	})
+}

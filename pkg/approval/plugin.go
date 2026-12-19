@@ -220,7 +220,7 @@ func (g *writeGate) onToolError(ctx agent.Context, t tool.Tool, args map[string]
 	if ctx == nil || ctx.ToolConfirmation() != nil {
 		return nil, err
 	}
-	if !errors.Is(err, permissions.ErrNoPrompter) && !errors.Is(err, permissions.ErrPromptUndelivered) {
+	if !shouldParkForNoPrompter(err) {
 		return nil, err
 	}
 	policy := g.cfg.Policy
@@ -399,7 +399,7 @@ func (g *writeGate) handleDeferredMutation(ctx agent.Context, t tool.Tool, key s
 	if g.cfg.Gate != nil {
 		handled, err := g.cfg.Gate.CheckDeferredMutatingCall(ctx, t.Name(), toolGateNamespace(t), key, args)
 		if err != nil {
-			if errors.Is(err, permissions.ErrNoPrompter) || errors.Is(err, permissions.ErrPromptUndelivered) {
+			if shouldParkForNoPrompter(err) {
 				return nil, nil, true
 			}
 			return nil, err, false
@@ -430,6 +430,18 @@ func (g *writeGate) handleDeferredMutation(ctx agent.Context, t tool.Tool, key s
 		return refusal, nil, false
 	}
 	return nil, nil, false
+}
+
+// shouldParkForNoPrompter reports whether err indicates that no live operator
+// could be reached and the call should be durably parked for approval.
+// Turn-scoped repeat refusals carry the original sentinel (e.g. ErrNoPrompter)
+// for callers classing failures, but they were suppressed without re-asking
+// and must stay refused rather than re-parking and re-notifying an operator.
+func shouldParkForNoPrompter(err error) bool {
+	if permissions.IsRepeatRefusal(err) {
+		return false
+	}
+	return errors.Is(err, permissions.ErrNoPrompter) || errors.Is(err, permissions.ErrPromptUndelivered)
 }
 
 func toolGateNamespace(t tool.Tool) string {

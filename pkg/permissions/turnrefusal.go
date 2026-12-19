@@ -56,7 +56,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
 )
 
 // refusalKind records which refusal armed the memory, so
@@ -226,23 +225,24 @@ func (g *Gate) ObserveTurnStart(ctx context.Context) {
 // #1068 already cost a PR to learn. So the message states three
 // things the model cannot otherwise know: that this exact request was
 // already refused in this turn, that nobody was asked again, and what
-// to do instead.
+// to do instead. It carries the sentinel the first refusal carried, so
+// a caller classing refusals counts the repeat the same way.
 func repeatRefusalError(kind refusalKind, toolName, detail string) error {
 	switch kind {
 	case refusedByExpiry:
-		return fmt.Errorf("%s not attempted: an identical request expired unanswered earlier in this turn, so this one was not put to anybody either (detail=%q). %s",
+		return repeatDenial(ErrPromptExpired, "%s not attempted: an identical request expired unanswered earlier in this turn, so this one was not put to anybody either (detail=%q). %s",
 			toolName, detail, expiryGuidance)
 	case refusedNoPerson:
-		return fmt.Errorf("%s not attempted: an identical request earlier in this turn needed a person's approval and no person can be asked in this session, so this one was not put to the approver either (detail=%q). %s",
+		return repeatDenial(ErrNoPrompter, "%s not attempted: an identical request earlier in this turn needed a person's approval and no person can be asked in this session, so this one was not put to the approver either (detail=%q). %s",
 			toolName, detail, expiryGuidance)
 	case refusedNoPersonAsked:
-		return fmt.Errorf("%s not attempted: an identical request earlier in this turn needed a person's approval, and this deployment asks no person, so this one was refused without asking anybody (detail=%q). %s",
+		return repeatDenial(ErrEscalationRefused, "%s not attempted: an identical request earlier in this turn needed a person's approval, and this deployment asks no person, so this one was refused without asking anybody (detail=%q). %s",
 			toolName, detail, refusedGuidance)
 	case refusedByApprover:
-		return fmt.Errorf("%s not attempted: the approver model denied an identical request earlier in this turn, so this one was not put to the approver or to a person (detail=%q). %s",
+		return repeatDenial(ErrDeniedByApprover, "%s not attempted: the approver model denied an identical request earlier in this turn, so this one was not put to the approver or to a person (detail=%q). %s",
 			toolName, detail, denyGuidance)
 	default:
-		return fmt.Errorf("%s not attempted: an identical request was denied earlier in this turn, so this one was not put to a human again (detail=%q). %s",
+		return repeatDenial(ErrDeniedByUser, "%s not attempted: an identical request was denied earlier in this turn, so this one was not put to a human again (detail=%q). %s",
 			toolName, detail, denyGuidance)
 	}
 }

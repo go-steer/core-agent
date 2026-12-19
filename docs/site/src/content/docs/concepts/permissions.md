@@ -266,6 +266,28 @@ When `ask` mode prompts the user, the `Prompter` returns one of:
 
 ---
 
+## Refusal sentinels
+
+Library callers that classify failed tool calls can match the gate's refusals with `errors.Is` rather than parsing the error text the model reads ([#1723](https://github.com/go-steer/core-agent/issues/1723)):
+
+| Sentinel | Meaning |
+|---|---|
+| `ErrOutsideScope` | Path outside `PathScope` in a mode that does not prompt (`allow`, or mutating write in `apply` / policy-apply). |
+| `ErrPlanMode` | Tool call refused because the permission mode is `plan`. |
+| `ErrPlanRequired` | Mutating call refused before `record_plan` under `plan_mode: "required"`. |
+| `ErrDeniedByUser` | Call denied by the operator at the prompt (including control-plane writes and `RecordMutationVerdict`), or an in-turn repeat of it. |
+| `ErrDeniedByApprover` | Call denied by `auto` mode's approver model, or an in-turn repeat of it. |
+| `ErrNoPrompter` | Prompt required with no prompter configured (and its in-turn repeat in `auto` mode). |
+| `ErrPromptUndelivered` | Live-delivery prompt reached no attached subscriber. |
+| `ErrPromptExpired` | Prompt timed out under `approval_timeout`, or an in-turn repeat of it. |
+| `ErrEscalationRefused` | `auto` mode escalation refused under `permissions.auto.escalation: "refuse"`, or an in-turn repeat of it. |
+| `ErrSandboxDenied` | Write or shell mutation blocked by `safety.sandbox`. |
+| `ErrControlPlaneWrite` | Headless write to a privilege-bearing control-plane file. |
+
+Turn-scoped repeat refusals carry the same sentinel as the refusal that armed them, so callers counting refusals classify the repeat under the same bucket. Callers that need to distinguish a suppressed repeat from a fresh refusal (for example, to avoid re-parking a call for operator approval) can check `permissions.IsRepeatRefusal(err)`.
+
+---
+
 ## Background subagents and the gate (v1.2.0+)
 
 When `agent.WithBackgroundManager` is wired, every spawned background subagent **inherits the parent's gate by reference**. That has three consequences worth knowing:

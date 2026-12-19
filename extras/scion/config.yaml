@@ -51,15 +51,14 @@ env_template:
 # model IDs. Consumers override these in their template if they want
 # a different provider (e.g. Anthropic).
 # Tracks core-agent's tier tables (pkg/taskclass): small/medium ride
-# the cheap tier, large the mid tier, extra-large the frontier tier.
-# large and up sit on Gemini 3.x so search built-ins can coexist with
-# function tools (2.x rejects the mix; on 2.x parents core-agent now
-# degrades unGrounded rather than 400ing — #535/#546).
+# the cheap tier (gemini-4-hydrogen temporarily until gemini-4-helium
+# lands in go-steer/core-models#126), large the mid tier, extra-large
+# the frontier tier.
 model_aliases:
-  small: "gemini-3.5-flash-lite"
-  medium: "gemini-3.5-flash-lite"
-  large: "gemini-3.5-flash"
-  extra-large: "gemini-3.7-flash"
+  small: "gemini-4-hydrogen"
+  medium: "gemini-4-hydrogen"
+  large: "gemini-4-hydrogen"
+  extra-large: "gemini-4-neon"
 
 mcp:
   global_config_file: .agents/mcp.json

@@ -1609,8 +1609,8 @@ func TestSubagentsHardening_1450(t *testing.T) {
 		if err != nil {
 			t.Fatalf("buildDeclaredSubagents(tier with empty cfg.Model.Provider): %v", err)
 		}
-		if len(prov.asked) != 1 || prov.asked[0] != "gemini-3.5-flash-lite" {
-			t.Errorf("provider asked = %v, want [gemini-3.5-flash-lite]", prov.asked)
+		if len(prov.asked) != 1 || prov.asked[0] != "gemini-4-hydrogen" {
+			t.Errorf("provider asked = %v, want [gemini-4-hydrogen]", prov.asked)
 		}
 	})
 

@@ -47,12 +47,13 @@ func TestContextWindowSizeFor(t *testing.T) {
 		{"publishers/google/models/gemini-4-neon", 1_048_576},
 		{"gemini-4-neon-customtools", 1_048_576},
 		// Generated tier: exact 2^20, not the fallback's round number.
-		{"gemini-4-neon", 1_048_576},
+		{"gemini-4-neon", 1_048_576},     // taskclass frontier default (#936)
+		{"gemini-4-hydrogen", 1_048_576}, // zero-config + taskclass mid/small default (#936)
 		{"gemini-3.5-flash", 1_048_576},
-		{"gemini-3.8-flash", 1_048_576},      // priced, not yet the default (#936)
-		{"gemini-3.7-flash", 1_048_576},      // taskclass frontier default
+		{"gemini-3.8-flash", 1_048_576},      // historical 3.x flash frontier
+		{"gemini-3.7-flash", 1_048_576},      // previous frontier default
 		{"gemini-3.6-flash", 1_048_576},      // previous frontier default (#530)
-		{"gemini-3.5-flash-lite", 1_048_576}, // taskclass small default
+		{"gemini-3.5-flash-lite", 1_048_576}, // previous small default
 		{"GEMINI-3.5-FLASH-LITE", 1_048_576}, // case-insensitive like modeltier/pricing
 		{"claude-fable-5", 1_000_000},        // Mythos-class tier; 1M like the rest of the 5 family
 		{"claude-mythos-preview", 1_000_000}, // Mythos preview; 1M in generated + fallback tiers

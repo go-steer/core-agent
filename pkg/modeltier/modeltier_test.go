@@ -62,12 +62,12 @@ func TestClassify(t *testing.T) {
 		{"gemini-4-argon-cyber-permissive", modeltier.TierFrontier},  // access-gated variant
 		{"gemini-4-carbon", modeltier.TierFrontier},                  // priced (v0.15.3), NOT a default
 		{"gemini-4-carbon-cyber-permissive", modeltier.TierFrontier}, // access-gated variant
-		{"gemini-4-hydrogen", modeltier.TierFrontier},                // priced (v0.15.3), NOT a default
-		{"gemini-4-neon", modeltier.TierFrontier},                    // priced (v0.15.5), NOT a default
-		{"gemini-3.8-flash", modeltier.TierFrontier},                 // priced, not yet the default (#936)
+		{"gemini-4-hydrogen", modeltier.TierMid},                     // zero-config + taskclass mid default (#936)
+		{"gemini-4-neon", modeltier.TierFrontier},                    // taskclass frontier default (#936)
+		{"gemini-3.8-flash", modeltier.TierFrontier},                 // historical 3.x flash frontier
 		{"gemini-3.8-flash-cyber", modeltier.TierFrontier},           // Vertex-only variant (v0.15.3)
 		{"gemini-3.8-flash-09-2026", modeltier.TierFrontier},         // dated snapshot
-		{"gemini-3.7-flash", modeltier.TierFrontier},                 // taskclass frontier default
+		{"gemini-3.7-flash", modeltier.TierFrontier},                 // previous frontier default
 		{"gemini-3.7-flash-08-2026", modeltier.TierFrontier},         // dated snapshot
 		{"gemini-3.6-flash", modeltier.TierFrontier},                 // previous frontier default
 		{"gemini-3.6-flash-06-2026", modeltier.TierFrontier},         // dated snapshot
@@ -178,6 +178,8 @@ func TestIsSmall(t *testing.T) {
 		// guard should NOT fire on it; recipes shipping
 		// --small-tier-parent=allow purely to suppress a false-positive
 		// warning on 3.5-flash can drop that flag once this ships.
+		{"gemini-4-neon", false},
+		{"gemini-4-hydrogen", false},
 		{"gemini-3.5-flash", false},
 		{"gemini-3.6-flash", false},
 		{"gemini-3-pro-preview", false},

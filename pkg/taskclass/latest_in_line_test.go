@@ -39,22 +39,9 @@ type deferredPromotion struct {
 // deferredPromotions is keyed by the model ModelForTier currently
 // returns.
 // Empty is the healthy state: it means every tier default is the newest
-// model in its line. The gemini-3.6-flash → gemini-3.7-flash entry that
-// lived here was resolved by promotion, not by expiry.
-var deferredPromotions = map[string]deferredPromotion{
-	"gemini-3.7-flash": {
-		Newer: "gemini-3.8-flash",
-		Why: "gemini-3.8-flash entered the catalog on 2026-09-03 at rates and a " +
-			"window identical to 3.7-flash ($0.75/$3.75 per MTok, cached input " +
-			"$0.075, 1,048,576 input tokens), so the promotion costs nothing and " +
-			"shifts no cost ceiling or compaction threshold — but it has not been " +
-			"run against a live GKE session. #579/#580 are the precedent: an " +
-			"un-UAT'd frontier bump reached operators and had to be reverted. " +
-			"3.8-flash is priced, classified, sized and picker-selectable in the " +
-			"meantime; pin it with --model gemini-3.8-flash to do the UAT. Promote " +
-			"and drop this entry once that passes — go-steer/core-agent#936.",
-	},
-}
+// model in its line. The gemini-3.7-flash → gemini-3.8-flash entry that
+// lived here was retired when Gemini defaults moved to Gemini 4 (#936).
+var deferredPromotions = map[string]deferredPromotion{}
 
 // TestModelForTier_ReturnsLatestInLine enforces the policy documented on
 // ModelForTier: a tier default names the LATEST model in its line.
@@ -69,12 +56,12 @@ var deferredPromotions = map[string]deferredPromotion{
 // two generations behind (claude-opus-4-7 with Opus 5 shipped and
 // priced).
 //
-// SHARED LINES: for Gemini the tiers are separated by generation, not by
-// line — frontier is gemini-3.7-flash and mid is gemini-3.5-flash, both
-// on the "flash" line. Applying the rule to the lower tier would demand
-// that mid and frontier be the same model. So a line is checked once,
-// at the highest tier that claims it; lower tiers sharing that line are
-// generation-differentiated on purpose and skipped.
+// SHARED LINES: when two tiers intentionally share a line (for example,
+// Gemini mid and small both temporarily return gemini-4-hydrogen until
+// gemini-4-helium lands in go-steer/core-models#126, or earlier when
+// frontier and mid were both on the "flash" line separated by
+// generation), a line is checked once at the highest tier that claims
+// it; lower tiers sharing that line are skipped.
 func TestModelForTier_ReturnsLatestInLine(t *testing.T) {
 	// Highest tier first — the walk order is what makes the
 	// shared-line skip resolve to the right tier.
@@ -99,7 +86,7 @@ func TestModelForTier_ReturnsLatestInLine(t *testing.T) {
 			}
 			if owner, dup := claimed[line]; dup {
 				t.Logf("%s/%s: %q shares the %q line with the %s tier — "+
-					"generation-differentiated, not checked", provider, tier, got, line, owner)
+					"already checked at higher tier", provider, tier, got, line, owner)
 				continue
 			}
 			claimed[line] = tier

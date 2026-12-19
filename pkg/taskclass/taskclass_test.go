@@ -173,12 +173,12 @@ func TestModelForTier(t *testing.T) {
 		provider, tier, want string
 	}{
 		// Gemini family.
-		{"gemini", "frontier", "gemini-3.7-flash"},
-		{"gemini", "mid", "gemini-3.5-flash"},
-		{"gemini", "small", "gemini-3.5-flash-lite"},
-		{"vertex", "frontier", "gemini-3.7-flash"}, // vertex aliases gemini
-		{"vertex", "mid", "gemini-3.5-flash"},
-		{"vertex", "small", "gemini-3.5-flash-lite"},
+		{"gemini", "frontier", "gemini-4-neon"},
+		{"gemini", "mid", "gemini-4-hydrogen"},
+		{"gemini", "small", "gemini-4-hydrogen"},
+		{"vertex", "frontier", "gemini-4-neon"}, // vertex aliases gemini
+		{"vertex", "mid", "gemini-4-hydrogen"},
+		{"vertex", "small", "gemini-4-hydrogen"},
 
 		// Anthropic family.
 		{"anthropic", "frontier", "claude-opus-5-5"},
@@ -229,8 +229,8 @@ func TestModelForTier_ConsistentWithSmallModelDefaulters(t *testing.T) {
 	cases := []struct {
 		provider, want string
 	}{
-		{"gemini", "gemini-3.5-flash-lite"},
-		{"vertex", "gemini-3.5-flash-lite"},
+		{"gemini", "gemini-4-hydrogen"},
+		{"vertex", "gemini-4-hydrogen"},
 		{"anthropic", "claude-haiku-5-5"},
 		{"anthropic-vertex", "claude-haiku-5-5"},
 	}

@@ -248,7 +248,7 @@ GOOGLE_GENAI_USE_VERTEXAI=true \
 
 ### Injected auth — sandboxes with an egress gateway (v3.1+)
 
-Some sandboxes never hold a Google credential: an egress gateway outside the sandbox replaces the `Authorization` header on the wire with a real token, and the pod has no ADC, no metadata server, and nothing worth snapshotting. [Agent Substrate](https://github.com/agent-substrate/substrate), which runs [AX](https://github.com/google/ax) tasks, is the shipped case ([`examples/deploy/ax`](https://github.com/go-steer/core-agent/tree/main/examples/deploy/ax)). In that environment the ADC chain above fails at startup.
+Some sandboxes never hold a Google credential: an egress gateway outside the sandbox replaces the `Authorization` header on the wire with a real token, and the pod has no ADC, no metadata server, and nothing worth snapshotting. [Agent Substrate](https://github.com/agent-substrate/substrate), which runs [AX](https://github.com/google/ax) tasks (deployed via [go-steer/shipmind](https://github.com/go-steer/shipmind)), is the shipped case. In that environment the ADC chain above fails at startup.
 
 Set `CORE_AGENT_GOOGLE_AUTH=injected` and every Google client skips ADC detection entirely and sends `Authorization: Bearer placeholder` on each request — the gateway only rewrites a header that is already present. It applies to all four Google credential paths at once: `vertex`, `anthropic-vertex`, [provider profiles](#provider-profiles) with `auth: google_adc` such as `vertex-maas`, and HTTP MCP servers with [`auth.google_oauth`](/concepts/mcp/#authgoogle_oauth--google-oauth-access-tokens-adc). Three things to know:
 

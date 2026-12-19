@@ -160,9 +160,7 @@ Config-only counterpart: the published binary serving two bearer-token users fro
 
 core-agent as a long-lived Cloud Run service: IAM-gated HTTPS, Vertex runtime service account, Dockerfile + prebuilt-image path.
 
-### [`deploy/ax`](https://github.com/go-steer/core-agent/tree/main/examples/deploy/ax)
-
-core-agent as an [AX](https://github.com/google/ax) task on [Agent Substrate](https://github.com/agent-substrate/substrate): a three-binary image (AX's `ax-task-runner` built from a pinned commit, a small `ax-agent-entry` wrapper, and `core-agent` with the `gke-platform-agent` recipe baked in), a one-shot `task.yaml`, and a `task-serve.yaml` that runs the headless attach daemon (`--no-repl --attach-listen`, SQLite session store on `/workspace`) so sessions survive the sandbox's suspend/resume. Credentials never enter the pod: `CORE_AGENT_GOOGLE_AUTH=injected` makes every Google client send a placeholder bearer for the egress gateway to replace ([providers › Injected auth](/concepts/providers/#injected-auth--sandboxes-with-an-egress-gateway-v31)). Ported from go-steer/mast as the first step of the [one-harness fold](https://github.com/go-steer/core-agent/blob/main/docs/mast-fold-design.md); a weekly `ax-pin-check` workflow watches upstream AX for runner-contract drift.
+> Looking for AX / Agent Substrate deployment? That stack now lives in [go-steer/shipmind](https://github.com/go-steer/shipmind) (using core-agent's `CORE_AGENT_GOOGLE_AUTH=injected` and `attach.allowed_hosts` runtime support).
 
 ### [`gke-troubleshoot-agent`](https://github.com/go-steer/core-agent/tree/main/examples/gke-troubleshoot-agent)
 

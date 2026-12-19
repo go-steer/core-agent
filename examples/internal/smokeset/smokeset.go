@@ -118,8 +118,6 @@ var Entries = []Entry{
 	{Name: "bouncer-preflight", Disposition: Skip,
 		Reason: "needs GOOGLE_API_KEY, and its logic is already covered by its own go tests in the same directory"},
 	{Name: "compose-multi-session", Disposition: Run},
-	{Name: "deploy/ax/entrypoint", Disposition: Skip,
-		Reason: "the AX task-runner wrapper, not a library example: it takes the agent command after `--` and exits 2 without one, and when booted with --wait-for-egress blocks on AX's egress proxy; its own unit tests cover the exit-code, done-marker and egress-wait paths"},
 	{Name: "embed/recipe", Disposition: Run},
 	{Name: "embed/slim", Disposition: Run},
 	{Name: "parallel-spawn", Disposition: Run},
@@ -153,9 +151,8 @@ func (e Entry) Bound() time.Duration {
 
 // Discover lists the example programs in examplesDir: every directory
 // under it, at any depth, holding a main.go. Names are slash-separated
-// paths relative to examplesDir (`basic`, `embed/slim`,
-// `deploy/ax/entrypoint`), which is also the form `go build
-// ./examples/<name>` takes.
+// paths relative to examplesDir (`basic`, `embed/slim`), which is also
+// the form `go build ./examples/<name>` takes.
 //
 // main.go is the rule rather than "any Go file" or "any directory"
 // because it is what makes a directory a runnable program. Several

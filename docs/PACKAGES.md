@@ -9,7 +9,6 @@ Regenerate with `dev/tools/verify-code-map --write`. For volatile metrics (direc
 |---|---|---|---|
 | `cmd/core-agent` | `main` |  | Command core-agent is the reference CLI and daemon host for the core-agent runtime, wiring configuration, model providers, built-in and MCP tools, permissions, durable sessions, and remote attach. |
 | `cmd/core-agent-tui` | `main` |  | Command core-agent-tui is the operator-facing TUI consumer of attach-mode — the remote client for an agent running elsewhere (on a workstation, in a K8s pod, or as a peer-registered fleet member). |
-| `dev/ax-pin-check` | `main` |  | Command ax-pin-check compares examples/deploy/ax's pinned AX runner commits (.ax-ref on google/ax and .ax-fork-ref on mastersingh24/ax) against upstream and fork main branches, and renders the job summary and rolling-issue body used by .github/workflows/ax-pin-check.yml (#1410). |
 | `dev/code-map` | `main` |  | Command code-map generates and verifies docs/PACKAGES.md from `go list ./...`, package comments, and dev/api-surface.txt, and prints volatile package graph metrics on demand. |
 | `dev/coretui-guard-check` | `main` |  | Command coretui-guard-check holds the capability-guard lists in cmd/core-agent/coretui_guards.go and internal/coretuiremote/guards.go exhaustive against the core-tui this repo actually pins. |
 | `dev/corevcs-pin-check` | `main` |  | Command corevcs-pin-check verifies that the go-steer/core-vcs pin in go.mod resolves cleanly, that every exported interface in github.com/go-steer/core-vcs/vcs and every provider package in github.com/go-steer/core-vcs/providers/* is accounted for by a compile-time `var _` guard in pkg/tools/vcs/guards.go, and that no `var _` guard against corevcs lives outside pkg/tools/vcs/guards.go (#1490). |
@@ -38,8 +37,6 @@ Regenerate with `dev/tools/verify-code-map --write`. For volatile metrics (direc
 | `examples/basic` | `main` |  | Example: minimal multi-turn agent using the core-agent library directly (no CLI). |
 | `examples/bouncer-preflight` | `main` |  | Example: the generator + checker half of gke-demos/bouncer, ported onto core-agent as a Go library. |
 | `examples/compose-multi-session` | `main` |  | Example: assemble a multi-session attach daemon from pkg/compose — the #386 story. |
-| `examples/deploy/ax` | `test-only` |  | Package ax_test validates the AX deployment example's task manifests, runner contract pins, and entrypoint integration. |
-| `examples/deploy/ax/entrypoint` | `main` |  | Command ax-agent-entry runs a one-shot core-agent turn as an AX task command. |
 | `examples/embed/recipe` | `main` |  | Command recipe is the reference one-call recipe embedder for core-agent (#1404). |
 | `examples/embed/slim` | `main` |  | Command slim is the reference slim-embed consumer for core-agent (#1397). |
 | `examples/gke-platform-agent` | `test-only` |  | Tests for the gated-apply content root (#1105, box A6 of #1042) — the sibling recipe under gated-apply/ that lets this agent apply the fix it diagnosed instead of proposing it. |

@@ -2280,7 +2280,7 @@ PY
   expect_paths "composite action edit (fail closed)" true false ".github/actions/classify-changes/action.yml"
   expect_paths "unknown file (fail closed)" true false "Makefile"
   expect_paths "empty file list (fail closed)" true false
-  expect_paths "non-root Dockerfile (fail closed)" true false "examples/deploy/ax/Dockerfile"
+  expect_paths "non-root Dockerfile (fail closed)" true false "extras/scion/Dockerfile"
   expect_paths "traversal path (fail closed)" true false "../CONTRIBUTING.md"
   expect_paths "leading slash (fail closed)" true false "/CONTRIBUTING.md"
 

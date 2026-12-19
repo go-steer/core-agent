@@ -153,19 +153,3 @@ func TestDiscoverSeesNestedPrograms(t *testing.T) {
 		t.Fatalf("Discover = %v, want %v", got, want)
 	}
 }
-
-// TestDiscoverAccountsForTheAXEntrypoint is the concrete instance: the
-// program this rule was missing must be visible to the accounting test
-// in the real tree, so that its Skip row is load-bearing.
-func TestDiscoverAccountsForTheAXEntrypoint(t *testing.T) {
-	found, err := smokeset.Discover(examplesDir)
-	if err != nil {
-		t.Fatalf("discover: %v", err)
-	}
-	for _, n := range found {
-		if n == "deploy/ax/entrypoint" {
-			return
-		}
-	}
-	t.Fatalf("Discover(%s) = %v; does not include deploy/ax/entrypoint", examplesDir, found)
-}

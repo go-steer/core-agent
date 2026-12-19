@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Frozen cross-boundary import edges (docs/code-map-design.md#CM-6, #CM-8).
+# Frozen cross-boundary import edges (docs/archive/code-map-design.md#CM-6, #CM-8).
 #
 # Status: draft verdicts (CM-8, #1687) — awaiting maintainer sign-off.
 # Signed off: PENDING (@mastersingh24, YYYY-MM-DD, <short-sha>)
@@ -20,7 +20,7 @@
 # Format:
 #   <category> <from-pkg> -> <to-pkg> # <verdict> — <reason>
 #
-# Verdicts (docs/code-map-design.md#CM-8):
+# Verdicts (docs/archive/code-map-design.md#CM-8):
 #   intended — <one-sentence reason the edge is deliberate>
 #   debt (<issue>) — <one-sentence reason and cleanup target>
 #
@@ -32,7 +32,7 @@
 #                            importing an unsupported package.
 #
 # Every entry MUST carry a non-empty `# <reason>` comment so adding a new
-# edge records why it is needed (docs/code-map-design.md, settled decision 17).
+# edge records why it is needed (docs/archive/code-map-design.md, settled decision 17).
 #
 # Enforced bidirectionally by internal/testutil/imports_test.go
 # (TestCrossBoundaryEdgeRatchet):

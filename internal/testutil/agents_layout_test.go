@@ -30,7 +30,7 @@ import (
 // Subpackage paths like `pkg/agent/autonomous` populate group 2 and are ignored.
 var pkgInlineRefRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_/-])pkg/([A-Za-z0-9_-]+)(?:/([A-Za-z0-9_-]+))?`)
 
-// TestAgentsMDLayoutCoversPkgDirs enforces docs/code-map-design.md#CM-4:
+// TestAgentsMDLayoutCoversPkgDirs enforces docs/archive/code-map-design.md#CM-4:
 // every top-level directory under pkg/ must be named in AGENTS.md's
 // `## Layout` block (either as a leading `<name>/` entry or as an inline
 // `pkg/<name>` alias), and every top-level pkg/ directory named there must
@@ -70,7 +70,7 @@ func TestAgentsMDLayoutCoversPkgDirs(t *testing.T) {
 		t.Fatalf("parse AGENTS.md layout block: %v", err)
 	}
 	for _, dir := range missing {
-		t.Errorf("top-level directory pkg/%s is missing from AGENTS.md `## Layout` block (see docs/code-map-design.md#CM-4)", dir)
+		t.Errorf("top-level directory pkg/%s is missing from AGENTS.md `## Layout` block (see docs/archive/code-map-design.md#CM-4)", dir)
 	}
 	for _, dir := range extra {
 		t.Errorf("AGENTS.md `## Layout` block names pkg/%s, which does not exist under pkg/", dir)

@@ -559,7 +559,7 @@ EOF
     echo "verify-go-toolchain: jq is required for the stdlib scan" >&2
     return 1
   fi
-  ensure_tool govulncheck golang.org/x/vuln/cmd/govulncheck@latest
+  ensure_tool govulncheck "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
 
   # Scan the exact main package and build settings recorded in the binary
   # using source-mode govulncheck under the binary's own Go version (#1672).

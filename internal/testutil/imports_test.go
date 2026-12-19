@@ -79,7 +79,7 @@ func (e crossBoundaryEdge) String() string {
 }
 
 // TestImportRules enforces the six written architectural import rules
-// cataloged in docs/code-map-design.md#CM-5. Each rule declares whether it
+// cataloged in docs/archive/code-map-design.md#CM-5. Each rule declares whether it
 // inspects direct imports or transitive dependencies and cites its source
 // document or code comment on failure.
 func TestImportRules(t *testing.T) {
@@ -160,7 +160,7 @@ func TestImportRules(t *testing.T) {
 	}
 }
 
-// TestCrossBoundaryEdgeRatchet enforces docs/code-map-design.md#CM-6:
+// TestCrossBoundaryEdgeRatchet enforces docs/archive/code-map-design.md#CM-6:
 // every pkg/ -> top-level internal/ import (excluding intra-subtree
 // pkg/.../internal/... packages) and every promised -> unsupported import
 // (classified by dev/api-surface.txt) must be listed in
@@ -185,7 +185,7 @@ func TestCrossBoundaryEdgeRatchet(t *testing.T) {
 
 	for _, e := range unlisted {
 		t.Errorf(
-			"unlisted cross-boundary edge %q: remove the import or add an entry with `# <reason>` to dev/cross-boundary-edges.txt (see docs/code-map-design.md#CM-6)",
+			"unlisted cross-boundary edge %q: remove the import or add an entry with `# <reason>` to dev/cross-boundary-edges.txt (see docs/archive/code-map-design.md#CM-6)",
 			e,
 		)
 	}

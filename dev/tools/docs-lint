@@ -205,7 +205,7 @@ check_design_doc_status() {
   )
 }
 
-# Check 6: doc-reference gate (#1681, docs/code-map-design.md#CM-3).
+# Check 6: doc-reference gate (#1681, docs/archive/code-map-design.md#CM-3).
 #
 # Every docs/*.md path cited in a non-test Go comment or in AGENTS.md must
 # resolve to an existing file. Runs here rather than in the Go-only CI lane

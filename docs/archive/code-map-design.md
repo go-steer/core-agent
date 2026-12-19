@@ -1,8 +1,7 @@
 # Code map: a generated package table, doc gates and enforced import rules
 
-**Status:** proposed, 2026-12-16 (refreshed from 2026-11-20 draft). Nothing here
-is built. Tracking issue: [#1680](https://github.com/go-steer/core-agent/issues/1680).
-Numbers were measured at `b2bcf065` and each one is reproducible with the
+**Status:** shipped ([#1680](https://github.com/go-steer/core-agent/issues/1680), #1690–#1699). Originally proposed 2026-12-16 (refreshed from 2026-11-20 draft).
+Numbers below were measured at `b2bcf065` and each one is reproducible with the
 command or method named next to it.
 
 ## TL;DR
@@ -23,7 +22,7 @@ The plan, in the order it lands:
    layout block.
 2. **Generate one package table** from `go list` and the existing package
    comments, commit it at `docs/PACKAGES.md`, and link it from
-   [`DESIGN.md`](./DESIGN.md). No model writes any of it.
+   [`DESIGN.md`](../DESIGN.md). No model writes any of it.
 3. **Turn the six written import rules into a test**, and freeze today's 32
    cross-boundary edges in an allowlist so a new one needs a stated reason.
 4. **Have a human sign off the parts a graph cannot produce**: a refreshed
@@ -151,9 +150,9 @@ less than four months. The fix has to be a check.
 ### Inherited from existing repo rules
 
 1. **`docs/DESIGN.md` is the architectural entry point.** Source:
-   [`docs/README.md`](./README.md). The code map hangs off its layout section.
+   [`docs/README.md`](../README.md). The code map hangs off its layout section.
 2. **`dev/api-surface.txt` is the classification of `pkg/` packages.** Source:
-   [`compatibility-policy.md`](./compatibility-policy.md), settled decisions 1
+   [`compatibility-policy.md`](../compatibility-policy.md), settled decisions 1
    and 2. The table reads it and introduces no second classification.
 3. **`unsupported` packages do not move under `internal/` before v4.0.**
    Source: `compatibility-policy.md`, out of scope. The `promised` →
@@ -162,7 +161,7 @@ less than four months. The fix has to be a check.
 4. **A check is a script in `dev/tools/`, a one-line delegator in
    `dev/ci/presubmits/`, an entry in `dev/tools/ci`, and a CI step. Real logic
    goes in a Go program under `dev/`.** Source:
-   [`dev/README.md`](../dev/README.md), "Adding a check";
+   [`dev/README.md`](../../dev/README.md), "Adding a check";
    `TestEveryPresubmitHasACIStep` enforces the CI step.
 5. **`AGENTS.md` holds rules and pointers and stays short.** Source: its own
    preamble. The package table does not go there.

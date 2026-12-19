@@ -18,7 +18,7 @@
 # stricter linters (revive, exhaustruct, etc.) once the baseline is clean
 # and we have a feel for what's worth enforcing. Import-boundary rules
 # live in internal/testutil/imports_test.go over `go list` (see
-# docs/code-map-design.md#CM-5).
+# docs/archive/code-map-design.md#CM-5).
 #
 # Two of the enabled linters — funlen and gocognit — are a *ratchet*
 # rather than a standard, and their thresholds are meant to be lowered

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Verify that every Go symbol named in docs/flows/*.md resolves via `go doc`.
-# See docs/code-map-design.md#CM-9 (#1688).
+# See docs/archive/code-map-design.md#CM-9 (#1688).
 #
 # Modes:
 #

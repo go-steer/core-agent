@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Verify that docs/PACKAGES.md matches `go list ./...`, package comments, and
-# dev/api-surface.txt. See docs/code-map-design.md#CM-1 (#1684).
+# dev/api-surface.txt. See docs/archive/code-map-design.md#CM-1 (#1684).
 #
 # Modes:
 #

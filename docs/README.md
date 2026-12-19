@@ -53,7 +53,6 @@ live in [`archive/`](archive/).
 - [`mcp-credential-resolution-design.md`](mcp-credential-resolution-design.md) — **proposed**: per-MCP-server credential resolution (pluggable providers + Auth Manager)
 - [`selfdev-historical-replay-design.md`](selfdev-historical-replay-design.md) — **proposed**: historical replay corpus of past fix/feature tasks scored against behavioural oracles ([#1116](https://github.com/go-steer/core-agent/issues/1116), [#1332](https://github.com/go-steer/core-agent/issues/1332))
 - [`transcript-archival-design.md`](transcript-archival-design.md) — **proposed**: attach-mode transcript archival and export
-- [`code-map-design.md`](code-map-design.md) — **proposed**: a generated package table (`docs/PACKAGES.md`) linked from `DESIGN.md`, CI gates for package comments, doc paths cited in Go comments and written import rules, and human-signed flow walkthroughs ([#1680](https://github.com/go-steer/core-agent/issues/1680))
 - [`purser/docs/DESIGN.md`](https://github.com/go-steer/purser/blob/main/docs/DESIGN.md) — **proposed** (lives in [go-steer/purser](https://github.com/go-steer/purser)): extracting `pkg/auth` into a shared SPIFFE/mTLS/OIDC module
 
 ## Research, friction logs & assessments
@@ -74,6 +73,7 @@ live in [`archive/`](archive/).
 
 ### Shipped designs & milestone plans (`Status: shipped`)
 
+- [`archive/code-map-design.md`](archive/code-map-design.md) — **shipped**: a generated package table (`docs/PACKAGES.md`) linked from `DESIGN.md`, CI gates for package comments, doc paths cited in Go comments and written import rules, and human-signed flow walkthroughs ([#1680](https://github.com/go-steer/core-agent/issues/1680))
 - [`archive/webui-packaging-design.md`](archive/webui-packaging-design.md) — **shipped (Option C)**: retired embedded `mast-web` assets, release-time tarball fetch, `--ui` / `--ui-dir` flags, and `attach.Options.UI` / `/ui/*` serving; `ghcr.io/go-steer/mast-web` and standalone `mast-web-server` are the supported Web UI deployments ([#1711](https://github.com/go-steer/core-agent/issues/1711))
 - [`archive/daily-cost-cap-design.md`](archive/daily-cost-cap-design.md) — **shipped**: process-wide rolling 24-hour cost cap (`agent.max_daily_cost_usd` / `--max-daily-cost-usd`) backed by `eventlog.SpendStore.FoldSince` with an in-memory rolling-24h fallback ([#1275](https://github.com/go-steer/core-agent/issues/1275))
 - [`archive/changelog-fragments-design.md`](archive/changelog-fragments-design.md) — **shipped**: replace direct PR edits to `CHANGELOG.md` with per-PR fragments under `changelog.d/`, folded at tag time by `cut-dev-tag.sh` and `cut-ga-tag.sh` ([#1619](https://github.com/go-steer/core-agent/issues/1619))

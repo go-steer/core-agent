@@ -15,7 +15,7 @@
 
 # Every Go package in `./...` has a non-empty package comment attached to
 # its `package` clause (reading `_test.go` files when a package has no
-# non-test Go files). See docs/code-map-design.md#CM-2 (#1682).
+# non-test Go files). See docs/archive/code-map-design.md#CM-2 (#1682).
 #
 # Modes:
 #

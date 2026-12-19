@@ -50,7 +50,7 @@ type packageMetrics struct {
 }
 
 // writtenImportRules encodes the six written import rules documented in
-// docs/code-map-design.md (and enforced by internal/testutil/imports_test.go)
+// docs/archive/code-map-design.md (and enforced by internal/testutil/imports_test.go)
 // as seven directional entries, splitting the symmetric pkg/mcp <-> pkg/skills
 // rule into both directions. The permissions/ADK rule is direct here per
 // settled decision 16 (transitive decoupling is tracked in #1689); the

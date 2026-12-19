@@ -72,6 +72,23 @@ func TestPinCreditAgreesWithBash(t *testing.T) {
 		{"real pin in a dispatched double-quoted string", `cmd="\"${BIN}\" -c /x.json -p \"hi there\""` + "\n" + `bash -c "$cmd"`},
 		{"real pin after a hex-quoted prompt", `bash -c $'"$CORE_AGENT" -p \x22it\x27s\x22 -c /x.json'`},
 		{"real pin in a single-quoted command string", `bash -c '"$CORE_AGENT" -p "a \" b" -c /x.json'`},
+		// #1265. Comments in nested content must not credit a `-c` after `#`,
+		// while a `#` inside quotes or mid-word is not a comment.
+		{"comment in single-quoted bash -c", `bash -c '"$CORE_AGENT" -p hi # -c /x.json'`},
+		{"comment in tmux-style dispatched string", `cmd="cd /tmp && '${BIN}' -p hi # -c /x.json"` + "\n" + `bash -c "$cmd"`},
+		{"hash inside double quotes in nested bash -c", `bash -c '"$CORE_AGENT" -p "hi # there" -c /x.json'`},
+		{"mid-word hash in nested bash -c", `bash -c '"$CORE_AGENT" -p hi#there -c /x.json'`},
+		// #1265. Escaped space glues `-c` onto the previous argument.
+		{"escaped space before -c in nested bash -c", `bash -c '"$CORE_AGENT" -p a\ -c /x.json'`},
+		// #1265. Nested backticks, third-level nesting, and `${…}` in double quotes.
+		// Quote the backtick output so echo preserves one ARG<…> per line for the oracle.
+		{"backtick inside dispatched double-quoted string (pinned)", "cmd=\"echo \\\"\\`\\\"\\$CORE_AGENT\\\" -c /x.json -p hi\\`\\\"\"\nbash -c \"$cmd\""},
+		{"backtick inside dispatched double-quoted string (unpinned)", "cmd=\"echo \\\"\\`\\\"\\$CORE_AGENT\\\" -p hi # -c /x.json\\`\\\"\"\nbash -c \"$cmd\""},
+		{"backtick inside command substitution with comment", "x=$(echo \"`\"$CORE_AGENT\" -p hi # -c /x.json`\"); printf '%s\\n' \"$x\""},
+		{"backtick inside command substitution (pinned)", "x=$(echo \"`\"$CORE_AGENT\" -c /x.json -p hi`\"); printf '%s\\n' \"$x\""},
+		{"third-level nesting with comment", `outer="bash -c '\"${CORE_AGENT}\" -p hi # -c /x.json'"` + "\n" + `bash -c "$outer"`},
+		{"third-level nesting (pinned)", `outer="bash -c '\"${CORE_AGENT}\" -c /x.json -p hi'"` + "\n" + `bash -c "$outer"`},
+		{"param expansion in double quotes before pinned call", "x=\"${y:-'\"'}\"\n\"${CORE_AGENT}\" -c /x.json -p hi"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -240,6 +257,19 @@ func TestAPinAfterAQuotingConstructIsStillCredited(t *testing.T) {
 			"x=$(cat <<'EOF'\nit's\nEOF\n)\n# it's"},
 		{"top-level heredoc with no space after a quoted redirect target",
 			"tee \"$f\"<<EOF >/dev/null\nit's prose\nEOF"},
+		// #1265: `${…}` and backticks inside double quotes or substitutions.
+		{"parameter expansion with quoted double quote in double quotes",
+			"x=\"${y:-'\"'}\""},
+		{"parameter expansion with double-quoted brace in double quotes",
+			"x=\"${y:-\"}\"}\""},
+		{"nested parameter expansion in double quotes",
+			"x=\"${y:-${z:-'\"'}}\""},
+		{"parameter expansion with ANSI-C quote in double quotes",
+			"x=\"${y:-$'}\"'}\""},
+		{"backtick with bare paren inside command substitution",
+			"x=$(echo `case a in a) echo hi;; esac`)"},
+		{"backtick with single-quoted double quote inside double quotes",
+			"x=\"`echo '\"'`\""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -277,5 +307,37 @@ func TestDoubleQuotesOpenAFreshContextAtSubstitution(t *testing.T) {
 	}
 	if len(words) != 2 || words[0] != `x="$(echo "it's")"` || words[1] != "y" {
 		t.Fatalf("lexed as %q; want [x=\"$(echo \"it's\")\" y]", words)
+	}
+}
+
+// #1265. lexPlain is the depth-limit fallback past maxScanDepth; even
+// there, an unquoted `#` comment must not credit a `-c` after it, while
+// a `#` inside quotes or mid-word must not swallow a real pin.
+func TestLexPlainCommentHandling(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		text   string
+		pinned bool
+	}{
+		{"comment after command", `"$CORE_AGENT" -p hi # -c /x.json`, false},
+		{"hash inside double quotes", `"$CORE_AGENT" -p "hi # there" -c /x.json`, true},
+		{"mid-word hash", `"$CORE_AGENT" -p hi#there -c /x.json`, true},
+		{"escaped hash", `"$CORE_AGENT" -p \# -c /x.json`, true},
+		{"escaped-space-glued hash before pin", `"$CORE_AGENT" -p a\ # -c /x.json`, true},
+		{"escaped-space-glued hash before invocation", `echo a\ #; "$CORE_AGENT" -p hi`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var got []Invocation
+			analyze("t.sh", lexPlain(tc.text, 1), &got)
+			if len(got) != 1 {
+				t.Fatalf("found %d invocation(s), want 1: %+v", len(got), got)
+			}
+			if got[0].Pinned != tc.pinned {
+				t.Errorf("Pinned = %v, want %v (args: %s)", got[0].Pinned, tc.pinned, got[0].Args)
+			}
+		})
 	}
 }

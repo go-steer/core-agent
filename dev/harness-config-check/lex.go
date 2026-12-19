@@ -27,10 +27,10 @@ type tok struct {
 	line  int
 	sep   bool
 	spans []span // quoted / substituted interiors, to be scanned as code
-	// quoted is set by lexPlain when the word began inside a quote of
-	// the text being scanned. Only the *pin* side reads it — see
-	// classify. lexShell never sets it, because at the top level a
-	// quoted argument is one whole token and a `-c` inside it cannot
+	// quoted is set by lexPlain (the depth-limit fallback) when the word
+	// began inside a quote of the text being scanned. Only the *pin* side
+	// reads it — see classify. lexShell never sets it, because it keeps
+	// each quoted argument as one whole token and a `-c` inside it cannot
 	// appear as a token of its own.
 	quoted bool
 	// pend holds heredocs opened inside one of this word's
@@ -184,6 +184,14 @@ func lexWord(src string, i, line int) (tok, int, int) {
 				t.pend = append(t.pend, hd...)
 				t.spans = append(t.spans, span{text: src[i+2 : min(j, n)], line: l})
 				i = min(j+1, n)
+			case i+1 < n && src[i+1] == '{':
+				l := line
+				var j int
+				var hd []pending
+				j, line, hd = skipParamExpansion(src, i+2, line)
+				t.pend = append(t.pend, hd...)
+				t.spans = append(t.spans, span{text: src[i+2 : min(j, n)], line: l})
+				i = min(j+1, n)
 			case i+1 < n && src[i+1] == '\'':
 				// ANSI-C quoting (#1241): `\'` does not close it. The
 				// interior is recorded like a single-quoted span so a
@@ -205,13 +213,9 @@ func lexWord(src string, i, line int) (tok, int, int) {
 				i++
 			}
 		case '`':
-			j, l := i+1, line
-			for j < n && src[j] != '`' {
-				if src[j] == '\n' {
-					line++
-				}
-				j++
-			}
+			l := line
+			var j int
+			j, line = skipBackticks(src, i+1, line)
 			t.spans = append(t.spans, span{text: unescapeBackticks(src[i+1 : min(j, n)]), line: l})
 			i = min(j+1, n)
 		default:
@@ -256,16 +260,19 @@ func heredocOperatorWord(word string) string {
 			}
 			i += k + 2
 		case c == '`':
-			k := strings.IndexByte(word[i+1:], '`')
-			if k < 0 {
+			j, _ := skipBackticks(word, i+1, 0)
+			if j >= n {
 				return ""
 			}
-			i += k + 2
+			i = j + 1
 		case c == '"':
 			j, _, _ := skipDoubleQuoted(word, i+1, 0)
 			i = j + 1
 		case c == '$' && i+1 < n && word[i+1] == '(':
 			j, _, _ := skipSubstitution(word, i+2, 0)
+			i = j + 1
+		case c == '$' && i+1 < n && word[i+1] == '{':
+			j, _, _ := skipParamExpansion(word, i+2, 0)
 			i = j + 1
 		case c == '$' && i+1 < n && word[i+1] == '\'':
 			j, _ := skipANSIC(word, i+2, 0)
@@ -286,18 +293,18 @@ func heredocOperatorWord(word string) string {
 // skipDoubleQuoted scans from just inside an opening `"` to its closing
 // `"`, returning that index (or len(src)) and the updated line.
 //
-// A `$(` inside double quotes opens a FRESH quoting context in bash: in
-// `"$(cmd "arg")"` the inner quotes belong to the substitution, and the
-// outer string ends at the last `"`. Scanning straight to the next `"`
-// — what this did before #1209 — closes the outer string inside the
-// substitution and leaves the rest of the file with inverted quote
-// parity. On dev/uat/self-dev/run.sh that let an apostrophe in a later
-// comment decide whether two pinned invocations were credited, and the
-// nested-substitution oracle case shows the same skew dropping an
-// invocation from the scan entirely, which is the fatal direction for a
-// violation scanner.
+// A `$(`, `${` or backtick inside double quotes opens a nested quoting
+// context in bash: in `"$(cmd "arg")"` and `"${y:-'"'}"` the inner
+// quotes belong to the expansion, and the outer string ends at the last
+// `"`. Scanning straight to the next `"` — what this did before #1209 /
+// #1265 — closes the outer string inside the expansion and leaves the
+// rest of the file with inverted quote parity. On dev/uat/self-dev/run.sh
+// that let an apostrophe in a later comment decide whether two pinned
+// invocations were credited, and the nested-substitution oracle case
+// shows the same skew dropping an invocation from the scan entirely,
+// which is the fatal direction for a violation scanner.
 //
-// It also returns the heredocs its substitutions opened and left unread;
+// It also returns the heredocs its expansions opened and left unread;
 // see skipSubstitution.
 func skipDoubleQuoted(src string, j, line int) (int, int, []pending) {
 	n := len(src)
@@ -310,14 +317,30 @@ func skipDoubleQuoted(src string, j, line int) (int, int, []pending) {
 			}
 			j += 2
 			continue
+		case src[j] == '`':
+			j, line = skipBackticks(src, j+1, line)
+			if j < n {
+				j++
+			}
+			continue
 		case src[j] == '$' && j+1 < n && src[j+1] == '$':
-			j += 2 // the PID, so a `(` after it opens nothing
+			j += 2 // the PID, so a `(`, `{` or `'` after it opens nothing
 			continue
 		case src[j] == '$' && j+1 < n && src[j+1] == '(':
 			var hd []pending
 			j, line, hd = skipSubstitution(src, j+2, line)
 			left = append(left, hd...)
-			j++ // past the closing ')'
+			if j < n {
+				j++ // past the closing ')'
+			}
+			continue
+		case src[j] == '$' && j+1 < n && src[j+1] == '{':
+			var hd []pending
+			j, line, hd = skipParamExpansion(src, j+2, line)
+			left = append(left, hd...)
+			if j < n {
+				j++ // past the closing '}'
+			}
 			continue
 		case src[j] == '\n':
 			line++
@@ -327,16 +350,93 @@ func skipDoubleQuoted(src string, j, line int) (int, int, []pending) {
 	return j, line, left
 }
 
+// skipBackticks scans from just inside an opening “ ` “ to its closing
+// unescaped “ ` “, returning that index (or len(src)) and the updated
+// line. Inside backticks a backslash escapes the next byte, so `\“ does
+// not close the substitution.
+func skipBackticks(src string, j, line int) (int, int) {
+	n := len(src)
+	for j < n && src[j] != '`' {
+		if src[j] == '\\' && j+1 < n {
+			if src[j+1] == '\n' {
+				line++
+			}
+			j += 2
+			continue
+		}
+		if src[j] == '\n' {
+			line++
+		}
+		j++
+	}
+	return j, line
+}
+
+// skipParamExpansion scans from just inside `${` to its matching `}`,
+// returning that index (or len(src)) and the updated line. Inside
+// `${…}` — even inside double quotes — bash recognises `'…'`, `"…"`,
+// `$'…'`, `$(…)`, backticks, nested `${…}`, and backslash escapes, so
+// quotes and braces inside them cannot close the expansion or its
+// enclosing double-quoted string early (#1265).
+func skipParamExpansion(src string, j, line int) (int, int, []pending) {
+	n := len(src)
+	var left []pending
+	for j < n && src[j] != '}' {
+		switch c := src[j]; {
+		case c == '\\' && j+1 < n:
+			if src[j+1] == '\n' {
+				line++
+			}
+			j += 2
+			continue
+		case c == '\'':
+			j++
+			for j < n && src[j] != '\'' {
+				if src[j] == '\n' {
+					line++
+				}
+				j++
+			}
+		case c == '"':
+			var hd []pending
+			j, line, hd = skipDoubleQuoted(src, j+1, line)
+			left = append(left, hd...)
+		case c == '`':
+			j, line = skipBackticks(src, j+1, line)
+		case c == '$' && j+1 < n && src[j+1] == '$':
+			j += 2
+			continue
+		case c == '$' && j+1 < n && src[j+1] == '\'':
+			j, line = skipANSIC(src, j+2, line)
+		case c == '$' && j+1 < n && src[j+1] == '(':
+			var hd []pending
+			j, line, hd = skipSubstitution(src, j+2, line)
+			left = append(left, hd...)
+		case c == '$' && j+1 < n && src[j+1] == '{':
+			var hd []pending
+			j, line, hd = skipParamExpansion(src, j+2, line)
+			left = append(left, hd...)
+		case c == '\n':
+			line++
+		}
+		if j < n {
+			j++
+		}
+	}
+	return j, line, left
+}
+
 // unescapeDQ removes one level of double-quote escaping from the
 // interior of a "…" string: `\"`, `\\`, `\$` and "\`", the only bytes a
 // backslash escapes there. What remains is the text a later
-// `bash -c "$cmd"` receives. quoteMask treats a backslash as an escape,
-// so the raw interior of `cmd="'$B' -p \"explain -c x.json\""` would hide
-// the quotes around the prompt and credit its -c as a pin (#1241).
+// `bash -c "$cmd"` receives. Without this, the raw interior of
+// `cmd="'$B' -p \"explain -c x.json\""` would keep `\"` as an escaped
+// quote instead of a real one and credit its -c as a pin (#1241).
 //
 // A `$(…)` inside the string is copied as written: it opens a fresh
 // quoting context, and its backslashes are its own. A backslash-newline
-// is left for lexPlain to join, so line numbers do not move.
+// is left for the nested lexShell/lexPlain pass to join, so line
+// numbers do not move.
 func unescapeDQ(s string) string { return unescapeOnce(s, "$`\"\\", true) }
 
 // unescapeBody does the same for a heredoc body whose delimiter is
@@ -348,10 +448,10 @@ func unescapeBody(s string) string { return unescapeOnce(s, "$`\\", true) }
 // same three backslashes before it is parsed — there is no fresh context
 // at a `$(` inside it, since the whole text is unescaped first.
 //
-// Without these two, quoteMask's backslash handling read a raw `\\\"` as
-// an escaped backslash and an escaped quote, while bash, a level later,
-// sees `\\"` and a quote that opens: a -c inside the argument was
-// credited as a pin (#1241).
+// Without these two, the nested lexer read a raw `\\\"` as an escaped
+// backslash and an escaped quote, while bash, a level later, sees `\\"`
+// and a quote that opens: a -c inside the argument was credited as a
+// pin (#1241).
 func unescapeBackticks(s string) string { return unescapeOnce(s, "$`\\", false) }
 
 // unescapeOnce drops the backslash before each byte in escapable, copying
@@ -468,13 +568,31 @@ func skipSubstitution(src string, j, line int) (int, int, []pending) {
 			var hd []pending
 			j, line, hd = skipDoubleQuoted(src, j+1, line)
 			pend = append(pend, hd...)
-			j++
+			if j < n {
+				j++
+			}
+			continue
+		case c == '`':
+			j, line = skipBackticks(src, j+1, line)
+			if j < n {
+				j++
+			}
 			continue
 		case c == '$' && j+1 < n && src[j+1] == '(':
 			var hd []pending
 			j, line, hd = skipSubstitution(src, j+2, line)
 			pend = append(pend, hd...)
-			j++
+			if j < n {
+				j++
+			}
+			continue
+		case c == '$' && j+1 < n && src[j+1] == '{':
+			var hd []pending
+			j, line, hd = skipParamExpansion(src, j+2, line)
+			pend = append(pend, hd...)
+			if j < n {
+				j++
+			}
 			continue
 		case c == '<' && strings.HasPrefix(src[j:], "<<"):
 			k := j + 2
@@ -547,11 +665,10 @@ func heredocDelim(word string) (delim string, strip bool, ok bool) {
 // of the file and the invocations after it were lexed as heredoc text.
 //
 // Getting this wrong is NOT safe. A delimiter that never matches runs
-// the body to the end of the file, and a body is lexed by lexPlain,
-// which does not recurse into quoted spans: a later
-// `bash -c '"$BIN" -p hi'` is then missed outright, the fatal direction.
-// So every escape bash defines for `$'…'` is decoded (see decodeANSIC);
-// an escape it does not define stays verbatim in bash too.
+// the body to the end of the file, applying unquoted-heredoc unescaping
+// to real script lines and losing quote context for the rest of the
+// file. So every escape bash defines for `$'…'` is decoded (see
+// decodeANSIC); an escape it does not define stays verbatim in bash too.
 func unquoteDelim(w string) string {
 	var b strings.Builder
 	n := len(w)
@@ -739,27 +856,20 @@ func readHeredoc(src, delim string, strip bool) (body string, consumed, lines in
 	return src, len(src), lines
 }
 
-// lexPlain tokenises nested content — a quoted command string, a
-// heredoc body, a bash -c argument. Tokenisation itself ignores quoting:
-// quote characters are ordinary bytes that unquote() strips when a token
-// is tested, and a word is whatever sits between separators whether or
-// not a quote is open.
-//
-// That is deliberate, and it is the *code* bias. Nested content is where
-// prose lives ("the drill didn't converge"), and an apostrophe there
-// would desync a quote-tracking lexer and blank a window of real lines —
-// a silent miss, the one error this scanner must not make. Splitting on
-// whitespace cannot desync, and the cost is only that a nested
-// `bash -c '…'` is not recursed into a third level.
+// lexPlain is the depth-limit fallback for deeply nested content (past
+// maxScanDepth). Tokenisation itself ignores quoting: quote characters
+// are ordinary bytes that unquote() strips when a token is tested, and a
+// word is whatever sits between separators whether or not a quote is
+// open. Splitting on whitespace cannot desync or recurse further.
 //
 // It does, separately, record for each word whether a best-effort shell
 // quote state machine thinks it began inside a quote. Nothing about
 // *finding* an invocation consults that flag; only classify() does, to
 // refuse a `-c` that is really a word of an argument
-// (`-p 'explain the -c flag'` is not a pin). That question needs the
-// opposite bias, and the flag has it: an unbalanced apostrophe leaves
-// the machine stuck inside a quote, so the words after it look quoted,
-// so pins stop being credited — loud, not silent.
+// (`-p 'explain the -c flag'` is not a pin), and `#` comment skipping
+// checks it so an unquoted `#` comment cannot credit a `-c` inside it
+// while an unbalanced quote leaves `quotedAt` true and cannot skip real
+// code.
 func lexPlain(s string, startLine int) []tok {
 	var out []tok
 	quotedAt := quoteMask(s)
@@ -777,6 +887,10 @@ func lexPlain(s string, startLine int) []tok {
 		case c == '\\' && i+1 < n && s[i+1] == '\n':
 			line++
 			i += 2
+		case c == '#' && !quotedAt[i] && !gluedBlank(s, quotedAt, i):
+			for i < n && s[i] != '\n' {
+				i++
+			}
 		case strings.HasPrefix(s[i:], "&&"), strings.HasPrefix(s[i:], "||"):
 			out = append(out, tok{text: s[i : i+2], line: line, sep: true})
 			i += 2
@@ -791,12 +905,18 @@ func lexPlain(s string, startLine int) []tok {
 			// A word right after an escaped blank is glued to the word
 			// before it (`"'"\ -c` is one argument), so it is as much
 			// inside an argument as a quoted one.
-			glued := i > 0 && quotedAt[i-1] && (s[i-1] == ' ' || s[i-1] == '\t')
-			out = append(out, tok{text: s[i:j], line: line, quoted: quotedAt[i] || glued})
+			out = append(out, tok{text: s[i:j], line: line, quoted: quotedAt[i] || gluedBlank(s, quotedAt, i)})
 			i = j
 		}
 	}
 	return out
+}
+
+// gluedBlank reports whether byte i sits immediately after an escaped
+// space or tab (`\ ` / `\t`), which glues the next word to the previous
+// one rather than starting a fresh token or `#` comment.
+func gluedBlank(s string, quotedAt []bool, i int) bool {
+	return i > 0 && quotedAt[i-1] && (s[i-1] == ' ' || s[i-1] == '\t')
 }
 
 // quoteMask marks, byte by byte, whether that byte of s sits inside a

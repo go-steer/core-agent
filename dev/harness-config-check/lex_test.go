@@ -118,8 +118,8 @@ var oracleCases = []oracleCase{
 	{name: "bash -c with a control-J newline", script: `bash -c $'cd /tmp\cJ"$CORE_AGENT" -c /x.json -p hi'`},
 	{name: "bash -c with an octal tab", script: `bash -c $'"$CORE_AGENT"\011-c /x.json -p hi'`},
 	// A heredoc delimiter that never matched swallowed the rest of the
-	// file into a body, and a body is not recursed into: the quoted
-	// command string after it was lost.
+	// file into a body, applying unquoted-heredoc unescaping to real
+	// script lines and corrupting quote context for what followed.
 	{name: "octal-escaped heredoc delimiter before a bash -c", script: "cat <<$'E\\117F' >/dev/null\nit's\nEOF\nbash -c '\"$CORE_AGENT\" -p hi'"},
 	{name: "timeout wrapper", script: `timeout 5 "${CORE_AGENT}" -p hi`},
 	{name: "timeout with flags", script: `timeout --signal=INT 5s "${CORE_AGENT}" -p hi`},
@@ -182,6 +182,25 @@ var oracleCases = []oracleCase{
 	{name: "backslash heredoc delimiter", script: "cat > /dev/null <<\\EOF\nnot a call\nEOF"},
 	{name: "indented heredoc", script: "\tcat > /dev/null <<-EOF\n\tnot a call\n\tEOF"},
 
+	// #1265. `${…}` inside double quotes: quotes and braces inside the
+	// parameter expansion belong to the expansion, not the enclosing
+	// double-quoted string. Closing the outer string at the inner `"`
+	// left inverted quote parity that lost the invocation after it (or
+	// marked its pin uncredited).
+	{name: "param expansion with single-quoted double quote in double quotes", script: "x=\"${y:-'\"'}\"\necho 'a #'; " + `"${CORE_AGENT}" -c /x.json -p hi`},
+	{name: "param expansion with double-quoted brace in double quotes", script: "x=\"${y:-\"}\"}\"\necho 'a #'; " + `"${CORE_AGENT}" -c /x.json -p hi`},
+	{name: "nested param expansion in double quotes", script: "x=\"${y:-${z:-'\"'}}\"\necho 'a #'; " + `"${CORE_AGENT}" -c /x.json -p hi`},
+	{name: "unquoted param expansion with space and hash", script: `x=${y:-a #}; "${CORE_AGENT}" -p hi`},
+	// #1265. Backticks inside `$( … )`, backticks inside a dispatched
+	// double-quoted string, and third-level nesting all require
+	// recursive lexShell descent into nested spans.
+	{name: "backtick inside command substitution", script: "x=$(echo `\"${CORE_AGENT}\" -p hi`); echo \"$x\""},
+	{name: "backtick with bare paren inside command substitution", script: "x=$(echo `case a in a) echo hi;; esac`)\necho 'a #'; " + `"${CORE_AGENT}" -c /x.json -p hi`},
+	{name: "backtick inside dispatched double-quoted string", script: "cmd=\"echo \\`\\\"\\$CORE_AGENT\\\" -c /x.json -p hi\\`\"\nbash -c \"$cmd\""},
+	{name: "backtick with single-quoted double quote in double quotes", script: "x=\"`echo '\"'`\"\necho 'a #'; " + `"${CORE_AGENT}" -c /x.json -p hi`},
+	{name: "third-level nesting", script: `outer="bash -c '\"${CORE_AGENT}\" -p hi'"` + "\n" + `bash -c "$outer"`},
+	{name: "commented-out call in nested bash -c", script: `bash -c '# ; "$CORE_AGENT" -p hi'`},
+
 	// --- known and accepted divergences ---
 	//
 	// A divergence towards "the scanner sees more than bash ran" costs a
@@ -194,12 +213,6 @@ var oracleCases = []oracleCase{
 		script:     "cat > /dev/null <<'EOF'\n${CORE_AGENT} -p hi\nEOF",
 		divergence: "SAFE DIRECTION. <<'EOF' suppresses expansion, so `cat` writes the text and runs nothing — but `bash <<'EOF'` with the same body expands and runs it at execution time, and the scanner cannot tell the two apart without knowing the command the heredoc feeds. It flags both.",
 		wantScan:   1,
-	},
-	{
-		name:       "third-level nesting",
-		script:     `outer="bash -c '\"${CORE_AGENT}\" -p hi'"` + "\n" + `bash -c "$outer"`,
-		divergence: "nested content is lexed without quote tracking, so a command string inside a command string is not recursed a third time. No harness script in this repo nests that deep; adding one would need this fixed.",
-		wantScan:   0,
 	},
 }
 
@@ -308,11 +321,11 @@ func TestPositiveCasesActuallyExecute(t *testing.T) {
 			executed++
 		}
 	}
-	// 49 positives (ten added for #1209: substitution-in-quotes, comment and heredoc shapes;
-	// nineteen for #1241: ANSI-C strings, `$$`, `"$'"` and ANSI-C heredoc delimiters)
-	// plus the divergent third-level case, which executes under bash and
-	// is exactly why it is divergent.
-	if want := 50; executed != want {
+	// 58 positives (ten added for #1209: substitution-in-quotes, comment and heredoc shapes;
+	// nineteen for #1241: ANSI-C strings, `$$`, `"$'"` and ANSI-C heredoc delimiters;
+	// eight for #1265: `${…}` in/out of double quotes, backticks in `$(…)` / dispatched strings,
+	// plus third-level nesting promoted from divergence).
+	if want := 58; executed != want {
 		t.Errorf("%d oracle cases reached the stub, want %d — a case stopped executing and is now agreeing with the scanner for the wrong reason", executed, want)
 	}
 }

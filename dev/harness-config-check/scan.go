@@ -117,23 +117,34 @@ type Invocation struct {
 // executes, and quoted spans with no whitespace in them, which cannot
 // hold a command *and its arguments* and are overwhelmingly a bare
 // `"${VAR}"` that the outer pass has already classified.
+// maxScanDepth caps recursive lexShell descent into quoted spans,
+// substitutions and heredocs. Real scripts nest at most 3–4 levels
+// (e.g. a dispatched double-quoted string containing bash -c '…' or
+// backticks); beyond this cap scanNested falls back to lexPlain so
+// pathological inputs cannot recurse deeply.
+const maxScanDepth = 8
+
 func Scan(file, src string) []Invocation {
 	var out []Invocation
-	toks, heredocs := lexShell(src, 1)
-	analyze(file, toks, &out)
-	// Every quoted span and command substitution, as its own document.
-	for _, t := range toks {
-		for _, s := range t.spans {
-			scanNested(file, s, &out)
-		}
-	}
-	for _, h := range heredocs {
-		scanNested(file, h, &out)
-	}
+	scanDoc(file, src, 1, 0, &out)
 	return out
 }
 
-func scanNested(file string, s span, out *[]Invocation) {
+func scanDoc(file, src string, startLine, depth int, out *[]Invocation) {
+	toks, heredocs := lexShell(src, startLine)
+	analyze(file, toks, out)
+	// Every quoted span and command substitution, as its own document.
+	for _, t := range toks {
+		for _, s := range t.spans {
+			scanNested(file, s, depth+1, out)
+		}
+	}
+	for _, h := range heredocs {
+		scanNested(file, h, depth+1, out)
+	}
+}
+
+func scanNested(file string, s span, depth int, out *[]Invocation) {
 	// A span with no whitespace holds at most a bare word. It cannot be
 	// a command with arguments, and the common case — "${CORE_AGENT}",
 	// or "${CORE_AGENT:-/tmp/core-agent}" on the right of an assignment
@@ -145,7 +156,11 @@ func scanNested(file string, s span, out *[]Invocation) {
 	}) < 0 {
 		return
 	}
-	analyze(file, lexPlain(s.text, s.line), out)
+	if depth >= maxScanDepth {
+		analyze(file, lexPlain(s.text, s.line), out)
+		return
+	}
+	scanDoc(file, s.text, s.line, depth, out)
 }
 
 // analyze walks a token stream and reports the binary references that
@@ -218,14 +233,12 @@ func isGoRunOfAgent(toks []tok, i int) bool {
 // silent pass. So this half resolves every ambiguity towards "not a
 // pin", and the two biases meet in the middle.
 //
-// Two rules carry it, and both matter only for nested content, where
-// lexPlain splits on whitespace and an argument's interior words become
-// tokens of their own:
+// Two rules carry it:
 //
-//   - A `-c` that a best-effort quote scan places inside a quote is not
-//     a pin. Otherwise `-p 'explain the -c flag'` inside a tmux command
-//     string marks the site pinned forever — in exactly the two sites
-//     this check was built for.
+//   - A `-c` that lexPlain's best-effort quote scan (at the depth-limit
+//     fallback) places inside a quote is not a pin. At shallower depths
+//     lexShell keeps each quoted argument as a single token, so a `-c`
+//     inside `-p 'explain the -c flag'` never appears as its own token.
 //   - The value has to look like a config file: a path ending in .json,
 //     or something with a variable in it. This is what stops a `-c` that
 //     is really the *value* of the flag before it (`--log-file -c`), or

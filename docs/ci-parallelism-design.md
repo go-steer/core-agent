@@ -1,8 +1,10 @@
 # CI parallelism: making the PR wall clock the slowest lane, not the sum
 
-**Status:** proposed, 2026-12-03 (the lane rebalance, CIP-1, ships with this
-doc; CIP-2 to CIP-4 are unbuilt). This is the design of record for how
-`.github/workflows/ci.yml` spreads its work across jobs.
+**Status:** proposed, 2026-12-03 (updated 2026-12-20: CIP-1 shipped, CIP-2
+retired/N/A after #1555 removed `dev/uat/gke-drill`, CIP-3 shipped in #1725,
+CIP-4 remains unbuilt pending post-CIP-3 timings). This is the design of record
+for how `.github/workflows/ci.yml` spreads its work across jobs.
+<!-- design-baseline: CIP-1 -->
 
 ## TL;DR
 
@@ -127,43 +129,77 @@ than predicted, and one run does not say whether they stay there:
   failed job says which, and the header of `ci.yml` lists what each lane
   runs.
 
-**Check after merge:** the slowest lane on the next five Go-route runs. If
-`test` is not under 8 minutes, the Build estimate was wrong and CIP-3 moves
+**Check after merge (recorded 2026-12-20):** five consecutive green Go-route
+runs of `ci.yml` (`50621187465`, `50670925150`, `50671523155`, `50672515368`,
+`50692063989`) spanning the #1555 GKE-drill retirement and #1554 hermetic smoke
+wiring:
+
+| Job (required check) | Mean | Range | Notes |
+|---|---|---|---|
+| `test` | 435 s | 358–570 s | `Build` 74–128 s (mean 91 s); `Test` 250–382 s (mean 302 s) |
+| `lint` | 258 s | 224–300 s | `golangci-lint` 165–224 s (mean 190 s); `Vet` 37–51 s (mean 42 s) |
+| `go mod tidy is clean` | 139 s | 44–337 s | Pre-#1555: 337 s (GKE drill 313 s); post-#1555: 44–49 s (selfdev-soak 22–26 s); post-#1554: 132–135 s (+ hermetic `dev/smoke` 87–90 s) |
+| `govulncheck` | 150 s | 116–207 s | `apidiff` 58–97 s; `Flow walkthrough symbols` 25–42 s |
+
+`test` stays above 5 minutes on every run (mean 7m15s, peaking at 9m30s), while
+`lint`, `tidy`, and `govulncheck` all finish well under 5 minutes. CIP-3 moves
 up.
 
 ### Run the drill's harnesses side by side {#CIP-2}
 
-The five harnesses are independent, so the drill can take as long as its
-slowest one: 163 s instead of 318 s. Two things stop that today, and both are
-in the harnesses rather than in CI:
-
-- `boundary_dryrun.sh` and `replay_dryrun.sh` both bind `DRILL_PORT=7861`.
-- Each harness's cleanup runs `pkill -f 'socket.socket'`, which would kill the
-  other harnesses' fake port-forwards.
-
-Give each harness its own port and have cleanup kill the PIDs it started.
-Then `verify-gke-drill` can start them together and wait. This takes the
-`tidy` lane to about 3 minutes. It does not move the critical path, which is
-`test`, so it ranks below CIP-3.
+**Status: N/A / retired (2026-12-20).** #1555 retired `dev/uat/gke-drill/` in
+favor of `go-steer/shipmind`, leaving only the offline `selfdev-soak` graders
+(`a2_count_selftest.py` and `grade_a7_selftest.py`, ~22–26 s total) plus the
+hermetic `dev/smoke` suite (#1554, ~87–90 s) on the `go mod tidy is clean`
+lane (~135 s total). No parallelization of `gke-drill` is needed.
 
 ### Make the build cache hold what the lanes compile {#CIP-3}
 
-After CIP-1 the critical path is `go test`, and half of its 320 s passes
-before the first package reports. The cache evidence above says the lanes may
-be compiling most of the tree from scratch on every run, race-instrumented in
-`test` and plain in `lint`. That is an inference from the key and the
-no-save line; it has not been measured.
+**Status: shipped (2026-12-20, #1725).**
 
-1. **Measure.** One run with `go test -race -run '^$' ./...` timed ahead of
-   the real test step splits compile from run.
-2. **If compile dominates:** give each lane its own cache key, save it from
-   pushes to `main`, and restore it on PRs. A PR then compiles what it
-   changed and what depends on it.
-3. **If it does not:** the time is in the tests, and the next step is CIP-4.
+After CIP-1, `test` remained the critical path (358–570 s) and log inspection
+of the post-CIP-1 runs (`50671523155`, `50672515368`, `50692063989`) confirmed
+the cache collision hypothesis:
+
+1. **Shared key collision:** `test` and `lint` both restored the exact same
+   518 MB `setup-go` key
+   (`setup-go-Linux-x64-ubuntu26-go-1.27.5-<hash of go.sum>`) and both ended
+   with `Cache hit occurred on the primary key ..., not saving cache.` Because
+   whichever lane finishes first after `go.sum` changes (typically `tidy`)
+   writes that key, `test`'s `-race` build cache was never saved and the cache
+   never advanced with `.go` changes on `main`.
+2. **Compile vs. test execution measurement:** Across the five measured runs,
+   `go test` waited **114–179 s (mean 139 s, 44–47% of `Test`)** before the
+   first package reported, on top of **74–128 s (mean 91 s)** in `Build`. A
+   local cold-vs-warm measurement of `go test -race -run '^$' ./...` took
+   **79.6 s** on an empty `GOCACHE` versus **2.1 s** on a warm `GOCACHE`.
+3. **Implementation:** `.github/actions/go-toolchain` now accepts
+   `cache: 'false'` and emits the current UTC ISO week (`cache-week`) so
+   `ci.yml`'s `test` and `lint` lanes opt out of `setup-go`'s combined cache
+   (avoiding `tar: File exists` collisions) and use:
+   - a shared `~/go/pkg/mod` cache keyed on OS, arch, pinned Go version, and
+     `**/go.sum` — saved only by full Go-route `test` (after `go mod download`)
+     and restored read-only by `lint` and changelog-only `test` runs so a
+     partial module set is never pinned under `go.sum`;
+   - per-lane `actions/cache/restore` for `~/.cache/go-build` keyed on
+     `go-build-<lane>-<os>-<arch>-go<version>-<go.sum hash>-<YYYY-Www>` with
+     prefix `restore-keys` falling back to the previous week / `go.sum` cache;
+   - per-lane `actions/cache/save` (`continue-on-error: true`) running only on
+     `push` to `refs/heads/main` when `cache-hit != 'true'`, bounding uploads
+     to at most once per ISO week (or `go.sum` / Go toolchain change) per lane
+     so neither PRs nor frequent merges to `main` churn the 10 GB repo cache
+     quota;
+   - `-count=1` in `dev/tools/test-unit` so a restored `GOCACHE` reuses
+     compiled packages and test binaries without replaying cached test passes
+     across PRs.
 
 The earlier decision not to cache `~/.cache/golangci-lint` stands. That was
 about stale analyzer results, and this is the Go build cache, which is
 content-addressed.
+
+**Check after merge:** measure the next five Go-route PR runs once `main` has
+populated `go-build-test-*` and `go-build-lint-*`. If `test` drops under 5
+minutes, decline CIP-4 and archive this doc.
 
 ### Shard the unit tests behind their own check names {#CIP-4}
 
@@ -185,7 +221,10 @@ itself:
   enforced on pushes to `main`. Both are amendments to a settled decision,
   not implementation details.
 
-Do this only if CIP-3 leaves `test` over 5 minutes.
+Do this only if CIP-3 leaves `test` over 5 minutes once `main` has populated
+the per-lane `go-build-test-*` cache. (Pre-CIP-3, `test` averaged 435 s /
+358–570 s — over 5 minutes — with ~139 s of `-race` compile and ~91 s of
+`Build` compile; post-CIP-3 timings will decide whether CIP-4 is still needed.)
 
 ## Settled decisions (do not relitigate)
 
@@ -196,7 +235,7 @@ Do this only if CIP-3 leaves `test` over 5 minutes.
 - **A check is placed by lane capacity, not by lane name**, while there are
   four required lanes. `ci.yml`'s header is the index.
 - **The drill does not share a machine with the Go tests** until CIP-2 has
-  scoped its cleanup.
+  scoped its cleanup *(superseded by #1555 retiring `dev/uat/gke-drill`)*.
 
 ## Out of scope
 
@@ -213,6 +252,7 @@ Do this only if CIP-3 leaves `test` over 5 minutes.
 1. **CIP-4 needs a maintainer** to edit branch protection, and a decision
    on where the coverage floor runs, which amends #1271 either way. Decide
    after CIP-3's measurement whether sharding is worth both.
-2. **Lane names.** If a `go mod tidy is clean` check that also runs the drill
-   reads as too confusing, the fix is the same branch-protection change:
-   rename the four lanes to neutral names in one pass with CIP-4.
+2. **Lane names.** If a `go mod tidy is clean` check that also runs the offline
+   `selfdev-soak` graders and hermetic `dev/smoke` suite reads as too
+   confusing, the fix is the same branch-protection change: rename the four
+   lanes to neutral names in one pass with CIP-4.

@@ -30,7 +30,9 @@ cd "$(repo_root)"
 # Ratcheted to 67.0 on 2026-08-12 (#663 took the total to 68.1%).
 COVERAGE_FLOOR="67.0"
 
-go test -race -timeout 5m \
+# Pass -count=1 so a restored CI GOCACHE reuses compiled objects without
+# replaying cached test passes across PRs (docs/ci-parallelism-design.md#CIP-3).
+go test -race -count=1 -timeout 5m \
   -coverprofile=coverage.out -covermode=atomic \
   ./...
 

@@ -219,7 +219,9 @@ func NewSurface(ctx context.Context, cfg SurfaceConfig) (*Surface, error) {
 // id: a gate that reds because the tool surface changed under it teaches
 // PR authors that the gate is noise, and a gate people have learned to
 // ignore is worse than no gate. Bumping it is a reviewable diff whose
-// board delta is the evidence for or against the bump.
+// board delta is the evidence for or against the bump. It is not tracked
+// by a weekly bot (lookout-pin-check was retired with the GKE recipes in
+// #1555); bump manually when adopting a newer go-steer/k8s-lookout tag.
 const PinnedLookout = "v0.47.0"
 
 // Toolset mints a toolset for one agent run. The MCP session — and so

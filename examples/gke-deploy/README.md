@@ -429,7 +429,7 @@ done
 ## Compose with the rest of the substrate
 
 - **Plan-first** (`examples/plan-first/`): set `plan_mode: "required"` in this recipe's `config.json`; gate-level enforcement of "record_plan before any mutating tool." Use `"advisory"` if nobody is attached to approve — the artifact is still written, but nothing is blocked on it.
-- **Parallel investigation** (`examples/gke-parallel-triage/`): the GKE MCP server is already wired here; the AGENTS.md priming is what makes the agent fan out. Drop the relevant guidance into a new `.agents/AGENTS.d/00-triage.md` overlay.
+- **Parallel investigation**: the GKE MCP server is already wired here; the AGENTS.md priming is what makes the agent fan out (see `examples/parallel-spawn/` for the substrate pattern, and [go-steer/shipmind](https://github.com/go-steer/shipmind) for full GKE operational recipes).
 - **Multi-file instructions** (v2.3 loader): add `.agents/AGENTS.d/*.md` overlays for role-specialized priming. Files load lexically after the primary AGENTS.md.
 - **kube-agents Platform Agent** shape (see `docs/kube-agents-platform-fit.md`): this recipe is the runtime layer; layering the kube-agents `SOUL.md` + governance SOPs gives you a platform-agent deployment.
 

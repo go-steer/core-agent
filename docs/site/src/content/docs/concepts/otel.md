@@ -180,14 +180,14 @@ Troubleshooting, in the order worth checking:
 
 ## Deploying on Kubernetes
 
-The GKE troubleshooting recipe ships a reusable kustomize component and a canonical overlay that wire OTel export in two composable pieces:
+Wire OTel export in Kubernetes as two composable kustomize pieces (see [go-steer/shipmind](https://github.com/go-steer/shipmind) for full GKE deployment overlays):
 
-- **[`components/otel`](https://github.com/go-steer/core-agent/tree/main/examples/gke-troubleshoot-agent/deploy/components/otel)** — one-env-var component that flips the daemon's exporter from `none` to `otlp` via `OTEL_TRACES_EXPORTER`. Environment-agnostic; the same component works on and off GKE.
+- **An OTel kustomize component** — flips the daemon's exporter from `none` to `otlp` via `OTEL_TRACES_EXPORTER` and sets `OTEL_SERVICE_NAME`. Environment-agnostic; the same component works on and off GKE.
 - **Endpoint + service + resource attrs** — supplied by the runtime environment via standard OTel SDK env vars. Where those come from depends on where you're deploying.
 
 ### On GKE (Managed OpenTelemetry)
 
-The [`example-otel`](https://github.com/go-steer/core-agent/tree/main/examples/gke-troubleshoot-agent/deploy/overlays/example-otel) overlay composes the component + an `Instrumentation` CR. [GKE Managed OpenTelemetry](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/managed-otel-gke) auto-injects a subset of standard OTel SDK env vars into every Pod matched by the CR's selector — specifically `OTEL_EXPORTER_OTLP_ENDPOINT` (in-cluster managed collector), `OTEL_TRACES_EXPORTER=otlp` / `OTEL_METRICS_EXPORTER` / `OTEL_LOGS_EXPORTER`, `OTEL_TRACES_SAMPLER` + `_ARG`, `OTEL_METRIC_EXPORT_INTERVAL`, and `K8S_POD_UID` + `OTEL_RESOURCE_ATTRIBUTES` with `k8s.pod.uid` (the collector's k8s-attributes processor then attaches `k8s.namespace.name` etc.). Notably **`OTEL_SERVICE_NAME` is NOT auto-injected** — set it yourself in the daemon Pod's env (the recipe's component patch does). Spans land in Cloud Trace with no self-managed collector to run.
+Compose the component with an `Instrumentation` CR. [GKE Managed OpenTelemetry](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/managed-otel-gke) auto-injects a subset of standard OTel SDK env vars into every Pod matched by the CR's selector — specifically `OTEL_EXPORTER_OTLP_ENDPOINT` (in-cluster managed collector), `OTEL_TRACES_EXPORTER=otlp` / `OTEL_METRICS_EXPORTER` / `OTEL_LOGS_EXPORTER`, `OTEL_TRACES_SAMPLER` + `_ARG`, `OTEL_METRIC_EXPORT_INTERVAL`, and `K8S_POD_UID` + `OTEL_RESOURCE_ATTRIBUTES` with `k8s.pod.uid` (the collector's k8s-attributes processor then attaches `k8s.namespace.name` etc.). Notably **`OTEL_SERVICE_NAME` is NOT auto-injected** — set it yourself in the daemon Pod's env. Spans land in Cloud Trace with no self-managed collector to run.
 
 Cluster prereqs (one-time):
 
@@ -200,11 +200,7 @@ gcloud projects add-iam-policy-binding <PROJECT> \
   --role="roles/cloudtrace.user"
 ```
 
-Then:
-
-```bash
-kubectl apply -k examples/gke-troubleshoot-agent/deploy/overlays/example-otel/
-```
+Then apply your overlay (see [go-steer/shipmind](https://github.com/go-steer/shipmind) for complete GKE Managed OTel overlays).
 
 ### Anywhere else (self-managed Collector, Docker, systemd, ...)
 

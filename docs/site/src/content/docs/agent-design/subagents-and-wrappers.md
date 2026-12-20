@@ -357,7 +357,7 @@ The parent's ceiling stops the *tree*; it does not stop one delegate from eating
 
 A cap that fires hands the parent whatever the subagent produced, labelled as a partial and naming the cap — the same contract a `max_steps` spawn ends on, for the same reason: the parent holds the goal and can re-ask with specifics, where a discarded partial makes it pay twice. Omitted, the spawn door falls back to the manager's defaults (50 turns / $1 / 10m) and the tool door stays unbounded. See [Reference → Declarative subagents](/reference/configuration/#declarative-subagents-v29).
 
-See [Reference → Declarative subagents](/reference/configuration/#declarative-subagents-v29) for the full field schema, and [`examples/kube-platform-agent/`](https://github.com/go-steer/core-agent/tree/main/examples/kube-platform-agent) for a recipe that delegates GKE reads to a scoped `cluster` subagent.
+See [Reference → Declarative subagents](/reference/configuration/#declarative-subagents-v29) for the full field schema, and [go-steer/shipmind](https://github.com/go-steer/shipmind) for production GKE recipes that delegate cluster reads to a scoped subagent.
 
 ---
 

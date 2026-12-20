@@ -14,7 +14,6 @@ Regenerate with `dev/tools/verify-code-map --write`. For volatile metrics (direc
 | `dev/corevcs-pin-check` | `main` |  | Command corevcs-pin-check verifies that the go-steer/core-vcs pin in go.mod resolves cleanly, that every exported interface in github.com/go-steer/core-vcs/vcs and every provider package in github.com/go-steer/core-vcs/providers/* is accounted for by a compile-time `var _` guard in pkg/tools/vcs/guards.go, and that no `var _` guard against corevcs lives outside pkg/tools/vcs/guards.go (#1490). |
 | `dev/flow-symbol-check` | `main` |  | Command flow-symbol-check verifies that every Go symbol named in docs/flows/*.md resolves via `go doc`. |
 | `dev/harness-config-check` | `main` |  | Command harness-config-check fails when a harness script runs the core-agent binary without pinning its config with -c. |
-| `dev/lookout-pin-check` | `main` |  | Keeps this repo's pin of the upstream lookout watcher image current. |
 | `dev/parallel-probe` | `main` |  | Diagnostic: measure how often the model emits multiple tool calls per assistant turn. |
 | `dev/persona-probe` | `main` |  | persona-probe measures whether deleting the persona line ("You are a helpful assistant. |
 | `dev/pkg-comment-check` | `main` |  | Command pkg-comment-check verifies that every Go package in the module has a non-empty package comment attached to a `package` clause (reading `_test.go` files when a package has no non-test Go files). |
@@ -39,13 +38,10 @@ Regenerate with `dev/tools/verify-code-map --write`. For volatile metrics (direc
 | `examples/compose-multi-session` | `main` |  | Example: assemble a multi-session attach daemon from pkg/compose — the #386 story. |
 | `examples/embed/recipe` | `main` |  | Command recipe is the reference one-call recipe embedder for core-agent (#1404). |
 | `examples/embed/slim` | `main` |  | Command slim is the reference slim-embed consumer for core-agent (#1397). |
-| `examples/gke-platform-agent` | `test-only` |  | Tests for the gated-apply content root (#1105, box A6 of #1042) — the sibling recipe under gated-apply/ that lets this agent apply the fix it diagnosed instead of proposing it. |
-| `examples/gke-troubleshoot-agent` | `test-only` |  | Package gketroubleshootagent_test is the loader-and-content validation for the gke-troubleshoot-agent recipe (v2.9, #644). |
 | `examples/internal/recipecheck` | `library` |  | This file is the version half of the package (#680): which daemon release a recipe's config actually needs. |
 | `examples/internal/smokerun` | `main` |  | Command examples-smoke builds and runs the example programs examples/internal/smokeset marks runnable, and fails on any that does not exit 0. |
 | `examples/internal/smokeset` | `library` |  | Package smokeset records which of the example programs under examples/ can be run unattended, and — for every one that cannot — the reason it is excluded. |
 | `examples/kode-gopher` | `test-only` |  | Package kodegopher_test validates the kode-gopher Code Mode MCP recipe's configuration, instructions, and permission gating without live credentials. |
-| `examples/kube-platform-agent` | `test-only` |  | Package kubeplatformagent_test is the loader-only validation for the kube-platform-agent recipe (v2.9 Phase 0 / W5, epic #589). |
 | `examples/parallel-spawn` | `main` |  | Example: one assistant turn fans out three independent background subagents via the spawn_agent tool family, and their reports drain back into the parent's next turn — all with no LLM credentials. |
 | `examples/replay` | `main` |  | Example: drive the agent loop offline by replaying a recorded JSONL transcript through the mock "scripted" provider — no LLM credentials required. |
 | `examples/scheduled-monitor` | `main` |  | Example: the supervision-tree topology from docs/archive/scheduled-monitoring-design.md, end-to-end with no LLM credentials. |

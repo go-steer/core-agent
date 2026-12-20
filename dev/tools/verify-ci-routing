@@ -71,33 +71,22 @@ is_non_go_path() {
   esac
 
   # Explicit Go-tested and presubmit-tested docs asserted directly by
-  # `go test ./...` or `verify-gke-drill`:
-  #   - README.md                                                    (internal/imagepin/lookout.go -> TestWatcherTagInDocsIsCurrent)
+  # `go test ./...` or `verify-code-map` / `verify-flow-symbols`:
   #   - docs/PACKAGES.md                                             (dev/tools/verify-code-map)
   #   - docs/flows/*                                                 (dev/tools/verify-flow-symbols)
   #   - docs/compatibility-policy.md                                 (internal/testutil/surface_test.go)
   #   - docs/persona-library.md                                      (pkg/instruction/personas_test.go::TestPersonaLibraryIsDocumented)
   #   - docs/site/src/content/docs/concepts/metrics.md               (pkg/telemetry/dashboard_test.go)
   #   - docs/site/src/content/docs/concepts/permissions.md           (pkg/permissions/auto_bundles_test.go)
-  #   - docs/site/src/content/docs/reference/troubleshooting-agent.md (internal/imagepin/lookout.go -> TestWatcherTagInDocsIsCurrent)
-  #   - docs/site/src/content/docs/examples/index.md                 (internal/imagepin/lookout.go + examples/kube-platform-agent/recipe_test.go)
   #   - dev/uat/selfdev-soak/approver-instructions.md                (dev/uat/selfdev-soak/render_test.go)
-  #   - dev/uat/gke-drill/SCORECARD.md, SCORECARD-D.md               (dev/uat/gke-drill/selftest.sh via verify-gke-drill)
-  #   - dev/uat/gke-drill/runs/*                                     (examples/gke-platform-agent/gated_apply_test.go)
   case "$p" in
-    README.md|\
     docs/PACKAGES.md|\
     docs/flows/*|\
     docs/compatibility-policy.md|\
     docs/persona-library.md|\
     docs/site/src/content/docs/concepts/metrics.md|\
     docs/site/src/content/docs/concepts/permissions.md|\
-    docs/site/src/content/docs/reference/troubleshooting-agent.md|\
-    docs/site/src/content/docs/examples/index.md|\
-    dev/uat/selfdev-soak/approver-instructions.md|\
-    dev/uat/gke-drill/SCORECARD.md|\
-    dev/uat/gke-drill/SCORECARD-D.md|\
-    dev/uat/gke-drill/runs/*)
+    dev/uat/selfdev-soak/approver-instructions.md)
       return 1
       ;;
   esac
@@ -2325,11 +2314,10 @@ PY
   fi
 
   # Go-embedded / Go-tested / presubmit-tested markdown carve-outs -> MUST require full Go CI.
-  expect_paths "README.md (TestWatcherTagInDocsIsCurrent)" true false "README.md"
   expect_paths "embedded persona md" true false "pkg/instruction/personas/core.md"
   expect_paths "embedded example prompt md" true false "examples/bouncer-preflight/prompts/checker_prompt.md"
   expect_paths "example recipe README tested by Go" true false "examples/kode-gopher/README.md"
-  expect_paths "example skill md" true false "examples/kube-platform-agent/cluster/skills/gke-reliability/SKILL.md"
+  expect_paths "example recipe AGENTS.md" true false "examples/gke-deploy/.agents/AGENTS.md"
   expect_paths "self-dev recipe md" true false ".agents/AGENTS.md"
   expect_paths "eval fixture md" true false "dev/evals/fixtures/cluster-image-pull/workspace/NOTES.md"
   expect_paths "PACKAGES.md (verify-code-map)" true false "docs/PACKAGES.md"
@@ -2338,12 +2326,7 @@ PY
   expect_paths "persona-library.md (personas_test)" true false "docs/persona-library.md"
   expect_paths "metrics.md (dashboard_test)" true false "docs/site/src/content/docs/concepts/metrics.md"
   expect_paths "permissions.md (auto_bundles_test)" true false "docs/site/src/content/docs/concepts/permissions.md"
-  expect_paths "troubleshooting-agent.md (imagepin)" true false "docs/site/src/content/docs/reference/troubleshooting-agent.md"
-  expect_paths "examples/index.md (imagepin + recipe_test)" true false "docs/site/src/content/docs/examples/index.md"
   expect_paths "approver-instructions.md (render_test)" true false "dev/uat/selfdev-soak/approver-instructions.md"
-  expect_paths "SCORECARD.md (verify-gke-drill)" true false "dev/uat/gke-drill/SCORECARD.md"
-  expect_paths "SCORECARD-D.md (verify-gke-drill)" true false "dev/uat/gke-drill/SCORECARD-D.md"
-  expect_paths "gke-drill run record (gated_apply_test)" true false "dev/uat/gke-drill/runs/2026-10-13-std-simian-test-a.md"
 
   # 2. Real git repo tests (pull_request merge commit, stale main, renames,
   #    spaces, push before-SHA, unreachable before-SHA, non-merge PR checkout).

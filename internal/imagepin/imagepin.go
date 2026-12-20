@@ -14,19 +14,9 @@
 
 // Package imagepin discovers where this repo pins a container image.
 //
-// It answers the mechanical half of two different questions that are
-// deliberately kept apart:
-//
-//   - "Can this daemon run this config?" — examples/internal/recipecheck
-//     (#680), an offline in-tree oracle that runs in test-unit.
-//   - "Is this pin still current upstream?" — dev/lookout-pin-check
-//     (#787), a weekly job that has to call another repo.
-//
-// Both need the same fact — where is this image declared, and what tag
-// does the declaration carry — so that fact is computed once, here.
-// Everything version-judging stays with the caller.
-//
-// # Two entry points, on purpose
+// It answers the mechanical half of "Can this daemon run this config?" for
+// examples/internal/recipecheck (#680), an offline in-tree oracle that runs
+// in test-unit. Everything version-judging stays with the caller.
 //
 // [Resolve] answers "what does an operator running `kubectl apply -k`
 // against this overlay actually deploy". It walks the kustomize
@@ -36,25 +26,8 @@
 // overlay that inherits a pin instead of restating it is judged on the
 // pin it really gets.
 //
-// [Sites] answers "where is this tag written down". It is a flat
-// filesystem walk that returns EVERY declaration with a byte range, so
-// a caller can rewrite them. Resolution would be wrong here: the sites
-// an inherited pin hides are exactly the ones a bump must not miss.
-//
-// The two share the per-file extractors, the image-name predicate, and
-// the positional comment-marker matching — which is the part that took
-// the work and the part that must not be written twice.
-//
-// # Families are a parameter
-//
 // Every scan path is scoped by a [Family], not by a hardcoded image
-// name. recipecheck passes its own daemon family; dev/lookout-pin-check
-// passes [Lookout]. Adding a third image family is a declaration, not a
-// fork.
-//
-// The daemon family is declared in recipecheck, where its one consumer
-// lives; [Lookout] is declared here because it has two consumers, in
-// internal trees that cannot import each other.
+// name. recipecheck passes its own daemon family.
 package imagepin
 
 import (
@@ -75,8 +48,8 @@ import (
 type Family struct {
 	names []string
 	// refRe matches `<name>[:@]<ref>` for any name in the family, with
-	// the tag or digest captured. Precompiled because both entry points
-	// run it over every file in a tree.
+	// the tag or digest captured. Precompiled because [Resolve] runs it
+	// over every file in a tree.
 	refRe *regexp.Regexp
 	// provenance matches the comment that records which release a
 	// DIGEST pin was resolved from, since a digest carries no version
@@ -111,9 +84,6 @@ func NewFamily(provenance *regexp.Regexp, names ...string) *Family {
 		provenance: provenance,
 	}
 }
-
-// Names returns the image names this family matches, longest first.
-func (f *Family) Names() []string { return append([]string{}, f.names...) }
 
 // Matches reports whether an image name belongs to this family.
 func (f *Family) Matches(name string) bool {
@@ -162,7 +132,7 @@ type Pin struct {
 // KustomizationPath returns the kustomization file in dir, if any.
 //
 // dir is a directory inside the checkout being inspected — a recipe's
-// deploy/overlays/<name> or a path declared in a [Tracked]. Nothing here
+// deploy/overlays/<name> or base directory. Nothing here
 // is reachable from a request, and the caller wants exactly the file it
 // names, so there is no traversal to defend against: the whole job is to
 // read the repository it was pointed at.
@@ -606,8 +576,8 @@ func expandVars(ref string, vars map[string]string) string {
 // pin nobody wrote it about.
 //
 // That blank-line stop is NEW as of #787, and it is a real semantics
-// change for the two pre-existing callers — [Family.pinFromManifest]
-// and [Family.PinsFromDockerfile], both resolving DigestVersion
+// change for the two pre-existing callers — [pinFromManifest]
+// and [PinsFromDockerfile], both resolving DigestVersion
 // provenance for #680's gate. Before, a `# core-agent-version:` comment
 // separated from its digest pin by a blank line still resolved; now it
 // does not, and the pin reads as having no declared version. Nothing in
@@ -618,9 +588,7 @@ func expandVars(ref string, vars map[string]string) string {
 // surprise worth having written down.
 //
 // The line off lands in is dropped first, so a caller may point at the
-// reference itself rather than at the margin. Every caller in this
-// package passes a line-start offset, where that makes no difference;
-// it is here for the mid-line callers in the site scanner.
+// reference itself rather than at the margin.
 func CommentMarkerAbove(body []byte, off int, match func(string) (string, bool)) string {
 	lines := strings.Split(string(body[:off]), "\n")
 	lines = lines[:len(lines)-1]

@@ -40,8 +40,8 @@ import (
 )
 
 // roots are the trees whose scripts drive a local binary. examples/ is
-// out of scope: each recipe ships its own .agents/ and is governed by
-// examples/gke-platform-agent/recipe_test.go.
+// out of scope: each recipe ships its own .agents/ and is checked by
+// examples/internal/recipecheck and its own recipe_test.go.
 var roots = []string{
 	"dev/smoke",
 	"dev/uat",

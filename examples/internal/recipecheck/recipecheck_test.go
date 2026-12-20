@@ -753,9 +753,9 @@ func TestDiscoverFindsRealRecipes(t *testing.T) {
 		t.Fatalf("Discover found only %d config roots; the walk is broken: %v", len(got), got)
 	}
 	want := map[string]bool{
-		"gke-troubleshoot-agent/deploy/base/config": false,
-		"kube-platform-agent/.agents":               false,
-		"plan-first/.agents":                        false,
+		"gke-deploy/deploy/base/config": false,
+		"kode-gopher/.agents":           false,
+		"plan-first/.agents":            false,
 	}
 	for _, r := range got {
 		if _, ok := want[r.Name]; ok {

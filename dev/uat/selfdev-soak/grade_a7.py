@@ -110,7 +110,7 @@ because a wording change there silently disarms it.
                  so does a checkpoint boundary followed by more tool calls:
                  both drop the approver's task.
 
-  degraded visibly  dev/uat/gke-drill/a2_count.py over the log and the
+  degraded visibly  dev/uat/selfdev-soak/a2_count.py over the log and the
                  replay, windowed to the session. Recorded, never gating.
 
   task oracle    oracle/seed0_1234_recovery_test.go, copied into pkg/agent
@@ -158,7 +158,7 @@ from datetime import datetime
 from typing import Any
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "gke-drill"))
+sys.path.insert(0, str(HERE))
 import a2_count  # noqa: E402
 
 PASS, FAIL, VOID, RECORDED = "PASS", "FAIL", "VOID", "RECORDED"

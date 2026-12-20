@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Self-test for grade_a7.py, run by dev/tools/verify-gke-drill.
+"""Self-test for grade_a7.py, run by dev/tools/verify-selfdev-soak.
 
 One passing run, testdata/a7/pass, and a doctored copy of it per way a
 run can fail or be void. Each case asserts the exit code, every row's
@@ -66,7 +66,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "gke-drill"))
+sys.path.insert(0, str(HERE))
 import adkv2_fixture as v2  # noqa: E402
 
 GRADER = HERE / "grade_a7.py"

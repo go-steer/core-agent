@@ -96,7 +96,6 @@ routing:
     # Example deployments and setup scripts carry IAM, RBAC and secret
     # bindings that users copy.
     - examples/**/deploy/**
-    - examples/**/terraform/**
     - examples/**/scripts/**
     # The release path and CI gates.
     - "Dockerfile*"
@@ -108,7 +107,6 @@ routing:
     - dev/*-check/**
     - dev/api-*.txt
     - extras/scion/**
-    - examples/**/cluster/**
     - examples/**/users/**
   light_paths:
     - SKILLS/**

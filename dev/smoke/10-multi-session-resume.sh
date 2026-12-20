@@ -42,11 +42,27 @@ OPS_TOKEN="tok_ops_$(openssl rand -hex 16)"
 build_core_agent
 
 DAEMON_PID=""
-cleanup() {
+kill_daemon() {
     if [[ -n "${DAEMON_PID}" ]] && kill -0 "${DAEMON_PID}" 2>/dev/null; then
         kill "${DAEMON_PID}" 2>/dev/null || true
-        wait "${DAEMON_PID}" 2>/dev/null || true
+        # DAEMON_PID was spawned from a subshell, so bash `wait` cannot reap it;
+        # poll kill -0 until it actually exits (bounded to 5s, then SIGKILL) so
+        # the restarted daemon does not race on the same port or SQLite DB.
+        for _ in $(seq 1 50); do
+            if ! kill -0 "${DAEMON_PID}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+        done
+        if kill -0 "${DAEMON_PID}" 2>/dev/null; then
+            kill -9 "${DAEMON_PID}" 2>/dev/null || true
+        fi
     fi
+    DAEMON_PID=""
+}
+
+cleanup() {
+    kill_daemon
 }
 trap cleanup EXIT
 
@@ -112,13 +128,7 @@ start_daemon() {
     done
 }
 
-kill_daemon() {
-    if [[ -n "${DAEMON_PID}" ]] && kill -0 "${DAEMON_PID}" 2>/dev/null; then
-        kill "${DAEMON_PID}" 2>/dev/null || true
-        wait "${DAEMON_PID}" 2>/dev/null || true
-    fi
-    DAEMON_PID=""
-}
+# kill_daemon is defined above alongside cleanup().
 
 # =========================================================================
 # Run 1: create alice + bob sessions, inject into alice, then kill.

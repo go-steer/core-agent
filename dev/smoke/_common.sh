@@ -128,10 +128,15 @@ require_one_of() {
 }
 
 # build_core_agent [--force] — build core-agent into $CORE_AGENT
-# unless it already exists. Idempotent.
+# unless it already exists. Idempotent. When CORE_AGENT_PREBUILT=1 and
+# $CORE_AGENT is already executable (e.g., set by dev/tools/smoke-hermetic),
+# skip rebuilding even with --force.
 build_core_agent() {
     local repo_root
     repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+    if [[ "${CORE_AGENT_PREBUILT:-0}" == "1" && -x "${CORE_AGENT}" ]]; then
+        return 0
+    fi
     if [[ ! -x "${CORE_AGENT}" || "${1:-}" == "--force" ]]; then
         log_step "building core-agent → ${CORE_AGENT}"
         (cd "${repo_root}" && go build -o "${CORE_AGENT}" ./cmd/core-agent)

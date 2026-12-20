@@ -56,7 +56,8 @@ permissions:
 #   test                  build, guards, unit tests, evals, examples,
 #                         release notes
 #   lint                  gofmt, golangci-lint, go vet
-#   go mod tidy is clean  go mod tidy, the offline selfdev-soak graders
+#   go mod tidy is clean  go mod tidy, the offline selfdev-soak graders,
+#                         hermetic dev/smoke
 #   govulncheck           govulncheck, licenses, apidiff, flow-symbols
 #
 # A check is placed by where there is time for it, not by the lane's
@@ -238,6 +239,8 @@ jobs:
         uses: ./.github/actions/classify-changes
       - uses: ./.github/actions/go-toolchain
         if: steps.classify.outputs.go_required != 'false'
+        with:
+          cache-dependency-path: '**/go.sum'
       - name: Verify tidy
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-mod-tidy
@@ -247,6 +250,12 @@ jobs:
       - name: Selfdev soak (offline)
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/verify-selfdev-soak
+      # The 5 hermetic echo-mock dev/smoke scripts need no credentials or
+      # network (#1554). They ride the shortest required lane (`go mod tidy
+      # is clean`) rather than lengthening `test`.
+      - name: Hermetic smoke tests
+        if: steps.classify.outputs.go_required != 'false'
+        run: dev/ci/presubmits/smoke-hermetic
       - name: Non-Go fast path
         if: steps.classify.outputs.go_required == 'false'
         run: echo "non-Go change — go.mod unaffected"

@@ -54,6 +54,7 @@ dev/
 │   ├── docs-lint          # docs freshness linter
 │   ├── evals              # offline eval suite
 │   ├── examples-smoke     # the credential-free examples still run
+│   ├── smoke-hermetic     # the 5 hermetic echo-mock dev/smoke scripts
 │   ├── add-license-headers # bulk-applier for SPDX + copyright headers
 │   ├── common.sh          # shared bash helpers (ensure_tool, run_step)
 │   └── .golangci.yml      # linter config
@@ -83,6 +84,7 @@ dev/
         ├── verify-docs-lint
         ├── evals
         ├── examples-smoke
+        ├── smoke-hermetic
         ├── verify-licenses
         └── verify-vuln
 ```
@@ -285,10 +287,10 @@ checks are spread across them by how long they take, not by the job's name
 
 | Required job | Runs |
 |---|---|
-| `test` | build, guards, unit tests, evals, examples smoke, terraform, release notes |
+| `test` | build, guards, unit tests, evals, examples smoke, release notes |
 | `lint` | gofmt, golangci-lint, `go vet` |
-| `go mod tidy is clean` | `go mod tidy`, the offline GKE drill |
-| `govulncheck` | govulncheck, licenses, apidiff |
+| `go mod tidy is clean` | `go mod tidy`, offline selfdev-soak graders, hermetic `dev/smoke` |
+| `govulncheck` | govulncheck, licenses, apidiff, flow symbols |
 
 The other four required checks come from their own workflows and run on every
 PR.

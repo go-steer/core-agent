@@ -37,11 +37,26 @@ BOT_TOKEN="tok_bot_$(openssl rand -hex 16)"
 
 build_core_agent
 
-cleanup() {
-    if [[ -n "${DAEMON_PID:-}" ]] && kill -0 "${DAEMON_PID}" 2>/dev/null; then
-        kill "${DAEMON_PID}" 2>/dev/null || true
-        wait "${DAEMON_PID}" 2>/dev/null || true
+stop_pid() {
+    local pid="$1"
+    if [[ -z "${pid}" ]] || ! kill -0 "${pid}" 2>/dev/null; then
+        return 0
     fi
+    kill "${pid}" 2>/dev/null || true
+    # DAEMON_PID was spawned from a subshell, so bash `wait` cannot reap it;
+    # poll kill -0 until it actually exits (bounded to 5s, then SIGKILL).
+    for _ in $(seq 1 50); do
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    kill -9 "${pid}" 2>/dev/null || true
+}
+
+cleanup() {
+    stop_pid "${TI_PID:-}"
+    stop_pid "${DAEMON_PID:-}"
 }
 trap cleanup EXIT
 

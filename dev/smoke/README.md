@@ -94,13 +94,22 @@ required environment variables are unset.
    prefix convention so `run-all.sh` picks them up in order.
 2. Source `_common.sh` and use its helpers: `require_env`,
    `require_one_of`, `assert_contains`, `assert_not_contains`,
-   `pass`, `fail`, `skip`.
-3. **Use loose assertions on model output.** Match `"spawn_agent"` to
-   prove the tool was called, not the exact arguments the model
-   chose. LLM output varies; exact-text matches will flake.
-4. Document the new script in the table above.
+   `run_with_timeout`, `stop_pid`, `pass`, `fail`, `skip`.
+3. **If the script is hermetic (echo mock / `httptest`, no credentials or
+   network):**
+   - Add it to the explicit `SCRIPTS` array in `dev/tools/smoke-hermetic` so
+     CI runs it automatically (new scripts are not picked up by glob).
+   - Keep all temp state under `SMOKE_DIR` / `${TMPDIR:-/tmp}`, pin configs
+     with `-c` (or `pristine_config`), and honor `SMOKE_PORT` (and
+     `SMOKE_TI_PORT` if starting a second daemon) so concurrent runs do not
+     collide on fixed ports.
+4. **If the script is live / credentialed:** use loose assertions on model
+   output (e.g. match `"spawn_agent"` to prove the tool was called, not exact
+   arguments the model chose) and guard required variables with `require_env`
+   / `require_one_of` so missing credentials self-skip with exit 77.
+5. Document the new script in the appropriate table above.
 
-## Tradeoffs worth knowing
+## Tradeoffs worth knowing (live / credentialed scripts)
 
 - **LLM output is non-deterministic.** A flaky run is part of the
   protocol — re-run it. If a single script flakes consistently,

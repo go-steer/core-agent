@@ -176,3 +176,76 @@ assert_not_contains() {
 repo_root() {
     cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd
 }
+
+# run_with_timeout <seconds> <cmd...> — run a command with a wall-clock
+# timeout, portable across Linux (GNU timeout) and macOS (gtimeout or python3).
+# On timeout, exits 124 (matching GNU timeout).
+run_with_timeout() {
+    local secs="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${secs}" "$@"
+    elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout "${secs}" "$@"
+    else
+        python3 -c '
+import os, signal, subprocess, sys
+secs = float(sys.argv[1])
+cmd = sys.argv[2:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(proc.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            proc.wait(timeout=5)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+    sys.exit(124)
+' "${secs}" "$@"
+    fi
+}
+
+# _pid_exited <pid> — return 0 if pid no longer exists or is a zombie awaiting wait.
+_pid_exited() {
+    local pid="$1" stat
+    if ! kill -0 "${pid}" 2>/dev/null; then
+        return 0
+    fi
+    stat=$(ps -o stat= -p "${pid}" 2>/dev/null | tr -d '[:space:]') || true
+    [[ -z "${stat}" || "${stat}" == Z* ]]
+}
+
+# stop_pid <pid> — send SIGTERM, wait up to 5s for exit, escalate to SIGKILL,
+# and wait up to 5s more for teardown. Handles both direct children (avoiding
+# zombie false-positives and reaping via wait) and subshell-spawned daemons.
+stop_pid() {
+    local pid="$1" _
+    [[ -n "${pid}" ]] || return 0
+    if _pid_exited "${pid}"; then
+        wait "${pid}" 2>/dev/null || true
+        return 0
+    fi
+    kill "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+        if _pid_exited "${pid}"; then
+            wait "${pid}" 2>/dev/null || true
+            return 0
+        fi
+        sleep 0.1
+    done
+    kill -9 "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+        if _pid_exited "${pid}"; then
+            wait "${pid}" 2>/dev/null || true
+            return 0
+        fi
+        sleep 0.1
+    done
+    wait "${pid}" 2>/dev/null || true
+}

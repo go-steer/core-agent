@@ -37,23 +37,6 @@ BOT_TOKEN="tok_bot_$(openssl rand -hex 16)"
 
 build_core_agent
 
-stop_pid() {
-    local pid="$1"
-    if [[ -z "${pid}" ]] || ! kill -0 "${pid}" 2>/dev/null; then
-        return 0
-    fi
-    kill "${pid}" 2>/dev/null || true
-    # DAEMON_PID was spawned from a subshell, so bash `wait` cannot reap it;
-    # poll kill -0 until it actually exits (bounded to 5s, then SIGKILL).
-    for _ in $(seq 1 50); do
-        if ! kill -0 "${pid}" 2>/dev/null; then
-            return 0
-        fi
-        sleep 0.1
-    done
-    kill -9 "${pid}" 2>/dev/null || true
-}
-
 cleanup() {
     stop_pid "${TI_PID:-}"
     stop_pid "${DAEMON_PID:-}"
@@ -449,7 +432,7 @@ chmod 0600 "${USERS_FILE}"
 log_step "token_identity + proxy_identities allows X-Asserted-Caller session creation (#1485)"
 TI_DIR="${SMOKE_DIR}/token-identity"
 mkdir -p "${TI_DIR}/.agents"
-TI_PORT=$((PORT + 1))
+TI_PORT="${SMOKE_TI_PORT:-$((PORT + 1))}"
 TI_TOKEN="tok-switchboard-secret-value-0000"
 cat > "${TI_DIR}/.agents/config.json" <<EOF
 {
@@ -490,8 +473,8 @@ ti_create=$(curl -s -w '\n%{http_code}' -X POST \
     -d '{}' "http://127.0.0.1:${TI_PORT}/sessions")
 ti_code=$(tail -n1 <<<"${ti_create}")
 ti_body=$(sed '$d' <<<"${ti_create}")
-kill "${TI_PID}" 2>/dev/null || true
-wait "${TI_PID}" 2>/dev/null || true
+stop_pid "${TI_PID}"
+TI_PID=""
 if [[ "${ti_code}" != "201" ]] || ! grep -q '"user":"U12345"' <<<"${ti_body}"; then
     cat "${SMOKE_DIR}/ti.log" >&2
     fail "token_identity + X-Asserted-Caller POST /sessions got ${ti_code}: ${ti_body}"

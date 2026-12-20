@@ -28,6 +28,30 @@ set -euo pipefail
 ROOT="$(repo_root)"
 cd "${ROOT}"
 
+command -v python3 >/dev/null 2>&1 || {
+  echo "✗ python3 is not on PATH — smoke-hermetic needs python3 for ephemeral port allocation." >&2
+  exit 1
+}
+
+# Allocate N distinct ephemeral localhost TCP ports (held open simultaneously
+# until printed so two ports for the same script never collide, preventing
+# port clashes across concurrent runs such as parallel .worktrees/).
+pick_free_ports() {
+  python3 -c '
+import socket, sys
+socks = []
+try:
+    for _ in range(int(sys.argv[1])):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        socks.append(s)
+    print(" ".join(str(s.getsockname()[1]) for s in socks))
+finally:
+    for s in socks:
+        s.close()
+' "$1"
+}
+
 SCRIPTS=(
   "dev/smoke/06-inject-autonomous.sh"
   "dev/smoke/09-multi-session-bearer.sh"
@@ -62,9 +86,13 @@ unset GEMINI_API_KEY GOOGLE_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY \
 
 for script in "${SCRIPTS[@]}"; do
   name="$(basename "${script}" .sh)"
+  read -r smoke_port smoke_ti_port < <(pick_free_ports 2)
   echo
   echo "=== ${script} ==="
-  SMOKE_DIR="${TMP_WORK}/${name}" bash "${ROOT}/${script}"
+  SMOKE_DIR="${TMP_WORK}/${name}" \
+    SMOKE_PORT="${smoke_port}" \
+    SMOKE_TI_PORT="${smoke_ti_port}" \
+    bash "${ROOT}/${script}"
 done
 
 echo

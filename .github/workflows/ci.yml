@@ -85,16 +85,34 @@ jobs:
         run: dev/ci/presubmits/verify-ci-routing
       - name: Action and base-image pins
         run: dev/ci/presubmits/verify-action-pins
-      - uses: ./.github/actions/go-toolchain
+      - id: go
+        uses: ./.github/actions/go-toolchain
         # changelog_changed: the changelog invariant tests below need Go
         # on a CHANGELOG.md-only PR.
         if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true'
         with:
-          # setup-go@v5 caches ~/go/pkg/mod + ~/.cache/go-build using a
-          # key derived from go.sum. Letting it own those paths avoids
-          # the `tar: File exists` collision an explicit actions/cache@v4
-          # caused when both tried to restore the same directories.
-          cache-dependency-path: '**/go.sum'
+          # Disable setup-go's built-in cache here so it never collides
+          # (`tar: File exists`) with the explicit ~/go/pkg/mod and per-lane
+          # ~/.cache/go-build cache steps below (docs/ci-parallelism-design.md#CIP-3).
+          cache: 'false'
+      - name: Cache Go modules
+        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-
+      - name: Restore Go build cache (test)
+        id: go-build-cache
+        if: steps.classify.outputs.go_required != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-test-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-test-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}-
+            go-build-test-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-
       - if: steps.classify.outputs.go_required != 'false'
         run: go mod download
       - name: Build
@@ -183,6 +201,13 @@ jobs:
           path: coverage.out
           retention-days: 14
           if-no-files-found: error
+      - name: Save Go build cache (test)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.classify.outputs.go_required != 'false' && steps.go-build-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}
       - name: Non-Go fast path
         if: steps.classify.outputs.go_required == 'false'
         run: echo "non-Go change — skipped Go build/test pipeline"
@@ -197,11 +222,31 @@ jobs:
       - name: Classify changes
         id: classify
         uses: ./.github/actions/classify-changes
-      - uses: ./.github/actions/go-toolchain
+      - id: go
+        uses: ./.github/actions/go-toolchain
         if: steps.classify.outputs.go_required != 'false'
         with:
-          # setup-go@v5 owns the Go module + build caches.
-          cache-dependency-path: '**/go.sum'
+          # Per-lane ~/.cache/go-build cache managed explicitly below
+          # (docs/ci-parallelism-design.md#CIP-3).
+          cache: 'false'
+      - name: Cache Go modules
+        if: steps.classify.outputs.go_required != 'false'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-
+      - name: Restore Go build cache (lint)
+        id: go-build-cache
+        if: steps.classify.outputs.go_required != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}-
+            go-build-lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-
       # No actions/cache step for ~/.cache/golangci-lint:
       # cached analyzer results were producing CI findings that a
       # fresh local run (same v2.12.1, same config) couldn't
@@ -223,6 +268,13 @@ jobs:
       - name: Vet
         if: steps.classify.outputs.go_required != 'false'
         run: dev/ci/presubmits/vet
+      - name: Save Go build cache (lint)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.classify.outputs.go_required != 'false' && steps.go-build-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: ${{ steps.go-build-cache.outputs.cache-primary-key }}
       - name: Non-Go fast path
         if: steps.classify.outputs.go_required == 'false'
         run: echo "non-Go change — no Go to lint"

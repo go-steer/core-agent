@@ -43,6 +43,13 @@ description: >
 # version.
 
 inputs:
+  cache:
+    description: >
+      Passed through to actions/setup-go. Set to 'false' when the caller
+      manages ~/go/pkg/mod and ~/.cache/go-build with explicit actions/cache
+      steps (e.g. per-lane build caches in ci.yml) to avoid tar collisions.
+    required: false
+    default: 'true'
   cache-dependency-path:
     description: Passed through to actions/setup-go (module cache key).
     required: false
@@ -74,6 +81,7 @@ runs:
     - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
       with:
         go-version: ${{ steps.resolve.outputs.version }}
+        cache: ${{ inputs.cache }}
         cache-dependency-path: ${{ inputs.cache-dependency-path }}
 
     - name: Verify the running toolchain

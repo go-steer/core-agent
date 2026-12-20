@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Keep SHA-pinned GitHub Actions and digest-pinned Dockerfile base images
-# current (#1357).
+# Keep SHA-pinned GitHub Actions, digest-pinned Dockerfile base images
+# (#1357), and Go module dependencies (#1595) current.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
@@ -21,6 +21,10 @@ updates:
     schedule:
       interval: "weekly"
   - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "gomod"
     directory: "/"
     schedule:
       interval: "weekly"

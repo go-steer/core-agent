@@ -386,7 +386,7 @@ the older SPDX-shorthand variant) to the current canonical form.
 | go-licenses   | v2.0.1     | `dev/tools/verify-licenses`, `dev/tools/save-licenses`, `Dockerfile` |
 | apidiff       | v0.0.0-20260112195511-716be5621a96 | `dev/tools/verify-apidiff` (`APIDIFF_VERSION` env var) |
 | goimports     | latest     | `dev/tools/fix-go-format`, `dev/tools/verify-go-format`    |
-| govulncheck   | latest     | `dev/tools/verify-vuln`                                    |
+| govulncheck   | v1.11.0    | `dev/tools/common.sh` (`GOVULNCHECK_VERSION` env var)      |
 
 Bump deliberately — new linter releases can introduce findings that
 block CI. When you bump golangci-lint, run `dev/tools/lint-go` locally

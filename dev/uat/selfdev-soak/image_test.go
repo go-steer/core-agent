@@ -409,7 +409,9 @@ func TestDockerfileBakesModulesAndTools(t *testing.T) {
 	for _, want := range []string{
 		`go mod download all`,
 		`lint="$(sed -n 's/^GOLANGCI_LINT_VERSION="\(v[^"]*\)"$/\1/p' dev/tools/lint-go)"`,
+		`vuln="$(sed -n 's/^GOVULNCHECK_VERSION="\${GOVULNCHECK_VERSION:-\(v[^}]*\)}"$/\1/p' dev/tools/common.sh)"`,
 		`GOBIN=/out/tools go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${lint}"`,
+		`GOBIN=/out/tools go install "golang.org/x/vuln/cmd/govulncheck@${vuln}"`,
 		`cp -a "$(go env GOMODCACHE)/cache/download" /out/goproxy`,
 	} {
 		if !hasRun(ins, want) {
@@ -435,12 +437,21 @@ func TestDockerfileBakesModulesAndTools(t *testing.T) {
 		t.Error("GOPROXY is not the baked proxy alone; a missing module would reach for storage.googleapis.com and time out")
 	}
 
-	// The extraction must match lint-go's actual pin line.
-	raw, err := os.ReadFile(filepath.Join("..", "..", "tools", "lint-go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !regexp.MustCompile(`(?m)^GOLANGCI_LINT_VERSION="v[^"]*"$`).Match(raw) {
-		t.Error(`dev/tools/lint-go no longer has a GOLANGCI_LINT_VERSION="vX.Y.Z" line; the image build would fail`)
+	// The extractions must match lint-go's and common.sh's actual pin lines.
+	for _, pin := range []struct {
+		script string
+		re     string
+		label  string
+	}{
+		{"lint-go", `(?m)^GOLANGCI_LINT_VERSION="v[^"]*"$`, `GOLANGCI_LINT_VERSION="vX.Y.Z"`},
+		{"common.sh", `(?m)^GOVULNCHECK_VERSION="\$\{GOVULNCHECK_VERSION:-v[^}]*\}"$`, `GOVULNCHECK_VERSION="${GOVULNCHECK_VERSION:-vX.Y.Z}"`},
+	} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "tools", pin.script))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !regexp.MustCompile(pin.re).Match(raw) {
+			t.Errorf("dev/tools/%s no longer has a %s line; the image build would fail", pin.script, pin.label)
+		}
 	}
 }

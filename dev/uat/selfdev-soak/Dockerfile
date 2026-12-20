@@ -169,7 +169,8 @@ RUN cd /src; \
 # layout; the runtime GOPROXY is it alone, then off, so a module outside
 # this go.mod fails at once instead of timing out), and the three tools the
 # presubmits would otherwise `go install` at run time: golangci-lint at
-# the version dev/tools/lint-go pins, goimports and govulncheck.
+# the version dev/tools/lint-go pins, govulncheck at the version
+# dev/tools/common.sh pins, and goimports.
 # dev/tools/common.sh's ensure_tool takes a binary already on PATH.
 RUN cd /src; \
     go mod download all; \
@@ -178,9 +179,13 @@ RUN cd /src; \
       echo "selfdev-soak: no GOLANGCI_LINT_VERSION in dev/tools/lint-go" >&2; \
       exit 1; \
     fi; \
+    vuln="$(sed -n 's/^GOVULNCHECK_VERSION="\${GOVULNCHECK_VERSION:-\(v[^}]*\)}"$/\1/p' dev/tools/common.sh)"; \
+    if [[ -z "${vuln}" ]]; then \
+      vuln="v1.11.0"; \
+    fi; \
     GOBIN=/out/tools go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${lint}"; \
     GOBIN=/out/tools go install golang.org/x/tools/cmd/goimports@latest; \
-    GOBIN=/out/tools go install golang.org/x/vuln/cmd/govulncheck@latest; \
+    GOBIN=/out/tools go install "golang.org/x/vuln/cmd/govulncheck@${vuln}"; \
     cp -a "$(go env GOMODCACHE)/cache/download" /out/goproxy
 
 # ---- Runtime stage ----

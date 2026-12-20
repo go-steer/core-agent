@@ -19,6 +19,7 @@ set -euo pipefail
 . "$(dirname "$0")/common.sh"
 cd "$(repo_root)"
 
-ensure_tool govulncheck golang.org/x/vuln/cmd/govulncheck@latest
+# GOVULNCHECK_VERSION is pinned in dev/tools/common.sh (#1595).
+ensure_tool govulncheck "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
 
 exec govulncheck ./...

@@ -120,6 +120,11 @@ pin_toolchain() {
 
 pin_toolchain
 
+# Pinned govulncheck release shared by verify-vuln, verify-go-toolchain, and
+# the selfdev-soak image (#1595). Bump deliberately — new govulncheck releases
+# can change findings or CLI behavior.
+GOVULNCHECK_VERSION="${GOVULNCHECK_VERSION:-v1.11.0}"
+
 # ensure_tool <bin-name> <go-install-target>
 #
 # Checks for <bin-name> on PATH; if missing, installs the pinned version

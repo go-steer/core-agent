@@ -1,6 +1,6 @@
 module github.com/go-steer/core-agent/v3
 
-go 1.26.10
+go 1.26.12
 
 toolchain go1.27.5
 
@@ -38,7 +38,7 @@ require (
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
 	golang.org/x/time v0.16.0
-	google.golang.org/adk/v2 v2.9.0
+	google.golang.org/adk/v2 v2.10.0
 	google.golang.org/api v0.315.0
 	google.golang.org/genai v1.79.1
 	google.golang.org/grpc v1.85.0
@@ -143,7 +143,6 @@ require (
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.48.0 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.48.0 // indirect
 	go.opentelemetry.io/otel/log v1.48.0 // indirect
-	go.opentelemetry.io/otel/log/global v1.48.0 // indirect
 	go.opentelemetry.io/otel/sdk/log v1.48.0 // indirect
 	go.opentelemetry.io/proto/otlp v1.11.1 // indirect
 	go.opentelemetry.io/proto/slim/otlp v1.11.1 // indirect

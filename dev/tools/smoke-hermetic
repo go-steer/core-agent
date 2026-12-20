@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Run the 5 hermetic (echo-mock, credential-free) scripts under dev/smoke/
+# so they stay exercised on every Go-route PR instead of rotting unnoticed
+# (#1554).
+#
+# The remaining scripts in dev/smoke/ require live LLM/cloud credentials and
+# are run manually or in credentialed workflows (see dev/smoke/README.md).
+#
+# Needs no network and no API keys: provider credential env vars are dropped
+# before invoking each script, and a skip (exit 77) is treated as a failure.
+set -euo pipefail
+. "$(dirname "$0")/common.sh"
+
+ROOT="$(repo_root)"
+cd "${ROOT}"
+
+command -v python3 >/dev/null 2>&1 || {
+  echo "✗ python3 is not on PATH — smoke-hermetic needs python3 for ephemeral port allocation." >&2
+  exit 1
+}
+
+# Allocate N distinct ephemeral localhost TCP ports (held open simultaneously
+# until printed so two ports for the same script never collide, preventing
+# port clashes across concurrent runs such as parallel .worktrees/).
+pick_free_ports() {
+  python3 -c '
+import socket, sys
+socks = []
+try:
+    for _ in range(int(sys.argv[1])):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.bind(("127.0.0.1", 0))
+        socks.append(s)
+    print(" ".join(str(s.getsockname()[1]) for s in socks))
+finally:
+    for s in socks:
+        s.close()
+' "$1"
+}
+
+SCRIPTS=(
+  "dev/smoke/06-inject-autonomous.sh"
+  "dev/smoke/09-multi-session-bearer.sh"
+  "dev/smoke/10-multi-session-resume.sh"
+  "dev/smoke/13-vcs-github.sh"
+  "dev/smoke/14-memory-stateless-cli.sh"
+)
+
+TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/core-agent-smoke-hermetic.XXXXXX")"
+cleanup() {
+  rm -rf "${TMP_WORK}"
+}
+trap cleanup EXIT
+
+# Build core-agent once into our isolated temp dir so none of the scripts
+# reuse a stale /tmp/core-agent binary from another branch or worktree, and
+# tell _common.sh::build_core_agent not to rebuild it per script.
+export TMPDIR="${TMP_WORK}"
+export CORE_AGENT="${TMP_WORK}/core-agent"
+export CORE_AGENT_PREBUILT=1
+echo "→ building core-agent → ${CORE_AGENT}"
+go build -o "${CORE_AGENT}" ./cmd/core-agent
+
+# Drop ambient provider credentials and memory overrides so the hermetic
+# scripts cannot silently depend on a developer's local environment.
+unset GEMINI_API_KEY GOOGLE_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY \
+  GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION ANTHROPIC_VERTEX_PROJECT_ID \
+  CLOUD_ML_REGION MCP_GOOGLE_OAUTH_SMOKE_PROJECT \
+  CORE_AGENT_MEMORY_REF CORE_AGENT_MEMORY_NAMESPACE CORE_AGENT_MEMORY_AGENT \
+  CORE_AGENT_MEMORY_USER CORE_AGENT_MEMORY_SHARED CORE_AGENT_MEMORY_PRELOAD \
+  CORE_AGENT_MEMORY_CONSOLIDATE
+
+for script in "${SCRIPTS[@]}"; do
+  name="$(basename "${script}" .sh)"
+  read -r smoke_port smoke_ti_port < <(pick_free_ports 2)
+  echo
+  echo "=== ${script} ==="
+  SMOKE_DIR="${TMP_WORK}/${name}" \
+    SMOKE_PORT="${smoke_port}" \
+    SMOKE_TI_PORT="${smoke_ti_port}" \
+    bash "${ROOT}/${script}"
+done
+
+echo
+echo "✓ all ${#SCRIPTS[@]} hermetic dev/smoke scripts passed"

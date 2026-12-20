@@ -66,6 +66,7 @@ STEPS=(
   "test              dev/tools/test-unit"
   "evals             dev/tools/evals"
   "examples          dev/tools/examples-smoke"
+  "smoke-hermetic    dev/tools/smoke-hermetic"
   "selfdev-soak      dev/tools/verify-selfdev-soak"
   "release-notes     dev/tools/verify-release-notes"
   "licenses          dev/tools/verify-licenses"

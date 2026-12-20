@@ -13,7 +13,7 @@ source "$(dirname "$0")/_common.sh"
 
 log_step "inject-autonomous: examples/autonomous-handle end-to-end"
 output=$(
-    cd "$(repo_root)" && timeout 30 go run ./examples/autonomous-handle 2>&1
+    cd "$(repo_root)" && run_with_timeout 30 go run ./examples/autonomous-handle 2>&1
 )
 echo "${output}"
 

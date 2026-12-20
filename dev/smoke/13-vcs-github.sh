@@ -83,6 +83,6 @@ assert_contains "vcs: 1 forge(s) (gh=github/git.internal.example), 1 repo(s) (ac
 pass "core-agent booted with config.vcs and printed startup line"
 
 log_step "13-vcs-github: run hermetic end-to-end GitHub/GitLab/git flow against httptest forge"
-go test -v -run 'TestSuite_EndToEndGitOpsWorkflow|TestSuite_GuardsAndCredentialRefusal|TestSuite_ApproverReceivesDiffSummary' ./pkg/tools/vcs/... \
+(cd "$(repo_root)" && go test -v -run 'TestSuite_EndToEndGitOpsWorkflow|TestSuite_GuardsAndCredentialRefusal|TestSuite_ApproverReceivesDiffSummary' ./pkg/tools/vcs/...) \
     || fail "hermetic vcs end-to-end flow failed"
 pass "hermetic vcs_* end-to-end flow passed"

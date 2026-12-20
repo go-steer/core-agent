@@ -42,11 +42,13 @@ OPS_TOKEN="tok_ops_$(openssl rand -hex 16)"
 build_core_agent
 
 DAEMON_PID=""
+kill_daemon() {
+    stop_pid "${DAEMON_PID:-}"
+    DAEMON_PID=""
+}
+
 cleanup() {
-    if [[ -n "${DAEMON_PID}" ]] && kill -0 "${DAEMON_PID}" 2>/dev/null; then
-        kill "${DAEMON_PID}" 2>/dev/null || true
-        wait "${DAEMON_PID}" 2>/dev/null || true
-    fi
+    kill_daemon
 }
 trap cleanup EXIT
 
@@ -112,13 +114,7 @@ start_daemon() {
     done
 }
 
-kill_daemon() {
-    if [[ -n "${DAEMON_PID}" ]] && kill -0 "${DAEMON_PID}" 2>/dev/null; then
-        kill "${DAEMON_PID}" 2>/dev/null || true
-        wait "${DAEMON_PID}" 2>/dev/null || true
-    fi
-    DAEMON_PID=""
-}
+# kill_daemon is defined above alongside cleanup().
 
 # =========================================================================
 # Run 1: create alice + bob sessions, inject into alice, then kill.

@@ -205,13 +205,16 @@ rig** — it meets #647's criterion, which is the smaller claim.
 
 ## Running it
 
-Needs a cluster with the `gke-platform-agent` recipe already deployed:
-the rig borrows that recipe's ServiceAccount (for the Workload Identity
-binding) and its env ConfigMap (for the Vertex project and location), so
-there is no IAM setup of its own. It borrows nothing else — its own
-config, session DB, Deployment and Service — so tearing it down cannot
-take the recipe with it, and running it cannot change the recipe's
-behaviour.
+> **Note:** `examples/gke-platform-agent/` was retired in #1555 (superseded by
+> `go-steer/shipmind`), so this rig can no longer be bootstrapped solely from
+> an in-repo recipe. Pre-provision a namespace containing a Workload Identity
+> ServiceAccount and env ConfigMap (for the Vertex project and location), and
+> point `UAT_ENV_FILE` (or `DEMO_NS`, `KUBE_CONTEXT`, `UAT_KSA`, `UAT_ENV_CM`)
+> at it before running.
+
+The rig borrows only that ServiceAccount and env ConfigMap — its own
+config, session DB, Deployment and Service are isolated — so tearing it down
+cannot take the shared setup with it, and running it cannot change it.
 
 ```bash
 dev/uat/approval-gate/run.sh

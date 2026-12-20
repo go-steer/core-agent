@@ -30,7 +30,7 @@ Both trigger on `push: tags: ['v*.*.*']`.
    ```
    Optional inputs: `-f model=…`, `-f provider=…`, `-f ceiling=…`. Uses the repository's keyless WIF Vertex credentials and publishes the board to the job summary and `evals-outcome-board` artifact.
 
-   **Or locally** (requires `kind`, `kubectl`, a container runtime, `lookout` at `outcome.PinnedLookout`, and live model credentials):
+   **Or locally** (requires `kind`, `kubectl`, a container runtime, `lookout` at `outcome.PinnedLookout` — bumped manually in `internal/evals/outcome/surface.go` with no weekly bot — and live model credentials):
    ```bash
    go install "github.com/go-steer/k8s-lookout/cmd/lookout@$(go run ./internal/evals/cmd/outcome --print-lookout-pin)"
    for img in $(go run ./internal/evals/cmd/outcome --print-images); do docker pull "$img"; done

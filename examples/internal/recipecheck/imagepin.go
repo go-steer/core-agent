@@ -17,11 +17,8 @@
 //
 // Finding the pins is not this file's job — internal/imagepin does
 // that, scoped to whatever image family it is handed. This file
-// supplies the daemon family and all of the judgment. The split exists
-// because a second consumer asks a different question of the same
-// declaration sites (dev/lookout-pin-check, #787: "is this pin still
-// current upstream?"), and it must not drag a network call into
-// test-unit to do it.
+// supplies the daemon family and all of the judgment, keeping discovery
+// reusable and offline in test-unit.
 
 package recipecheck
 

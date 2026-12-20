@@ -2,23 +2,27 @@
 title: Kubernetes troubleshooting agent
 ---
 
+:::note[Recipe moved to go-steer/shipmind]
+The standalone `examples/gke-troubleshoot-agent/` recipe was retired in [#1555](https://github.com/go-steer/core-agent/issues/1555). Maintained production GKE operational recipes (triage, chat, watchboard, manifests, RBAC, and deployment `k8s-lookout` pin management) now live in [go-steer/shipmind](https://github.com/go-steer/shipmind). This page remains as an architecture reference for pairing `core-agent` with `k8s-lookout`.
+:::
+
 Propose-only Kubernetes triage running as `core-agent` inside your cluster. An event-watcher sidecar ([k8s-lookout](https://github.com/go-steer/k8s-lookout)'s `lookout watch`, deployed under the `lookout-watch` name) streams filtered Events into per-incident sessions on the daemon; a router skill (`k8s-triage`) loads reason-specific references and drives a **diagnose → verify → propose → escalate** loop. Every incident closes with a structured summary in the eventlog and, when it did not clear on its own, a page to the configured `oncall` alert target.
 
 The agent does not mutate the cluster, and that is a property of the configuration rather than of the prompt: the only MCP server wired in is GKE's **read-only** endpoint, `bash`/`write_file`/`edit_file`/`delete_file`/`fetch_url` are in `tools.disable`, and the daemon's KSA holds a read-only custom role — `roles/container.viewer` plus `container.pods.getLogs`, nothing else. There is no mutating verb in the catalog for a persona to reach for. Remediation is written into the incident summary as a proposal; a human applies it.
 
-Shipped in **v2.6**, re-scoped to propose-only in **v2.9**. Requires v2.4's multi-session substrate + v2.5's session-resume (both on by default in the recipe).
+Originally shipped in **v2.6** and re-scoped to propose-only in **v2.9**. Requires v2.4's multi-session substrate + v2.5's session-resume (both enabled in the reference config below).
 
 :::caution[Minimum daemon image: `2.9.0-dev.6`]
-Two floors stack, and they fail in opposite ways. Both are written as pre-release tags because that is where the thing each one needs landed; the example overlays pin `2.9.0`, the first GA at or over the higher of them.
+Two floors stack, and they fail in opposite ways. Both are written as pre-release tags because that is where the thing each one needs landed; `2.9.0` is the first GA at or over the higher of them.
 
-From `2.9.0-dev.1`, the recipe's `config.json` uses `alerts` and `tools.wait_and_verify`, both new in v2.9. An older daemon does **not** reject that config: `pkg/config` ignores unknown keys, so it boots clean, drops both blocks, registers neither the `alert` nor the `wait_and_verify` tool, and then runs a triage skill that instructs the model to call them. There is no version error to read — the symptom is an agent that can never reach RESOLVED and never pages. The example overlays pin at or above the floor, and a repo test ([#680](https://github.com/go-steer/core-agent/issues/680)) fails the build if any overlay drops below it or pins a tag that was never published.
+From `2.9.0-dev.1`, the config uses `alerts` and `tools.wait_and_verify`, both new in v2.9. An older daemon does **not** reject that config: `pkg/config` ignores unknown keys, so it boots clean, drops both blocks, registers neither the `alert` nor the `wait_and_verify` tool, and then runs a triage skill that instructs the model to call them. There is no version error to read — the symptom is an agent that can never reach RESOLVED and never pages. Pin daemon overlays at or above the floor (for recipes still in this repo, `examples/internal/recipecheck` enforces that at test time, [#680](https://github.com/go-steer/core-agent/issues/680)).
 
 From `2.9.0-dev.6`, the manifests themselves need the image. [#986](https://github.com/go-steer/core-agent/issues/986) dropped the `install-users-json` initContainer — a `runAsUser: 0` container in an otherwise non-root pod whose only job was one `chmod` — and mounts the Secret directly, which needs [#944](https://github.com/go-steer/core-agent/issues/944); and it swapped the readiness probe to `httpGet /healthz`, which needs [#946](https://github.com/go-steer/core-agent/issues/946). Nothing checks that floor automatically, because it is a property of the YAML rather than of the config, but unlike the first one it fails loudly: an older daemon aborts at auth init on mode `0440`, and if it got past that it would 404 the probe and never go Ready. Liveness stayed on `tcpSocket`, and as of [#978](https://github.com/go-steer/core-agent/issues/978) that is a decision rather than a leftover: `/healthz` now reports whether the wake loops are getting any work done, and the faults that answer no — a revoked binding, an expired credential, an exhausted quota — are the ones a restart cannot fix.
 :::
 
-Full production GKE operational recipes (triage, chat, watchboard, and `k8s-lookout` pin management) now live in [go-steer/shipmind](https://github.com/go-steer/shipmind); the earlier `examples/gke-troubleshoot-agent/` recipe was retired in [#1555](https://github.com/go-steer/core-agent/issues/1555). Design doc: `docs/archive/k8s-event-agent-design.md`.
+Design doc: `docs/archive/k8s-event-agent-design.md`.
 
-> **Note:** the watcher ships from [go-steer/k8s-lookout](https://github.com/go-steer/k8s-lookout) as `ghcr.io/go-steer/lookout`, entrypoint `lookout watch`. Two floors stack under it: `v0.11.0` is where the watcher started sending `Content-Type: application/json` on its bodyless `POST /sessions` (required by daemons ≥ 2.8.0-dev.1), and `v0.17.0` is where lookout retired the `k8s-event-watcher` transition naming (`lookout-watch`, `lookout-watch-token`, and `lookout_*` metrics). See [go-steer/shipmind](https://github.com/go-steer/shipmind) for maintained manifests, RBAC, and pin management.
+> **Note:** the watcher ships from [go-steer/k8s-lookout](https://github.com/go-steer/k8s-lookout) as `ghcr.io/go-steer/lookout`, entrypoint `lookout watch`. Two floors stack under it: `v0.11.0` is where the watcher started sending `Content-Type: application/json` on its bodyless `POST /sessions` (required by daemons ≥ 2.8.0-dev.1), and `v0.17.0` is where lookout retired the `k8s-event-watcher` transition naming (`lookout-watch`, `lookout-watch-token`, and `lookout_*` metrics). See [go-steer/shipmind](https://github.com/go-steer/shipmind) for maintained manifests, RBAC, and deployment pin management.
 
 ---
 
@@ -86,7 +90,7 @@ The reference files own:
 - A remediation-proposal table (Evidence → Proposed change → Verify)
 - When-to-escalate guidance
 
-Shipped reference set covers the top 10 real-world failure modes:
+The reference pattern covers these 10 failure modes (plus a fallback):
 
 | Reason | Playbook covers |
 |---|---|

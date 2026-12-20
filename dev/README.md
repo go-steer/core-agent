@@ -309,8 +309,13 @@ dev/tools/verify-pricing-fresh
 ```
 
 (The former weekly `lookout-pin-check.yml` workflow was retired with the
-GKE operational recipes in #1555; pin management for `k8s-lookout` now
-lives in [go-steer/shipmind](https://github.com/go-steer/shipmind).)
+GKE operational recipes in #1555. Recipe/deployment `k8s-lookout` pin
+management now lives in [go-steer/shipmind](https://github.com/go-steer/shipmind).
+The sole remaining `k8s-lookout` pin in `core-agent` is the O-tier eval
+baseline constant `internal/evals/outcome.PinnedLookout`, used by
+`.github/workflows/evals-outcome.yml` and the pre-tag release gate; like
+the pinned eval model IDs, it is bumped manually via a reviewable PR with
+an outcome-board delta rather than by a weekly bot.)
 
 ## License headers
 

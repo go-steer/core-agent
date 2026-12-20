@@ -85,9 +85,6 @@ func NewFamily(provenance *regexp.Regexp, names ...string) *Family {
 	}
 }
 
-// Names returns the image names this family matches, longest first.
-func (f *Family) Names() []string { return append([]string{}, f.names...) }
-
 // Matches reports whether an image name belongs to this family.
 func (f *Family) Matches(name string) bool {
 	for _, want := range f.names {
@@ -579,8 +576,8 @@ func expandVars(ref string, vars map[string]string) string {
 // pin nobody wrote it about.
 //
 // That blank-line stop is NEW as of #787, and it is a real semantics
-// change for the two pre-existing callers — [Family.pinFromManifest]
-// and [Family.PinsFromDockerfile], both resolving DigestVersion
+// change for the two pre-existing callers — [pinFromManifest]
+// and [PinsFromDockerfile], both resolving DigestVersion
 // provenance for #680's gate. Before, a `# core-agent-version:` comment
 // separated from its digest pin by a blank line still resolved; now it
 // does not, and the pin reads as having no declared version. Nothing in
@@ -591,9 +588,7 @@ func expandVars(ref string, vars map[string]string) string {
 // surprise worth having written down.
 //
 // The line off lands in is dropped first, so a caller may point at the
-// reference itself rather than at the margin. Every caller in this
-// package passes a line-start offset, where that makes no difference;
-// it is here for the mid-line callers in the site scanner.
+// reference itself rather than at the margin.
 func CommentMarkerAbove(body []byte, off int, match func(string) (string, bool)) string {
 	lines := strings.Split(string(body[:off]), "\n")
 	lines = lines[:len(lines)-1]

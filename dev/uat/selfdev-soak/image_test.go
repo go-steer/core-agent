@@ -437,7 +437,7 @@ func TestDockerfileBakesModulesAndTools(t *testing.T) {
 		t.Error("GOPROXY is not the baked proxy alone; a missing module would reach for storage.googleapis.com and time out")
 	}
 
-	// The extractions must match lint-go's and verify-vuln's actual pin lines.
+	// The extractions must match lint-go's and common.sh's actual pin lines.
 	for _, pin := range []struct {
 		script string
 		re     string

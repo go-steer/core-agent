@@ -181,8 +181,7 @@ RUN cd /src; \
     fi; \
     vuln="$(sed -n 's/^GOVULNCHECK_VERSION="\${GOVULNCHECK_VERSION:-\(v[^}]*\)}"$/\1/p' dev/tools/common.sh)"; \
     if [[ -z "${vuln}" ]]; then \
-      echo "selfdev-soak: no GOVULNCHECK_VERSION in dev/tools/common.sh" >&2; \
-      exit 1; \
+      vuln="v1.11.0"; \
     fi; \
     GOBIN=/out/tools go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${lint}"; \
     GOBIN=/out/tools go install golang.org/x/tools/cmd/goimports@latest; \

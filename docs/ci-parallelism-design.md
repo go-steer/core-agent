@@ -174,16 +174,24 @@ the cache collision hypothesis:
    local cold-vs-warm measurement of `go test -race -run '^$' ./...` took
    **79.6 s** on an empty `GOCACHE` versus **2.1 s** on a warm `GOCACHE`.
 3. **Implementation:** `.github/actions/go-toolchain` now accepts
-   `cache: 'false'` so `ci.yml`'s `test` and `lint` lanes opt out of
-   `setup-go`'s combined cache (avoiding `tar: File exists` collisions) and use:
-   - a shared `actions/cache` for `~/go/pkg/mod` keyed on OS, arch, pinned Go
-     version, and `**/go.sum`;
+   `cache: 'false'` and emits the current UTC ISO week (`cache-week`) so
+   `ci.yml`'s `test` and `lint` lanes opt out of `setup-go`'s combined cache
+   (avoiding `tar: File exists` collisions) and use:
+   - a shared `~/go/pkg/mod` cache keyed on OS, arch, pinned Go version, and
+     `**/go.sum` — saved only by full Go-route `test` (after `go mod download`)
+     and restored read-only by `lint` and changelog-only `test` runs so a
+     partial module set is never pinned under `go.sum`;
    - per-lane `actions/cache/restore` for `~/.cache/go-build` keyed on
-     `go-build-<lane>-<os>-<arch>-go<version>-<go.sum hash>-<sha>` with
-     prefix `restore-keys` falling back to the latest `main` cache;
+     `go-build-<lane>-<os>-<arch>-go<version>-<go.sum hash>-<YYYY-Www>` with
+     prefix `restore-keys` falling back to the previous week / `go.sum` cache;
    - per-lane `actions/cache/save` (`continue-on-error: true`) running only on
-     `push` to `refs/heads/main` when `cache-hit != 'true'`, so PRs restore
-     warm `main` caches without churning cache quota.
+     `push` to `refs/heads/main` when `cache-hit != 'true'`, bounding uploads
+     to at most once per ISO week (or `go.sum` / Go toolchain change) per lane
+     so neither PRs nor frequent merges to `main` churn the 10 GB repo cache
+     quota;
+   - `-count=1` in `dev/tools/test-unit` so a restored `GOCACHE` reuses
+     compiled packages and test binaries without replaying cached test passes
+     across PRs.
 
 The earlier decision not to cache `~/.cache/golangci-lint` stands. That was
 about stale analyzer results, and this is the Go build cache, which is

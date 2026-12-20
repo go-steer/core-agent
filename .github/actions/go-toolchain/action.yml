@@ -59,6 +59,9 @@ outputs:
   version:
     description: The pinned toolchain version, without the `go` prefix (e.g. 1.26.6).
     value: ${{ steps.resolve.outputs.version }}
+  cache-week:
+    description: Current UTC ISO week (YYYY-Www) for bounding per-lane build cache rotation.
+    value: ${{ steps.resolve.outputs.cache-week }}
 
 runs:
   using: composite
@@ -70,6 +73,7 @@ runs:
         set -euo pipefail
         version="$(dev/tools/verify-go-toolchain --print)"
         echo "version=${version}" >> "$GITHUB_OUTPUT"
+        echo "cache-week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
         # Job-wide, so the pin also covers the ad-hoc `run: go ...`
         # steps that never source dev/tools/common.sh. GOTOOLCHAIN
         # names an exact toolchain, where go.mod's directive is only a

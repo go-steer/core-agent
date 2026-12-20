@@ -96,8 +96,19 @@ jobs:
           # ~/.cache/go-build cache steps below (docs/ci-parallelism-design.md#CIP-3).
           cache: 'false'
       - name: Cache Go modules
-        if: steps.classify.outputs.go_required != 'false' || steps.classify.outputs.changelog_changed == 'true'
+        # Only full Go-route `test` (which runs `go mod download` immediately
+        # below) saves the shared `go-mod-*` key so a partial module download
+        # from `lint` or a changelog-only run never gets pinned under go.sum.
+        if: steps.classify.outputs.go_required != 'false'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-
+      - name: Restore Go modules (changelog-only)
+        if: steps.classify.outputs.go_required == 'false' && steps.classify.outputs.changelog_changed == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
           key: go-mod-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}
@@ -109,7 +120,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-test-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}-${{ github.sha }}
+          key: go-build-test-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}-${{ steps.go.outputs.cache-week }}
           restore-keys: |
             go-build-test-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}-
             go-build-test-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-
@@ -229,9 +240,9 @@ jobs:
           # Per-lane ~/.cache/go-build cache managed explicitly below
           # (docs/ci-parallelism-design.md#CIP-3).
           cache: 'false'
-      - name: Cache Go modules
+      - name: Restore Go modules
         if: steps.classify.outputs.go_required != 'false'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
           key: go-mod-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}
@@ -243,7 +254,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-build-lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}-${{ github.sha }}
+          key: go-build-lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}-${{ steps.go.outputs.cache-week }}
           restore-keys: |
             go-build-lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-${{ hashFiles('**/go.sum') }}-
             go-build-lint-${{ runner.os }}-${{ runner.arch }}-go${{ steps.go.outputs.version }}-

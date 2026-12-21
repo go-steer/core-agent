@@ -147,7 +147,8 @@ func writeFileFunc(gate *permissions.Gate) functiontool.Func[writeFileArgs, writ
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return writeFileResult{}, fmt.Errorf("write_file: mkdir: %w", err)
 		}
-		if err := atomicWrite(path, []byte(in.Content), 0o644); err != nil {
+		mode := existingFileMode(path, 0o644)
+		if err := atomicWrite(path, []byte(in.Content), mode); err != nil {
 			return writeFileResult{}, fmt.Errorf("write_file: %w", err)
 		}
 		return writeFileResult{Status: "wrote " + path, Bytes: len(in.Content)}, nil
@@ -190,7 +191,8 @@ func editFileFunc(gate *permissions.Gate) functiontool.Func[editFileArgs, editFi
 			n = count
 		}
 		updated := strings.Replace(body, in.OldString, in.NewString, n)
-		if err := atomicWrite(path, []byte(updated), 0o644); err != nil {
+		mode := existingFileMode(path, 0o644)
+		if err := atomicWrite(path, []byte(updated), mode); err != nil {
 			return editFileResult{}, fmt.Errorf("edit_file: %w", err)
 		}
 		return editFileResult{Status: editedStatus(path, n), Replacements: n}, nil
@@ -292,6 +294,17 @@ func sliceLines(text string, offset, limit int) string {
 		end = offset + limit
 	}
 	return strings.Join(lines[offset:end], "")
+}
+
+// existingFileMode returns the permission bits of path if it already exists,
+// or fallback when creating a new file. Callers resolve symlinks and run the
+// permission gate via absolutizeIn + CheckFileWriteWithArgs first.
+func existingFileMode(path string, fallback fs.FileMode) fs.FileMode {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fallback
+	}
+	return info.Mode().Perm()
 }
 
 // atomicWrite writes data to path via temp + rename so a crash mid-write

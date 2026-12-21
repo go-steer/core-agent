@@ -456,3 +456,87 @@ func TestStat_DirReportsIsDir(t *testing.T) {
 		t.Errorf("IsDir = false, want true for directory")
 	}
 }
+
+func TestWriteFile_PreservesExistingModeAndDefaultsNewTo0644(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	gate := gateFor(t, dir)
+	fn := writeFileFunc(gate)
+
+	// New file defaults to 0o644.
+	newPath := filepath.Join(dir, "new.txt")
+	if _, err := fn(adkagent.Context(nil), writeFileArgs{Path: newPath, Content: "hello\n"}); err != nil {
+		t.Fatalf("write_file new: %v", err)
+	}
+	info, err := os.Stat(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o644 {
+		t.Errorf("new file mode = %#o, want 0644", got)
+	}
+
+	// Overwriting an existing 0o755 script preserves 0o755.
+	script := filepath.Join(dir, "run.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fn(adkagent.Context(nil), writeFileArgs{Path: script, Content: "#!/bin/sh\necho new\n"}); err != nil {
+		t.Fatalf("write_file overwrite: %v", err)
+	}
+	info, err = os.Stat(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Errorf("overwritten script mode = %#o, want 0755", got)
+	}
+
+	// Overwriting via an in-scope symlink preserves the target's 0o755 mode.
+	link := filepath.Join(dir, "run-link.sh")
+	if err := os.Symlink(script, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fn(adkagent.Context(nil), writeFileArgs{Path: link, Content: "#!/bin/sh\necho via-link\n"}); err != nil {
+		t.Fatalf("write_file symlink: %v", err)
+	}
+	info, err = os.Stat(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Errorf("symlink target mode = %#o, want 0755", got)
+	}
+}
+
+func TestEditFile_PreservesExistingMode(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	gate := gateFor(t, dir)
+	fn := editFileFunc(gate)
+
+	for _, mode := range []os.FileMode{0o755, 0o600} {
+		path := filepath.Join(dir, "script-"+mode.String()+".sh")
+		if err := os.WriteFile(path, []byte("#!/bin/sh\necho OLD\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fn(adkagent.Context(nil), editFileArgs{
+			Path: path, OldString: "OLD", NewString: "NEW",
+		}); err != nil {
+			t.Fatalf("edit_file (%#o): %v", mode, err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != mode {
+			t.Errorf("edited file mode = %#o, want %#o", got, mode)
+		}
+	}
+}

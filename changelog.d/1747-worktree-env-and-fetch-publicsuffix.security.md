@@ -1,0 +1,1 @@
+- **Worktree env & fetch_url hardening (`pkg/agent/background`, `pkg/tools`):** Scrub withheld env vars on git worktree calls and reject empty or public-suffix allow/header wildcards (e.g. `*.github.io`, `*.googleapis.com`) in `fetch_url` ([#1747](https://github.com/go-steer/core-agent/issues/1747))

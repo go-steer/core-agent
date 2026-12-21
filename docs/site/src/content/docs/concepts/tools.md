@@ -264,7 +264,7 @@ Two consequences follow from running in a separate group:
 
 ## Output truncation
 
-Every tool's output is capped per-call by `cfg.MaxBytes` and `cfg.MaxLines` (see [Configuration](/reference/configuration/)). When a result hits the cap, the response includes a `truncated: true` flag and the model sees only the head — preventing a single oversize `grep` or `bash` output from blowing the context window.
+Every tool's output is capped per-call by `cfg.MaxBytes` and `cfg.MaxLines` (see [Configuration](/reference/configuration/)). File and search tools keep the head with a truncation marker; `bash` retains the tail on valid UTF-8 boundaries (so compiler and test errors stay visible) and always emits a truncation marker when bytes or lines were dropped. When a `bash` call times out, it returns its captured partial `stdout`/`stderr` with `timed_out: true` and an explanatory `notice` rather than discarding output via a tool error.
 
 For repeated large-output operations, the [agentic wrappers](/concepts/context-management/) (below) are a stronger answer: they route the bulk output through a cheaper model and return only a digest.
 

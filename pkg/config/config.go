@@ -2023,7 +2023,7 @@ func (c OTELMetricsConfig) SessionLabelsEnabled() bool {
 // is treated as default-deny (the tool refuses every fetch and returns
 // a clear error pointing at this config field).
 //
-// Patterns are host-only globs (e.g. "github.com", "*.googleapis.com",
+// Patterns are host-only globs (e.g. "github.com", "*.example.com",
 // "*.svc.cluster.local"). HTTPS is assumed unless the pattern is
 // prefixed with "http://", in which case plain HTTP is allowed for
 // that pattern only (intentionally awkward — operators have to type

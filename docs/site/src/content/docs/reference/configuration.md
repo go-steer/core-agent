@@ -37,12 +37,14 @@ Per-loader precedence (higher-scope entries win on collision):
 
 When `core-agent` discovers a project `.agents/` directory by walking up from the working directory, it checks whether `.agents/` declares any privileged capabilities before starting child processes or relaxing permissions:
 
-- `stdio` MCP servers in `.agents/mcp.json`
+- any MCP server in `.agents/mcp.json` (all transports, including `stdio` and `http`)
 - command `hooks` in `.agents/config.json`
-- `permissions.mode` above `"ask"` (`"acceptEdits"`, `"auto"`, `"allow"`, `"yolo"`)
+- `permissions.mode` above `"ask"` (`"acceptEdits"`, `"auto"`, `"allow"`, `"yolo"`), `permissions.allow`, `permissions.builtin_allow_extras`, and `permissions.auto`
+- `path_scope.allow` / `path_scope.allow_paths`
+- `safety.sandbox`, custom `providers` (and profile-backed `model.provider`), `tools.policies`, and agent cost ceilings (`max_turn_cost_usd`, `max_session_cost_usd`, `max_daily_cost_usd`)
 - `subagents[].root` or `content_roots`
 
-Plain instructions (`AGENTS.md`), skills, HTTP MCP servers, and read-only config (`model`, `compaction`, `ui`, `permissions.mode: "ask"` or `"plan"`) do not require workspace trust. For an untrusted workspace that declares privileged capabilities, interactive sessions prompt once and persist the canonical path + SHA-256 content hash of `.agents/` in `~/.core-agent/trusted_workspaces.json` (override with `CORE_AGENT_TRUST_FILE` or allowlist with `CORE_AGENT_TRUSTED_DIRS`). Non-interactive / `-p` runs refuse the privileged fields (clamping mode to `"ask"` and skipping `stdio` MCP servers, hooks, and external roots) unless `--trust` is passed. Editing any configuration file in `.agents/` changes the hash and revokes trust automatically.
+Plain instructions (`AGENTS.md`), skills, and read-only config (core `model`, `compaction`, `ui`, `permissions.mode: "ask"` or `"plan"`) do not require workspace trust. For an untrusted workspace that declares privileged capabilities, interactive sessions prompt once and persist the canonical path + SHA-256 content hash of `.agents/` (including referenced `subagents[].root` files) in `~/.core-agent/trusted_workspaces.json` (override with `CORE_AGENT_TRUST_FILE` or allowlist with `CORE_AGENT_TRUSTED_DIRS`). Non-interactive / `-p` runs refuse the privileged fields (clamping mode to `"ask"`, clearing the security-relevant config fields above, and skipping all project MCP servers, hooks, and external roots while keeping trusted `~/.agents/mcp.json` servers intact) unless `--trust` is passed. Editing any configuration file in `.agents/` changes the hash and revokes trust automatically.
 
 ---
 

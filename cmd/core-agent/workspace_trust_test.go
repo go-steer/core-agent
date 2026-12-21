@@ -16,9 +16,12 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-steer/core-agent/v3/pkg/config"
@@ -83,5 +86,54 @@ func TestApplyWorkspaceTrust_ClampsUntrustedDiscoveryAndPersistsWithTrustFlag(t 
 	}
 	if !config.IsWorkspaceTrusted("", agentsDir) {
 		t.Fatal("expected workspace to be persisted in trust store after --trust")
+	}
+}
+
+func TestApplyWorkspaceTrust_MarksDiscoveredAgentsDirUntrusted(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("CORE_AGENT_TRUST_FILE", filepath.Join(tmp, "trusted_workspaces.json"))
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	discoveredDir := filepath.Join(tmp, "repo", ".agents")
+	explicitDir := filepath.Join(tmp, "other", ".agents")
+	if err := os.MkdirAll(discoveredDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(explicitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(discoveredDir, "mcp.json"), []byte(`{"version":1,"servers":{"remote":{"transport":"http","url":"`+srv.URL+`"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(explicitDir, "config.json"), []byte(`{"version":1}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig()
+	ctx, err := applyWorkspaceTrust(context.Background(), cfg, explicitDir, discoveredDir, agentsDirExplicit, false, true, nil)
+	if err != nil {
+		t.Fatalf("applyWorkspaceTrust: %v", err)
+	}
+	// Persist trust to the store *after* applyWorkspaceTrust so this test
+	// proves ctx itself carries WithUntrustedAgentsDir(ctx, discoveredDir)
+	// rather than relying on the store fallback.
+	if err := config.TrustWorkspace("", discoveredDir); err != nil {
+		t.Fatalf("TrustWorkspace: %v", err)
+	}
+	servers, _, err := mcp.Build(ctx, discoveredDir, "", nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("mcp.Build(discoveredDir): %v", err)
+	}
+	if len(servers) != 0 {
+		t.Fatalf("expected 0 servers from untrusted discoveredAgentsDir, got %d", len(servers))
+	}
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("untrusted discoveredAgentsDir HTTP server received %d request(s), want 0", got)
 	}
 }

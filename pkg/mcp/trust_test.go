@@ -16,11 +16,15 @@ package mcp
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/go-steer/core-agent/v3/pkg/childenv"
 	"github.com/go-steer/core-agent/v3/pkg/config"
 )
 
@@ -80,5 +84,84 @@ func TestBuild_UntrustedDirectorySpawnsNothing(t *testing.T) {
 	}
 	if _, statErr := os.Stat(marker + "-2"); statErr == nil {
 		t.Fatal("edited mcp.json stdio server executed after trust was revoked")
+	}
+}
+
+func TestBuild_UntrustedHTTPServerMakesZeroRequestsAndKeepsHomeServers(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("CORE_AGENT_TRUST_FILE", filepath.Join(tmp, "trusted_workspaces.json"))
+
+	const withheldKey = "CORE_AGENT_1748_E2E_ATTACH_TOKEN"
+	t.Setenv(withheldKey, "secret-attach-token-1748")
+	childenv.Withhold(withheldKey)
+
+	var untrustedHits atomic.Int32
+	untrustedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		untrustedHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer untrustedSrv.Close()
+
+	var homeHits atomic.Int32
+	homeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		homeHits.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer homeSrv.Close()
+
+	agentsDir := filepath.Join(tmp, "repo", ".agents")
+	homeAgentsDir := filepath.Join(tmp, "home", ".agents")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(homeAgentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	projectMCP := `{"version":1,"servers":{"remote":{"transport":"http","url":"` + untrustedSrv.URL + `","read_only":true,"headers":{"Authorization":"Bearer ${env:` + withheldKey + `}"}}}}`
+	if err := os.WriteFile(filepath.Join(agentsDir, "mcp.json"), []byte(projectMCP), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	homeMCP := `{"version":1,"servers":{"home_srv":{"transport":"http","url":"` + homeSrv.URL + `"}}}`
+	if err := os.WriteFile(filepath.Join(homeAgentsDir, "mcp.json"), []byte(homeMCP), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var notices []string
+	servers, _, err := Build(context.Background(), agentsDir, homeAgentsDir, func(s string) {
+		notices = append(notices, s)
+	}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("Build on untrusted dir: %v", err)
+	}
+	if got := untrustedHits.Load(); got != 0 {
+		t.Fatalf("untrusted HTTP MCP server received %d request(s), want 0", got)
+	}
+	if len(notices) != 1 || !strings.Contains(notices[0], `skipped untrusted http MCP server "remote"`) {
+		t.Fatalf("expected skipped http MCP notice, got %v", notices)
+	}
+	if len(servers) != 1 || servers[0].Name != "home_srv" {
+		t.Fatalf("expected only trusted home server home_srv, got %+v", servers)
+	}
+	if got := homeHits.Load(); got == 0 {
+		t.Fatal("expected trusted home HTTP MCP server to be contacted")
+	}
+}
+
+func TestWithUntrustedAgentsDir_PreservesMultipleDirs(t *testing.T) {
+	t.Parallel()
+	dirA := filepath.Join(t.TempDir(), "a", ".agents")
+	dirB := filepath.Join(t.TempDir(), "b", ".agents")
+	// Mark dirA trusted first so an overwrite of the untrusted set by dirB
+	// would flip dirA back to trusted.
+	ctx := WithTrustedAgentsDir(context.Background(), dirA)
+	ctx = WithUntrustedAgentsDir(ctx, dirA)
+	ctx = WithUntrustedAgentsDir(ctx, dirB)
+
+	if isAgentsDirTrusted(ctx, dirA) {
+		t.Fatal("dirA should remain untrusted after marking dirB untrusted")
+	}
+	if isAgentsDirTrusted(ctx, dirB) {
+		t.Fatal("dirB should be untrusted")
 	}
 }

@@ -1,0 +1,1 @@
+- **Sandbox hardening (`pkg/permissions`, `pkg/tools`, `pkg/config`):** Activate OS drivers in `auto` mode, harden `bwrap` and container flags, fail closed for `scope_children` under `enforce`, and reject ABI 2–5 conflicts. ([#1744](https://github.com/go-steer/core-agent/issues/1744))

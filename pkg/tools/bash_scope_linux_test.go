@@ -46,9 +46,12 @@ func TestBash_ScopeChildrenKeepsCommandsFromTheAgentsFds(t *testing.T) {
 	run := func(scope bool) string {
 		cfg := config.DefaultConfig()
 		cfg.Safety.EnsureSandbox().ScopeChildren = scope
-		// A gate built without the config's sandbox, as a host that builds
-		// its own gate may: the config's request still counts.
-		gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo})
+		// A gate built without the config's sandbox (driver=policy so bwrap's
+		// PID namespace doesn't replace $PPID before Landlock is tested).
+		gate := permissions.New(permissions.Options{
+			Mode:    permissions.ModeYolo,
+			Sandbox: config.SandboxConfig{Driver: config.SandboxDriverPolicy},
+		})
 		res, err := bashFunc(gate, cfg)(adkagent.Context(nil), bashArgs{Command: reachParentFd})
 		if err != nil {
 			t.Fatal(err)
@@ -82,16 +85,16 @@ func TestBash_ScopeChildrenComesFromTheGate(t *testing.T) {
 		}
 		return strings.TrimSpace(res.Stdout)
 	}
-	if got := run(config.SandboxConfig{ScopeChildren: true}); got != "DENIED" {
+	if got := run(config.SandboxConfig{Driver: config.SandboxDriverPolicy, ScopeChildren: true}); got != "DENIED" {
 		t.Errorf("a gate with scope_children: the command reported %q; want DENIED", got)
 	}
-	if got := run(config.SandboxConfig{ScopeChildren: true, Mode: config.SandboxModeOff}); got != "REACHED" {
+	if got := run(config.SandboxConfig{Driver: config.SandboxDriverPolicy, ScopeChildren: true, Mode: config.SandboxModeOff}); got != "REACHED" {
 		t.Errorf("sandbox mode off: the command reported %q; want REACHED", got)
 	}
 	// The config's mode off wins over a gate that asks.
 	cfg := config.DefaultConfig()
 	cfg.Safety.EnsureSandbox().Mode = config.SandboxModeOff
-	gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo, Sandbox: config.SandboxConfig{ScopeChildren: true}})
+	gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo, Sandbox: config.SandboxConfig{Driver: config.SandboxDriverPolicy, ScopeChildren: true}})
 	res, err := bashFunc(gate, cfg)(adkagent.Context(nil), bashArgs{Command: reachParentFd})
 	if err != nil {
 		t.Fatal(err)

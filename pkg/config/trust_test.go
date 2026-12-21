@@ -420,7 +420,7 @@ func TestHashReferencedSubagentRoots_HashesAllFilesAndSymlinks(t *testing.T) {
 	tmp := t.TempDir()
 	agentsDir := filepath.Join(tmp, ".agents")
 	subRoot := filepath.Join(tmp, "subagent-root")
-	skillDir := filepath.Join(subRoot, "skills", "s1")
+	skillDir := filepath.Join(subRoot, "skills", "memory")
 	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

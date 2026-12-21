@@ -437,14 +437,14 @@ func hashSubagentRootSurface(h io.Writer, prefix, resolvedRoot string) error {
 		if !linfo.IsDir() {
 			continue
 		}
-		if err := hashDirTree(h, prefix+"/"+dirName, full); err != nil {
+		if err := hashDirTree(h, prefix+"/"+dirName, full, dirName == AgentsDirName); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func hashDirTree(h io.Writer, prefix, canonicalDir string) error {
+func hashDirTree(h io.Writer, prefix, canonicalDir string, skipRuntimeSubdirs bool) error {
 	var relPaths []string
 	err := filepath.WalkDir(canonicalDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -460,12 +460,12 @@ func hashDirTree(h io.Writer, prefix, canonicalDir string) error {
 		relSlash := filepath.ToSlash(rel)
 		first := strings.SplitN(relSlash, "/", 2)[0]
 		if d.IsDir() {
-			if runtimeAgentsSubdirs[first] {
+			if skipRuntimeSubdirs && runtimeAgentsSubdirs[first] {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if runtimeAgentsSubdirs[first] {
+		if skipRuntimeSubdirs && runtimeAgentsSubdirs[first] {
 			return nil
 		}
 		relPaths = append(relPaths, relSlash)
@@ -492,9 +492,6 @@ func (s *TrustStore) IsTrusted(agentsDir string) bool {
 		return true
 	}
 	canonical := canonicalizeTrustDir(agentsDir)
-	if isUserHomeAgentsDir(canonical) {
-		return true
-	}
 	workspaceRoot := filepath.Dir(canonical)
 
 	for _, allowed := range s.allowlistDirs() {
@@ -511,14 +508,6 @@ func (s *TrustStore) IsTrusted(agentsDir string) bool {
 	}
 	entry, ok := s.Workspaces[canonPath]
 	return ok && entry.Hash == hash
-}
-
-func isUserHomeAgentsDir(canonical string) bool {
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return false
-	}
-	return canonical == canonicalizeTrustDir(filepath.Join(home, AgentsDirName))
 }
 
 func (s *TrustStore) allowlistDirs() []string {

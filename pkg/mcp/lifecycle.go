@@ -600,17 +600,22 @@ func configuredHTTPSProxyAddr() string {
 	if raw == "" {
 		return ""
 	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" {
 		return ""
 	}
-	if _, _, err := net.SplitHostPort(u.Host); err == nil {
-		return u.Host
+	port := u.Port()
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
 	}
-	if strings.EqualFold(u.Scheme, "https") {
-		return net.JoinHostPort(u.Host, "443")
-	}
-	return net.JoinHostPort(u.Host, "80")
+	return net.JoinHostPort(u.Hostname(), port)
 }
 
 func validateGoogleOAuthURL(rawURL string) error {

@@ -327,12 +327,19 @@ func TestGoogleOAuthSSRFGuard_DialContextAndRedirect(t *testing.T) {
 }
 
 func TestGoogleOAuthSSRFGuard_InjectedProxyStillGuardsDirectDials(t *testing.T) {
-	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:8080")
+	t.Setenv("HTTPS_PROXY", "127.0.0.1:8080")
+	if got := configuredHTTPSProxyAddr(); got != "127.0.0.1:8080" {
+		t.Fatalf("configuredHTTPSProxyAddr() = %q, want %q", got, "127.0.0.1:8080")
+	}
 	tr := newGoogleOAuthHTTPTransport(func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("10.0.0.5")}, nil
 	}, true)
 	if _, err := tr.DialContext(context.Background(), "tcp", "internal.example:443"); err == nil {
 		t.Fatal("injected transport with HTTPS_PROXY must still guard direct (NO_PROXY) dials to private IPs")
+	}
+	t.Setenv("HTTPS_PROXY", "https://[::1]")
+	if got := configuredHTTPSProxyAddr(); got != "[::1]:443" {
+		t.Fatalf("configuredHTTPSProxyAddr() for IPv6 = %q, want %q", got, "[::1]:443")
 	}
 }
 

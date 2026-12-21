@@ -148,7 +148,11 @@ func (g *Gate) dirContainsProtectedCredentialFile(target string) bool {
 	// Do not block ordinary workspace-root commands (`ls -la`, `find .`) when
 	// a project happens to place a custom --session-db-path inside the workspace;
 	// direct reads of the file itself remain refused by credentialFileDenial.
-	if g.scope != nil {
+	// Never exempt $HOME or "/" even if configured as a project root, because
+	// recursive reads from $HOME reach ~/.core-agent/sessions.db* directly.
+	home, _ := os.UserHomeDir()
+	isHomeOrRoot := resolved == "/" || (home != "" && resolved == filepath.Clean(home))
+	if g.scope != nil && !isHomeOrRoot {
 		for _, rw := range g.scope.rwRoots {
 			if resolved == rw {
 				return false
@@ -215,7 +219,7 @@ func extractBashReadCandidates(command string) ([]bashReadCandidate, bool) {
 	if !lit {
 		return nil, false
 	}
-	base := filepath.Base(verb)
+	base := cleanCommandVerb(verb)
 	if _, isReader := readOnlyFileBashVerbs[base]; !isReader {
 		return nil, true
 	}
@@ -239,11 +243,20 @@ func extractBashReadCandidates(command string) ([]bashReadCandidate, bool) {
 					cands = append(cands, bashReadCandidate{val: val[eq+1:], unquoted: unquoted})
 				} else if !strings.HasPrefix(val, "--") && len(val) > 2 {
 					// Short flag cluster with possible attached path/glob
-					// (e.g. -f~/.aws/credentials or -ie...): check suffix if
-					// it contains a path/tilde/glob character.
+					// (e.g. -f~/.aws/credentials, -bf/etc/shadow, -bf../secret):
+					// check val[2:] AND every suffix starting at '/', '~', or "..".
 					tail := val[2:]
-					if strings.ContainsAny(tail, "/~*?[{}") {
+					if strings.ContainsAny(tail, "/~*?[{}") || strings.Contains(tail, "..") {
 						cands = append(cands, bashReadCandidate{val: tail, unquoted: unquoted})
+						for _, idx := range []int{
+							strings.IndexByte(tail, '/'),
+							strings.IndexByte(tail, '~'),
+							strings.Index(tail, ".."),
+						} {
+							if idx > 0 {
+								cands = append(cands, bashReadCandidate{val: tail[idx:], unquoted: unquoted})
+							}
+						}
 					}
 				}
 				continue
@@ -431,7 +444,7 @@ func collectCallControlPlaneTargets(ctx context.Context, g *Gate, call *syntax.C
 		collectBashControlPlaneTargets(ctx, g, inner, depth+1, dirs, targets)
 		return
 	}
-	verb := filepath.Base(tokens[0])
+	verb := cleanCommandVerb(tokens[0])
 	args := tokens[1:]
 	if verb == "cd" {
 		for _, a := range args {

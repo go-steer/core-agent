@@ -15,7 +15,6 @@
 package permissions
 
 import (
-	"path/filepath"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -428,7 +427,7 @@ func bashSafeForAutoAllow(command string) bool {
 	if !ok || !hasOnlySafeEnvAssigns(command) {
 		return false
 	}
-	verb := filepath.Base(argv[0])
+	verb := cleanCommandVerb(argv[0])
 	if denied, hasProfile := verbAutoAllowDenyTokens[verb]; hasProfile {
 		for _, tok := range argv[1:] {
 			if _, hit := denied[tok]; hit {

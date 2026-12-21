@@ -189,4 +189,13 @@ func TestAC2_MultiSessionNonAdminMaxMode(t *testing.T) {
 	if recAllow.Code != http.StatusForbidden {
 		t.Errorf("non-admin POST /perms/allow write_file:** with max_mode=ask: status = %d, want 403", recAllow.Code)
 	}
+
+	// Surveyor nit: unknown NonAdminMaxMode fails closed.
+	hBad := &handlers{enforceACL: true, nonAdminMaxMode: permissions.Mode("unknown")}
+	if allowed, _ := hBad.nonAdminModeAllowed(permissions.ModeAsk); allowed {
+		t.Error("unknown NonAdminMaxMode failed open for ModeAsk")
+	}
+	if !hBad.nonAdminMaxModeBlocksAutoFileWrites() {
+		t.Error("unknown NonAdminMaxMode did not block auto file writes")
+	}
 }

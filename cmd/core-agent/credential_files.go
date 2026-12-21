@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/go-steer/core-agent/v3/pkg/childenv"
@@ -113,7 +114,15 @@ func guardCredentialFiles(gate *permissions.Gate, tokenFile string, bashRegister
 
 func guardCredentialFilesWith(gate *permissions.Gate, tokenFile string, bashRegistered bool, stderr io.Writer, p credentialProbes) {
 	gate.ProtectCredentialFiles(tokenFile)
-	files := gate.CredentialFiles()
+	// Exclude local runtime state files (sessions.db* and trusted_workspaces.json)
+	// from caller-credential exposure warnings and PR_SET_DUMPABLE=0: they remain
+	// refused on the gate, but SQLite must stay readable by the daemon's user.
+	var files []string
+	for _, f := range gate.CredentialFiles() {
+		if !isLocalRuntimeStateFile(f) {
+			files = append(files, f)
+		}
+	}
 	if len(files) > 0 {
 		fmt.Fprintf(stderr, "core-agent: agent tools may not read or write %s (credential files)\n", strings.Join(files, ", "))
 		inScope := func(path string) bool {
@@ -175,4 +184,11 @@ func credentialFileExposure(path string, readable, bash, inScope bool) string {
 	}
 	b.WriteString(" (#1201)")
 	return b.String()
+}
+
+func isLocalRuntimeStateFile(path string) bool {
+	base := strings.ToLower(filepath.Base(path))
+	return base == "sessions.db" ||
+		strings.HasPrefix(base, "sessions.db-") ||
+		base == strings.ToLower(config.TrustStoreFileName)
 }

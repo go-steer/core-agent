@@ -97,20 +97,21 @@ func ParseRemotePermMode(s string) (permissions.Mode, error) {
 
 // permModeRank orders remote-settable permission modes from most restrictive
 // to most permissive for attach.multi_session.max_mode enforcement (#1749).
-func permModeRank(m permissions.Mode) int {
+// Unknown modes return ok=false so callers fail closed.
+func permModeRank(m permissions.Mode) (int, bool) {
 	switch m {
 	case permissions.ModePlan:
-		return 0
+		return 0, true
 	case permissions.ModeAsk:
-		return 1
+		return 1, true
 	case permissions.ModeAuto:
-		return 2
+		return 2, true
 	case permissions.ModeAcceptEdits:
-		return 3
+		return 3, true
 	case permissions.ModeYolo:
-		return 4
+		return 4, true
 	default:
-		return 100
+		return 0, false
 	}
 }
 
@@ -121,10 +122,25 @@ func (h *handlers) nonAdminModeAllowed(mode permissions.Mode) (bool, string) {
 	if mode == permissions.ModeYolo && !h.allowNonAdminYolo {
 		return false, `perms/mode: switching to "yolo" on a multi-session daemon requires an admin identity (or attach.multi_session.allow_non_admin_yolo in config) because sessions share the daemon's OS user and working directory (#1355)`
 	}
-	if h.nonAdminMaxMode != "" && permModeRank(mode) > permModeRank(h.nonAdminMaxMode) {
-		return false, fmt.Sprintf("perms/mode: switching to %q exceeds attach.multi_session.max_mode %q on this multi-session daemon and requires an admin identity (#1749)", mode, h.nonAdminMaxMode)
+	if h.nonAdminMaxMode != "" {
+		modeRank, modeOK := permModeRank(mode)
+		maxRank, maxOK := permModeRank(h.nonAdminMaxMode)
+		if !modeOK || !maxOK || modeRank > maxRank {
+			return false, fmt.Sprintf("perms/mode: switching to %q exceeds attach.multi_session.max_mode %q on this multi-session daemon and requires an admin identity (#1749)", mode, h.nonAdminMaxMode)
+		}
 	}
 	return true, ""
+}
+
+// nonAdminMaxModeBlocksAutoFileWrites reports whether attach.multi_session.max_mode
+// is configured below acceptEdits (or unrecognized, failing closed).
+func (h *handlers) nonAdminMaxModeBlocksAutoFileWrites() bool {
+	if h.nonAdminMaxMode == "" {
+		return false
+	}
+	maxRank, ok := permModeRank(h.nonAdminMaxMode)
+	acceptRank, _ := permModeRank(permissions.ModeAcceptEdits)
+	return !ok || maxRank < acceptRank
 }
 
 // doPermMode — POST /perms/mode.

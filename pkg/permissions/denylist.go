@@ -170,8 +170,14 @@ func checkDangerousRmDepth(command string, depth int) string {
 	return reason
 }
 
+// cleanCommandVerb normalizes a shell command token by stripping backslash
+// escapes (e.g. `\rm`, `\cp`, `\env`, `\sh`) and taking its basename.
+func cleanCommandVerb(tok string) string {
+	return filepath.Base(strings.ReplaceAll(tok, `\`, ""))
+}
+
 func checkDangerousRmTokens(tokens []string) string {
-	if len(tokens) < 3 || filepath.Base(strings.ReplaceAll(tokens[0], `\`, "")) != "rm" {
+	if len(tokens) < 3 || cleanCommandVerb(tokens[0]) != "rm" {
 		return ""
 	}
 	hasR, hasF := false, false
@@ -274,7 +280,7 @@ func writeDenylistWordPart(sb *strings.Builder, part syntax.WordPart) {
 // nohup, nice, time, exec, builtin) and their leading flags/assignments.
 func unwrapCommandTokens(tokens []string) []string {
 	for len(tokens) > 0 {
-		base := filepath.Base(tokens[0])
+		base := cleanCommandVerb(tokens[0])
 		switch base {
 		case "env":
 			i := 1
@@ -285,7 +291,7 @@ func unwrapCommandTokens(tokens []string) []string {
 					break
 				}
 				if t == "-u" || t == "--unset" || t == "-C" || t == "--chdir" || t == "-S" || t == "--split-string" {
-					i += 2
+					i = min(i+2, len(tokens))
 					continue
 				}
 				if strings.HasPrefix(t, "-") || (strings.Contains(t, "=") && !strings.HasPrefix(t, "/")) {
@@ -314,7 +320,7 @@ func unwrapCommandTokens(tokens []string) []string {
 					break
 				}
 				if t == "-n" || t == "--adjustment" {
-					i += 2
+					i = min(i+2, len(tokens))
 					continue
 				}
 				if strings.HasPrefix(t, "-") {
@@ -333,7 +339,7 @@ func unwrapCommandTokens(tokens []string) []string {
 					break
 				}
 				if t == "-u" || t == "-g" || t == "-C" || t == "-h" || t == "-p" || t == "-r" || t == "-t" || t == "-U" {
-					i += 2
+					i = min(i+2, len(tokens))
 					continue
 				}
 				if strings.HasPrefix(t, "-") || (strings.Contains(t, "=") && !strings.HasPrefix(t, "/")) {
@@ -356,7 +362,7 @@ func extractShellDashCScript(tokens []string) (string, bool) {
 	if len(tokens) < 3 {
 		return "", false
 	}
-	switch filepath.Base(tokens[0]) {
+	switch cleanCommandVerb(tokens[0]) {
 	case "sh", "bash", "dash", "zsh", "ash", "ksh":
 	default:
 		return "", false

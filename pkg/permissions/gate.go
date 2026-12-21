@@ -1692,6 +1692,12 @@ func (g *Gate) checkControlPlaneWriteBash(ctx context.Context, command string, t
 	if g.Mode() == ModePlan {
 		return denial(ErrPlanMode, "bash denied: tool execution disabled in 'plan' mode — cycle the permission chip (Shift+Tab) to leave plan mode")
 	}
+	if kind, ok := g.consumeMutationAuthKind(ctx, true); ok {
+		if kind != authDeferredLive {
+			g.recordApproval("bash", command, DecisionAllowOnce, "")
+		}
+		return nil
+	}
 	targetSummary := strings.Join(targets, ", ")
 	prompter := g.currentPrompter()
 	if prompter == nil {

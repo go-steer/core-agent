@@ -159,6 +159,11 @@ func TestAC3_BundleReadOnlyPathAwareBash(t *testing.T) {
 		"rg -re ~/.aws/credentials -e ^",
 		"ls -T ~/.ssh",
 		"grep -v ../something/.aws/c*",
+		// Surveyor blocking finding: clustered short flags with attached paths:
+		"file -bf/etc/shadow",
+		"grep -if/etc/shadow ./README.md",
+		"file -bf~/.aws/credentials",
+		"file -bf../secret",
 	}
 	for _, cmd := range mustEscalate {
 		err := g.CheckBash(ctx, cmd)
@@ -223,6 +228,10 @@ func TestAC4_BashControlPlaneProtection(t *testing.T) {
 		"echo x >& .agents/config.json",
 		"cd /nonexistent; echo x > .agents/config.json",
 		"cd .agents; cd /nonexistent; echo x > config.json",
+		// Surveyor backslash-escaped command/wrapper verbs:
+		`\cp /tmp/x .agents/config.json`,
+		`\tee .agents/mcp.json`,
+		`\sh -c 'echo x > .agents/config.json'`,
 	}
 
 	ctx := WithWorkDir(context.Background(), proj)
@@ -246,7 +255,7 @@ func TestAC4_BashControlPlaneProtection(t *testing.T) {
 			t.Fatalf("FromConfig(%s, prompter): %v", mode, err)
 		}
 		for _, cmd := range cmds {
-			if mode == ModeAllow && cmd != "tee .agents/mcp.json" && cmd != "cp /tmp/x .agents/config.json" && cmd != "mv /tmp/x .git/hooks/post-checkout" && cmd != "cp /tmp/config.json .agents/" && cmd != "mv /tmp/AGENTS.md ." && cmd != "sh -c 'echo x > .agents/config.json'" {
+			if mode == ModeAllow && cmd != "tee .agents/mcp.json" && cmd != "cp /tmp/x .agents/config.json" && cmd != "mv /tmp/x .git/hooks/post-checkout" && cmd != "cp /tmp/config.json .agents/" && cmd != "mv /tmp/AGENTS.md ." && cmd != "sh -c 'echo x > .agents/config.json'" && cmd != `\cp /tmp/x .agents/config.json` && cmd != `\tee .agents/mcp.json` && cmd != `\sh -c 'echo x > .agents/config.json'` {
 				// Skeptic N4: in allow mode, non-allowlisted compound/redirect
 				// commands are refused rather than prompted.
 				if err := gPrompt.CheckBash(ctx, cmd); err == nil {
@@ -450,10 +459,19 @@ func TestAC6_DangerousRmCompoundAndBasename(t *testing.T) {
 		// Skeptic F8 residuals:
 		`\rm -rf /`,
 		"rm -rf ~/.",
+		// Surveyor backslash-escaped wrappers:
+		`\env rm -rf /`,
+		`\sh -c 'rm -rf /'`,
 	}
 	for _, cmd := range denied {
 		if ok, _ := IsBashDenied(cmd); !ok {
 			t.Errorf("IsBashDenied(%q) = false, want true", cmd)
+		}
+	}
+	// Surveyor panic guard: trailing two-token flags must never panic.
+	for _, trailing := range []string{"env -u", "sudo -u", "nice -n", "env --unset"} {
+		if ok, _ := IsBashDenied(trailing); ok {
+			t.Errorf("IsBashDenied(%q) = true, want false", trailing)
 		}
 	}
 }

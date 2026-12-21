@@ -250,7 +250,7 @@ func (h *handlers) doPermsMutation(w http.ResponseWriter, r *http.Request, entry
 					http.Error(w, fmt.Sprintf("perms/allow: pattern %q can allow bash execution, which requires an admin identity on a multi-session daemon (or attach.multi_session.allow_non_admin_bash in config) because sessions share the daemon's OS user (#1355)", pat), http.StatusForbidden)
 					return
 				}
-				if h.nonAdminMaxMode != "" && permModeRank(h.nonAdminMaxMode) < permModeRank(permissions.ModeAcceptEdits) && patternMatchesFileWrite(pat) {
+				if h.nonAdminMaxModeBlocksAutoFileWrites() && patternMatchesFileWrite(pat) {
 					http.Error(w, fmt.Sprintf("perms/allow: pattern %q can auto-allow file writes, which exceeds attach.multi_session.max_mode %q and requires an admin identity (#1749)", pat, h.nonAdminMaxMode), http.StatusForbidden)
 					return
 				}

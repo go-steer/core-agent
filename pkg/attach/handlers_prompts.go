@@ -141,6 +141,17 @@ func (h *handlers) doPermsRespond(w http.ResponseWriter, r *http.Request, entry 
 		}
 	}
 	decision, downgraded := h.capAlways(r, decision)
+	// When max_mode is below acceptEdits, cap non-admin allow-session-tool
+	// grants on file_write prompts to allow-once so non-admins cannot simulate
+	// acceptEdits through /perms/respond (#1749).
+	if decision == permissions.DecisionAllowSessionTool && h.enforceACL && h.nonAdminMaxModeBlocksAutoFileWrites() {
+		c, _ := auth.CallerFromContext(r.Context())
+		if !auth.Authorize(c, auth.ActionDaemonAdmin, auth.SessionACL{}) {
+			if frame, ok := broker.PendingFrame(req.ID); ok && frame.Kind == kindToWire(permissions.PromptKindFileWrite) {
+				decision, downgraded = permissions.DecisionAllowOnce, true
+			}
+		}
+	}
 	// The gate applies any allow on an approver-escalated prompt as
 	// allow-once (#1175 decision 11). Say so, rather than acknowledge a
 	// standing grant that was never made.

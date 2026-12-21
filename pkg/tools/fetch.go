@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/publicsuffix"
 	adkagent "google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -361,19 +362,7 @@ func hostMatchesHeaderPattern(host, pattern string) bool {
 		}
 		return s
 	}
-	host = strings.ToLower(stripPort(host))
-	pattern = strings.ToLower(stripPort(pattern))
-	if pattern == host {
-		return true
-	}
-	if pattern == "*" {
-		return true
-	}
-	if strings.HasPrefix(pattern, "*.") {
-		suffix := pattern[1:] // ".example.com"
-		return strings.HasSuffix(host, suffix) && host != suffix[1:]
-	}
-	return false
+	return matchNormalizedHost(stripPort(host), stripPort(pattern), true)
 }
 
 // urlMatcher is the per-call allow/deny check for fetch_url. Patterns
@@ -406,7 +395,7 @@ func (m *urlMatcher) check(u *url.URL) error {
 		return fmt.Errorf("url_scope: unsupported scheme %q (only http/https are supported)", u.Scheme)
 	}
 	for _, p := range m.deny {
-		if p.matches(u) {
+		if p.matchesDeny(u) {
 			return fmt.Errorf("url_scope: %s matches a deny pattern", u.Host)
 		}
 	}
@@ -450,13 +439,21 @@ func parseHostPattern(raw string) hostPattern {
 }
 
 func (p hostPattern) matches(u *url.URL) bool {
+	return p.matchesWith(u, matchHost)
+}
+
+func (p hostPattern) matchesDeny(u *url.URL) bool {
+	return p.matchesWith(u, matchDenyHost)
+}
+
+func (p hostPattern) matchesWith(u *url.URL, matcher func(host, pattern string) bool) bool {
 	scheme := strings.ToLower(u.Scheme)
 	if scheme == "http" && !p.allowHTTP {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
 	port := u.Port()
-	if !matchHost(host, p.host) {
+	if !matcher(host, p.host) {
 		return false
 	}
 	if p.port != "" && p.port != "*" && p.port != port {
@@ -465,21 +462,75 @@ func (p hostPattern) matches(u *url.URL) bool {
 	return true
 }
 
+func normalizeHost(s string) string {
+	return strings.TrimRight(strings.ToLower(strings.TrimSpace(s)), ".")
+}
+
+// isPublicSuffix reports whether domain (already lowercased with trailing dots
+// stripped) is itself a public suffix — either an ICANN TLD/eTLD (e.g. "com",
+// "co.uk") or a private multi-tenant suffix (e.g. "github.io", "web.app",
+// "cloudfront.net") — or empty/malformed.
+func isPublicSuffix(domain string) bool {
+	if domain == "" || strings.HasPrefix(domain, ".") || strings.Contains(domain, "..") || strings.Contains(domain, "*") {
+		return true
+	}
+	ps, _ := publicsuffix.PublicSuffix(domain)
+	return ps == domain
+}
+
+// matchWildcardHost matches a normalized host against a lowercased "*."
+// wildcard pattern. When rejectPublicSuffix is true (used for allowlists and
+// header injection), patterns whose base is itself an ICANN or private public
+// suffix (or unmanaged TLD) are rejected. Deny rules pass false so operators
+// can still deny entire public-suffix namespaces (e.g. "*.github.io",
+// "*.local") without failing open.
+func matchWildcardHost(host, rawPattern string, rejectPublicSuffix bool) bool {
+	if !strings.HasPrefix(rawPattern, "*.") {
+		return false
+	}
+	base := strings.TrimRight(rawPattern[2:], ".")
+	if base == "" || strings.HasPrefix(base, ".") || strings.Contains(base, "..") || strings.Contains(base, "*") {
+		return false
+	}
+	if rejectPublicSuffix && isPublicSuffix(base) {
+		return false
+	}
+	suffix := "." + base
+	// "*.example.com" matches "foo.example.com" but NOT bare "example.com"
+	// itself (intentional — wildcard is for subdomains, exact host should be
+	// listed separately).
+	if !strings.HasSuffix(host, suffix) {
+		return false
+	}
+	prefix := strings.TrimSuffix(host, suffix)
+	return prefix != "" && !strings.HasSuffix(prefix, ".")
+}
+
+func matchNormalizedHost(host, pattern string, rejectPublicSuffix bool) bool {
+	host = normalizeHost(host)
+	rawPattern := strings.ToLower(strings.TrimSpace(pattern))
+	if host == "" || rawPattern == "" {
+		return false
+	}
+	if rawPattern == "*" {
+		return true
+	}
+	if strings.HasPrefix(rawPattern, "*.") {
+		return matchWildcardHost(host, rawPattern, rejectPublicSuffix)
+	}
+	normPattern := normalizeHost(rawPattern)
+	if normPattern == "" {
+		return false
+	}
+	return normPattern == host
+}
+
 func matchHost(host, pattern string) bool {
-	if pattern == "" || pattern == "*" {
-		return true
-	}
-	if pattern == host {
-		return true
-	}
-	if strings.HasPrefix(pattern, "*.") {
-		suffix := pattern[1:] // ".example.com"
-		// "*.example.com" matches "foo.example.com" but NOT
-		// bare "example.com" itself (intentional — wildcard is
-		// for subdomains, exact host should be listed separately).
-		return strings.HasSuffix(host, suffix) && host != suffix[1:]
-	}
-	return false
+	return matchNormalizedHost(host, pattern, true)
+}
+
+func matchDenyHost(host, pattern string) bool {
+	return matchNormalizedHost(host, pattern, false)
 }
 
 // allowsExactHost reports whether an allow entry names this host
@@ -491,12 +542,16 @@ func matchHost(host, pattern string) bool {
 // not consulted here — scheme enforcement already happened in
 // urlMatcher.check; this is purely "did the operator name the host".
 func (m *urlMatcher) allowsExactHost(host, port string) bool {
-	host = strings.ToLower(host)
+	host = normalizeHost(host)
+	if host == "" {
+		return false
+	}
 	for _, p := range m.allow {
-		if p.host == "" || strings.Contains(p.host, "*") {
+		ph := normalizeHost(p.host)
+		if ph == "" || strings.Contains(ph, "*") {
 			continue
 		}
-		if p.host != host {
+		if ph != host {
 			continue
 		}
 		if p.port != "" && p.port != "*" && p.port != port {

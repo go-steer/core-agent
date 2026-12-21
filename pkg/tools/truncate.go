@@ -28,6 +28,7 @@ package tools
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // Truncate caps s at the lower of maxBytes / maxLines. When truncation
@@ -45,7 +46,7 @@ func Truncate(s string, maxBytes, maxLines int) string {
 	originalLines := -1
 
 	if maxBytes > 0 && len(s) > maxBytes {
-		s = s[:maxBytes]
+		s = trimHeadUTF8(s, maxBytes)
 		truncated = true
 	}
 	if maxLines > 0 {
@@ -76,4 +77,98 @@ func countLines(s string) int {
 		n++
 	}
 	return n
+}
+
+// trimHeadUTF8 returns a prefix of s of at most maxBytes bytes without
+// splitting a multi-byte UTF-8 rune. Continuation-byte scanning is bounded to
+// utf8.UTFMax-1 bytes so non-UTF-8 binary input is not silently emptied.
+func trimHeadUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	limit := max(0, cut-(utf8.UTFMax-1))
+	for cut > limit && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	if cut > 0 && !utf8.RuneStart(s[cut]) {
+		// Still on a continuation byte after UTFMax-1 steps: binary data.
+		return s[:maxBytes]
+	}
+	return s[:cut]
+}
+
+// trimTailUTF8 returns a suffix of s of at most maxBytes bytes without
+// splitting a multi-byte UTF-8 rune. Continuation-byte scanning is bounded to
+// utf8.UTFMax-1 bytes so non-UTF-8 binary input is not silently emptied.
+func trimTailUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	limit := min(len(s), start+(utf8.UTFMax-1))
+	for start < limit && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+func splitLinesKeepNewline(s string) []string {
+	if s == "" {
+		return nil
+	}
+	lines := strings.SplitAfter(s, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+// truncateTail caps s at the lower of maxBytes / maxLines while preserving
+// the tail (where compiler and test errors appear) on valid UTF-8 boundaries.
+// priorDropped records bytes already discarded upstream (e.g. by capBuffer)
+// so truncation markers are emitted even when len(s) <= maxBytes.
+//
+// maxBytes <= 0 means "no byte limit"; same for maxLines.
+func truncateTail(s string, maxBytes, maxLines int, priorDropped int64) string {
+	totalBytes := int64(len(s)) + priorDropped
+	dropped := priorDropped
+
+	if maxBytes > 0 && len(s) > maxBytes {
+		trimmed := trimTailUTF8(s, maxBytes)
+		dropped += int64(len(s) - len(trimmed))
+		s = trimmed
+	}
+
+	droppedLines := 0
+	if maxLines > 0 {
+		lines := splitLinesKeepNewline(s)
+		if len(lines) > maxLines {
+			droppedLines = len(lines) - maxLines
+			for _, l := range lines[:droppedLines] {
+				dropped += int64(len(l))
+			}
+			s = strings.Join(lines[droppedLines:], "")
+		}
+	}
+
+	if dropped == 0 && droppedLines == 0 {
+		return s
+	}
+	marker := fmt.Sprintf("... [truncated by core-agent: dropped %d of %d bytes", dropped, totalBytes)
+	if droppedLines > 0 {
+		if priorDropped > 0 {
+			marker += fmt.Sprintf(", %d+ lines", droppedLines)
+		} else {
+			marker += fmt.Sprintf(", %d lines", droppedLines)
+		}
+	}
+	marker += "; showing tail; narrow the command or redirect to a file]\n"
+	return marker + s
 }

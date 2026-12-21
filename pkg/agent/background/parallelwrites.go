@@ -27,6 +27,7 @@ import (
 
 	"github.com/go-steer/core-agent/v3/pkg/agent"
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
+	"github.com/go-steer/core-agent/v3/pkg/childenv"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 	coretools "github.com/go-steer/core-agent/v3/pkg/tools"
 )
@@ -84,6 +85,14 @@ func resolveWritePolicy(s string) string {
 	}
 }
 
+// gitCommand builds an exec.Cmd for git with the daemon's withheld
+// environment variables scrubbed via childenv.Environ().
+func gitCommand(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G204
+	cmd.Env = childenv.Environ()
+	return cmd
+}
+
 // provisionSubagentWorktree creates a detached git worktree at HEAD for
 // a write-capable background subagent when safety.parallel_subagent_writes
 // is "worktree" (#653). Returns the symlink-resolved worktree directory
@@ -103,7 +112,7 @@ func provisionSubagentWorktree(ctx context.Context, baseDir, name string) (strin
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	topOut, err := exec.CommandContext(cmdCtx, "git", "-C", baseDir, "rev-parse", "--show-toplevel").CombinedOutput() // #nosec G204
+	topOut, err := gitCommand(cmdCtx, "-C", baseDir, "rev-parse", "--show-toplevel").CombinedOutput()
 	if err != nil {
 		return "", nil, fmt.Errorf("background: safety.parallel_subagent_writes=worktree requires a git repository at %q for subagent %q: %w (%s)",
 			baseDir, name, err, strings.TrimSpace(string(topOut)))
@@ -114,7 +123,7 @@ func provisionSubagentWorktree(ctx context.Context, baseDir, name string) (strin
 		return "", nil, fmt.Errorf("background: create temp dir for subagent %q worktree: %w", name, err)
 	}
 	wtDir := filepath.Join(tmpParent, filepath.Base(tmpParent)+"-"+sanitizeWorktreeName(name))
-	addOut, err := exec.CommandContext(cmdCtx, "git", "-C", repoRoot, "worktree", "add", "--detach", wtDir, "HEAD").CombinedOutput() // #nosec G204
+	addOut, err := gitCommand(cmdCtx, "-C", repoRoot, "worktree", "add", "--detach", wtDir, "HEAD").CombinedOutput()
 	if err != nil {
 		_ = os.RemoveAll(tmpParent)
 		return "", nil, fmt.Errorf("background: git worktree add for subagent %q: %w (%s)",
@@ -128,7 +137,7 @@ func provisionSubagentWorktree(ctx context.Context, baseDir, name string) (strin
 		once.Do(func() {
 			rmCtx, rmCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer rmCancel()
-			_ = exec.CommandContext(rmCtx, "git", "-C", repoRoot, "worktree", "remove", "--force", wtDir).Run() // #nosec G204
+			_ = gitCommand(rmCtx, "-C", repoRoot, "worktree", "remove", "--force", wtDir).Run()
 			_ = os.RemoveAll(tmpParent)
 		})
 	}

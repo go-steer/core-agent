@@ -783,3 +783,106 @@ func TestFetchURL_TransportIgnoresAmbientProxyByDefault(t *testing.T) {
 		t.Errorf("body = %q, want %q", out.Body, "direct")
 	}
 }
+
+func TestFetchURL_PublicSuffixWildcardAndEmptyPatternRejected(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		host    string
+		pattern string
+		want    bool
+	}{
+		{"empty pattern never matches", "example.com", "", false},
+		{"empty host never matches empty pattern", "", "", false},
+		{"empty host never matches wildcard", "", "*", false},
+		{"bare star matches host", "example.com", "*", true},
+		{"private PSL github.io rejected", "victim.github.io", "*.github.io", false},
+		{"private PSL github.io uppercase rejected", "victim.github.io", "*.GITHUB.IO", false},
+		{"private PSL github.io trailing dot rejected", "victim.github.io", "*.github.io.", false},
+		{"private PSL github.io host trailing dot rejected", "victim.github.io.", "*.github.io", false},
+		{"private PSL web.app rejected", "tenant.web.app", "*.web.app", false},
+		{"private PSL appspot.com rejected", "app.appspot.com", "*.appspot.com", false},
+		{"private PSL cloudfront.net rejected", "d123.cloudfront.net", "*.cloudfront.net", false},
+		{"private PSL googleapis.com rejected", "storage.googleapis.com", "*.googleapis.com", false},
+		{"ICANN eTLD co.uk rejected", "example.co.uk", "*.co.uk", false},
+		{"ICANN TLD com rejected", "example.com", "*.com", false},
+		{"unmanaged single-label TLD local rejected", "host.local", "*.local", false},
+		{"malformed dot wildcard rejected", "example.com", "*.", false},
+		{"malformed double-dot wildcard rejected", "a.example.com", "*..example.com", false},
+		{"valid domain wildcard matches", "api.example.com", "*.example.com", true},
+		{"valid domain wildcard case and trailing dot", "API.EXAMPLE.COM.", "*.Example.Com.", true},
+		{"valid tenant subdomain under private PSL matches", "sub.tenant.github.io", "*.tenant.github.io", true},
+		{"valid cluster internal wildcard matches", "api.svc.cluster.local", "*.svc.cluster.local", true},
+		{"exact host on private PSL matches", "victim.github.io", "victim.github.io", true},
+		{"apex does not match subdomain wildcard", "example.com", "*.example.com", false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := matchHost(tc.host, tc.pattern); got != tc.want {
+				t.Errorf("matchHost(%q, %q) = %v, want %v", tc.host, tc.pattern, got, tc.want)
+			}
+			if got := hostMatchesHeaderPattern(tc.host, tc.pattern); got != tc.want {
+				t.Errorf("hostMatchesHeaderPattern(%q, %q) = %v, want %v", tc.host, tc.pattern, got, tc.want)
+			}
+		})
+	}
+
+	// Verify urlMatcher.check rejects empty patterns ("", "https://") and
+	// public-suffix wildcards in allowlists.
+	m := newURLMatcher([]string{"", "https://", "*.github.io", "*.web.app", "*.co.uk"}, nil)
+	for _, rawURL := range []string{
+		"https://example.com/",
+		"https://victim.github.io/",
+		"https://tenant.web.app/",
+		"https://example.co.uk/",
+	} {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.check(u); err == nil {
+			t.Errorf("urlMatcher.check(%q) unexpectedly allowed", rawURL)
+		}
+	}
+
+	// Verify injectHeaders does not forward credentials on public-suffix or
+	// empty header patterns.
+	req, err := http.NewRequest(http.MethodGet, "https://victim.github.io/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injectHeaders(req, req.URL.Host, map[string]map[string]string{
+		"":            {"X-Empty": "leaked"},
+		"*.github.io": {"X-GitHub-Pages": "leaked"},
+	})
+	if got := req.Header.Get("X-Empty"); got != "" {
+		t.Errorf("empty header pattern injected header: %q", got)
+	}
+	if got := req.Header.Get("X-GitHub-Pages"); got != "" {
+		t.Errorf("public-suffix wildcard injected header: %q", got)
+	}
+
+	// Verify deny lists still block public-suffix and single-label wildcards
+	// (deny must never fail open), while an empty deny pattern does not match all.
+	denyMatcher := newURLMatcher([]string{"*"}, []string{"", "*.github.io", "*.local", "*.co.uk"})
+	for _, rawURL := range []string{
+		"https://victim.github.io/",
+		"https://host.local/",
+		"https://example.co.uk/",
+	} {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := denyMatcher.check(u); err == nil || !strings.Contains(err.Error(), "deny pattern") {
+			t.Errorf("denyMatcher.check(%q) = %v, want deny-pattern refusal", rawURL, err)
+		}
+	}
+	allowedU, _ := url.Parse("https://api.example.com/")
+	if err := denyMatcher.check(allowedU); err != nil {
+		t.Errorf("empty deny pattern should not block unrelated host, got: %v", err)
+	}
+}

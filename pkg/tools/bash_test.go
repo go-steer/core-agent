@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	adkagent "google.golang.org/adk/v2/agent"
 
@@ -198,9 +199,27 @@ func TestBash_TimesOut(t *testing.T) {
 	cfg := config.DefaultConfig()
 	gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo})
 	fn := bashFunc(gate, cfg)
-	_, err := fn(adkagent.Context(nil), bashArgs{Command: "sleep 5", TimeoutSeconds: 1})
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Errorf("expected timeout, got %v", err)
+	res, err := fn(adkagent.Context(nil), bashArgs{
+		Command:        "printf 'partial-out\\n'; printf 'partial-err\\n' >&2; sleep 5",
+		TimeoutSeconds: 1,
+	})
+	if err != nil {
+		t.Fatalf("timeout must return result with nil error so partial output is preserved, got err: %v", err)
+	}
+	if !res.TimedOut {
+		t.Errorf("TimedOut = false, want true")
+	}
+	if res.ExitCode == 0 {
+		t.Errorf("ExitCode = 0 on timeout, want non-zero")
+	}
+	if !strings.Contains(res.Notice, "timed out") {
+		t.Errorf("Notice = %q, want timeout message", res.Notice)
+	}
+	if !strings.Contains(res.Stdout, "partial-out") {
+		t.Errorf("Stdout = %q, want partial stdout preserved", res.Stdout)
+	}
+	if !strings.Contains(res.Stderr, "partial-err") {
+		t.Errorf("Stderr = %q, want partial stderr preserved", res.Stderr)
 	}
 }
 
@@ -294,12 +313,13 @@ func TestBash_TimeoutKillsOrphans(t *testing.T) {
 
 	start := time.Now()
 	done := make(chan struct{})
+	var res bashResult
 	var err error
 	go func() {
 		// Foreground sleep keeps the shell alive past TimeoutSeconds,
 		// AND a backgrounded sleep orphan inherits the pipes. Both
 		// cleanup paths must run.
-		_, err = fn(adkagent.Context(nil), bashArgs{
+		res, err = fn(adkagent.Context(nil), bashArgs{
 			Command:        "sleep 60 & sleep 30",
 			TimeoutSeconds: 1,
 		})
@@ -313,8 +333,11 @@ func TestBash_TimeoutKillsOrphans(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 
-	if err == nil {
-		t.Errorf("expected a timeout error, got nil")
+	if err != nil {
+		t.Errorf("expected nil error with TimedOut=true, got err: %v", err)
+	}
+	if !res.TimedOut {
+		t.Errorf("expected TimedOut=true, got false")
 	}
 	if elapsed > time.Second+bashWaitDelay+2*time.Second {
 		t.Errorf("elapsed = %v, expected ≤ %v (timeout + WaitDelay grace)",
@@ -355,5 +378,77 @@ func TestBash_SandboxConfinesWorkspaceWrites(t *testing.T) {
 	got, err := os.ReadFile(inTarget)
 	if err != nil || string(got) != "ok" {
 		t.Errorf("in-workspace file = %q (err=%v), want \"ok\"", string(got), err)
+	}
+}
+
+func TestCapBuffer_RetainsTailAndUTF8Boundaries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sliding tail across chunks", func(t *testing.T) {
+		t.Parallel()
+		var b capBuffer
+		b.maxBytes = 8
+		_, _ = b.Write([]byte("12345"))
+		_, _ = b.Write([]byte("67890"))
+		_, _ = b.Write([]byte("AB"))
+		tail, dropped := b.tail()
+		if tail != "567890AB" || dropped != 4 {
+			t.Errorf("tail=%q dropped=%d, want %q / 4", tail, dropped, "567890AB")
+		}
+	})
+
+	t.Run("oversized single write keeps tail on UTF-8 boundary", func(t *testing.T) {
+		t.Parallel()
+		var b capBuffer
+		b.maxBytes = 5
+		// "€" is 3 bytes: [0xE2 0x82 0xAC]. Input = "€€X" (7 bytes).
+		// Last 5 bytes start mid-rune inside the first "€", so tail() skips
+		// the 1 trailing continuation byte and keeps "€X" (4 bytes), dropped=3.
+		_, _ = b.Write([]byte("€€X"))
+		tail, dropped := b.tail()
+		if !utf8.ValidString(tail) {
+			t.Fatalf("tail is not valid UTF-8: %q", tail)
+		}
+		if tail != "€X" || dropped != 3 {
+			t.Errorf("tail=%q dropped=%d, want %q / 3", tail, dropped, "€X")
+		}
+	})
+
+	t.Run("unlimited when maxBytes <= 0", func(t *testing.T) {
+		t.Parallel()
+		var b capBuffer
+		b.maxBytes = 0
+		_, _ = b.Write([]byte("hello world"))
+		tail, dropped := b.tail()
+		if tail != "hello world" || dropped != 0 {
+			t.Errorf("tail=%q dropped=%d, want full string / 0", tail, dropped)
+		}
+	})
+}
+
+func TestBash_ByteOverflowUnderLineCapEmitsMarkerAndKeepsTail(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig()
+	cfg.ToolOutput.PerTool = map[string]config.ToolOutputPerToolCaps{
+		"bash": {MaxBytes: 128, MaxLines: 2000},
+	}
+	gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo})
+	fn := bashFunc(gate, cfg)
+
+	// Emit ~600 bytes across only 6 lines (well under MaxLines=2000),
+	// ending with a recognizable error sentinel at the tail.
+	cmd := `for i in 1 2 3 4 5; do printf 'prefix-%d-%0100d\n' "$i" 0; done; printf 'FINAL_ERROR_SENTINEL\n'`
+	res, err := fn(adkagent.Context(nil), bashArgs{Command: cmd})
+	if err != nil {
+		t.Fatalf("bash: %v", err)
+	}
+	if !strings.Contains(res.Stdout, "[truncated by core-agent:") {
+		t.Errorf("expected truncation marker when bytes exceed cap under line limit; got:\n%s", res.Stdout)
+	}
+	if !strings.Contains(res.Stdout, "FINAL_ERROR_SENTINEL") {
+		t.Errorf("expected tail sentinel to be retained; got:\n%s", res.Stdout)
+	}
+	if !utf8.ValidString(res.Stdout) {
+		t.Errorf("stdout is not valid UTF-8")
 	}
 }

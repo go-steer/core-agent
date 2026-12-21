@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	adkagent "google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -40,9 +41,9 @@ type bashResult struct {
 	Stderr   string `json:"stderr"`
 	TimedOut bool   `json:"timed_out,omitempty"`
 	// Notice carries advisory feedback about the command itself,
-	// distinct from anything the command printed. Currently only the
-	// search gate in "warn" mode (#158) sets it: the command ran, and
-	// this says there was a better tool for it. Omitted when empty so
+	// distinct from anything the command printed — for example the
+	// search gate in "warn" mode (#158) or a timeout notice when
+	// partial output is returned (#1747). Omitted when empty so
 	// the common result shape is unchanged.
 	Notice string `json:"notice,omitempty"`
 }
@@ -214,39 +215,86 @@ func bashFunc(gate *permissions.Gate, cfg *config.Config) functiontool.Func[bash
 				exit = -1
 			}
 		}
+		if timedOut {
+			if exit == 0 {
+				exit = -1
+			}
+			timeoutNotice := fmt.Sprintf("command timed out after %s; any partial output is in stdout and stderr", timeout)
+			if notice != "" {
+				notice += "\n" + timeoutNotice
+			} else {
+				notice = timeoutNotice
+			}
+		}
+		outTail, outDropped := stdout.tail()
+		errTail, errDropped := stderr.tail()
 		out := bashResult{
 			ExitCode: exit,
-			Stdout:   Truncate(stdout.String(), caps.bytes, caps.lines),
-			Stderr:   Truncate(stderr.String(), caps.bytes, caps.lines),
+			Stdout:   truncateTail(outTail, caps.bytes, caps.lines, outDropped),
+			Stderr:   truncateTail(errTail, caps.bytes, caps.lines, errDropped),
 			TimedOut: timedOut,
 			Notice:   notice,
-		}
-		if timedOut {
-			return out, fmt.Errorf("bash: timed out after %s", timeout)
 		}
 		return out, nil
 	}
 }
 
-// capBuffer is a minimal io.Writer with a hard byte cap. Writes past
-// the cap are silently dropped to bound memory while still producing
-// useful (truncated) output.
+// capBuffer is a bounded-memory io.Writer that retains the tail of the
+// stream up to maxBytes and tracks total bytes written so callers can
+// emit an accurate truncation marker even when retained lines fall under
+// the line cap. When maxBytes <= 0, writes are unbounded.
 type capBuffer struct {
-	buf      []byte
-	maxBytes int
+	buf        []byte
+	maxBytes   int
+	totalBytes int64
 }
 
 func (c *capBuffer) Write(p []byte) (int, error) {
-	written := len(p)
-	if c.maxBytes <= 0 || len(c.buf) < c.maxBytes {
-		room := c.maxBytes - len(c.buf)
-		if c.maxBytes <= 0 || room >= len(p) {
-			c.buf = append(c.buf, p...)
-		} else {
-			c.buf = append(c.buf, p[:room]...)
-		}
+	n := len(p)
+	c.totalBytes += int64(n)
+	if c.maxBytes <= 0 {
+		c.buf = append(c.buf, p...)
+		return n, nil
 	}
-	return written, nil
+	if n >= c.maxBytes {
+		tail := p[n-c.maxBytes:]
+		if cap(c.buf) < c.maxBytes {
+			c.buf = make([]byte, c.maxBytes)
+		} else {
+			c.buf = c.buf[:c.maxBytes]
+		}
+		copy(c.buf, tail)
+		return n, nil
+	}
+	if len(c.buf)+n <= c.maxBytes {
+		c.buf = append(c.buf, p...)
+		return n, nil
+	}
+	keep := c.maxBytes - n
+	copy(c.buf, c.buf[len(c.buf)-keep:])
+	c.buf = append(c.buf[:keep], p...)
+	return n, nil
 }
 
-func (c *capBuffer) String() string { return string(c.buf) }
+// tail returns the retained UTF-8-aligned tail and the number of leading
+// bytes dropped (including any split UTF-8 continuation bytes skipped at
+// the start of the retained window).
+func (c *capBuffer) tail() (string, int64) {
+	b := c.buf
+	dropped := c.totalBytes - int64(len(b))
+	if dropped > 0 {
+		start := 0
+		limit := min(len(b), utf8.UTFMax-1)
+		for start < limit && !utf8.RuneStart(b[start]) {
+			start++
+		}
+		b = b[start:]
+		dropped += int64(start)
+	}
+	return string(b), dropped
+}
+
+func (c *capBuffer) String() string {
+	s, _ := c.tail()
+	return s
+}

@@ -83,9 +83,12 @@ cd "$(repo_root)"
 #   - go.opentelemetry.io/otel/semconv/v1.45.0: imported by
 #     go.opentelemetry.io/otel/trace v1.48.0 (leaf package importing only
 #     errors, fmt, reflect, and otel/attribute). Raised 591 -> 592.
+#   - golang.org/x/net/publicsuffix + stdlib net/http/cookiejar (via
+#     publicsuffix.List): imported by pkg/tools/fetch.go to reject
+#     public-suffix wildcard patterns in fetch_url (#1747). Raised 592 -> 594.
 # Raise the ceiling only in the PR that knowingly adds weight, and say
 # what came in.
-SLIM_MAX_PACKAGES="${SLIM_MAX_PACKAGES:-592}"
+SLIM_MAX_PACKAGES="${SLIM_MAX_PACKAGES:-594}"
 
 DENYLIST=(
   # Binary entrypoints and TUI/daemon internal packages.

@@ -31,6 +31,7 @@ import (
 	"google.golang.org/genai"
 
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
+	"github.com/go-steer/core-agent/v3/pkg/childenv"
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 	coretools "github.com/go-steer/core-agent/v3/pkg/tools"
@@ -507,5 +508,75 @@ func TestSpawnWritesSharedFilesystem_UnclassifiedSkillToolIsFailSafe(t *testing.
 	}
 	if !spawnWritesSharedFilesystem(rs) {
 		t.Error("an unrecognised skill tool must classify as writing — a namespace blanket would have hidden it")
+	}
+}
+
+func TestProvisionSubagentWorktree_ScrubsWithheldEnv(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not in PATH")
+	}
+
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(realGit, append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, out)
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("config", "commit.gpgsign", "false")
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "file.txt")
+	runGit("commit", "-m", "init")
+
+	const (
+		secretVar  = "CORE_AGENT_TEST_WORKTREE_SECRET_1747"
+		visibleVar = "CORE_AGENT_TEST_WORKTREE_VISIBLE_1747"
+	)
+	childenv.Withhold(secretVar)
+	t.Setenv(secretVar, "top-secret-token")
+	t.Setenv(visibleVar, "keep-visible")
+
+	binDir := t.TempDir()
+	logPath := filepath.Join(t.TempDir(), "git-env.log")
+	wrapper := "#!/bin/sh\n" +
+		"printf '%s|secret=%s|visible=%s\\n' \"$*\" \"${" + secretVar + "-<UNSET>}\" \"${" + visibleVar + "-<UNSET>}\" >> " + logPath + "\n" +
+		"exec " + realGit + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	wtDir, cleanup, err := provisionSubagentWorktree(context.Background(), repo, "envcheck")
+	if err != nil {
+		t.Fatalf("provisionSubagentWorktree: %v", err)
+	}
+	cleanup()
+	if wtDir == "" {
+		t.Fatal("expected non-empty worktree dir")
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read git env log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) < 3 {
+		t.Fatalf("expected >= 3 git invocations (rev-parse, worktree add, worktree remove), got %d:\n%s", len(lines), raw)
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, "secret=<UNSET>") || strings.Contains(line, "top-secret-token") {
+			t.Errorf("withheld env var leaked into git subprocess: %s", line)
+		}
+		if !strings.Contains(line, "visible=keep-visible") {
+			t.Errorf("control env var missing from git subprocess: %s", line)
+		}
 	}
 }

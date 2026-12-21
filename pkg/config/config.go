@@ -308,12 +308,16 @@ func (s *SafetyConfig) EnsureSandbox() *SandboxConfig {
 type SandboxConfig struct {
 	// Mode selects the sandbox enforcement posture:
 	//   - "auto" (default when empty): enforces filesystem/network
-	//     containment in the harness and wraps bash when an explicit
-	//     OS/container Driver is configured (falling back cleanly to
-	//     policy containment if no OS/container driver is present).
+	//     containment in the harness and wraps bash in the resolved
+	//     OS/container driver (container when ContainerImage is set,
+	//     bwrap on Linux when usable, or seatbelt on macOS), falling
+	//     back cleanly to best-effort policy containment if no
+	//     OS/container driver is usable on the host.
 	//   - "enforce": requires a working OS/container sandbox driver
 	//     (bwrap, seatbelt, or container) for bash and refuses shell
-	//     execution when none is available on the host.
+	//     execution when none is available on the host. When
+	//     ScopeChildren is also enabled, unavailable Landlock ABI 2+
+	//     likewise fails closed rather than running unscoped.
 	//   - "off": disables built-in execution sandboxing (CLI override:
 	//     --no-sandbox or --sandbox=off).
 	Mode string `json:"mode,omitempty"`
@@ -321,13 +325,25 @@ type SandboxConfig struct {
 	// Driver selects the OS/container sandbox backend for bash:
 	//   - "auto" (default when empty): selects "container" when
 	//     ContainerImage is set, "bwrap" on Linux when bubblewrap is
-	//     usable, or "seatbelt" on macOS when sandbox-exec is present.
-	//   - "policy": harness-level policy containment only (no OS/container
-	//     command wrapper).
-	//   - "bwrap": Linux bubblewrap mount/PID/IPC/user namespaces.
+	//     usable with the required namespace flags, or "seatbelt" on
+	//     macOS when sandbox-exec is present.
+	//   - "policy": best-effort defense-in-depth harness checks only
+	//     (no OS/container command wrapper). Not a security boundary:
+	//     shell token inspection can be bypassed by interpreters or
+	//     indirect invocations.
+	//   - "bwrap": Linux bubblewrap isolation using mount, user, PID,
+	//     IPC, and UTS namespaces (--unshare-user, --unshare-pid,
+	//     --unshare-ipc, --unshare-uts, --new-session,
+	//     --die-with-parent), an isolated /tmp (--tmpfs /tmp),
+	//     read-only / with writable workspace/allowed binds, tmpfs
+	//     credential-dir masking, read-only .agents/ and .git/hooks/,
+	//     and read-only protected home paths when $HOME is writable.
 	//   - "seatbelt": macOS sandbox-exec (Seatbelt profile).
 	//   - "container": first-class OCI container execution via docker
-	//     or podman (requires ContainerImage).
+	//     or podman (requires ContainerImage), hardened with
+	//     --read-only, --tmpfs /tmp:rw,noexec,nosuid, --cap-drop=ALL,
+	//     --security-opt=no-new-privileges, non-root --user,
+	//     --pids-limit, and --memory bounds.
 	Driver string `json:"driver,omitempty"`
 
 	// Network controls network access inside the sandbox:
@@ -362,14 +378,17 @@ type SandboxConfig struct {
 	// git hooks and config, binaries on a writable PATH) and privileged
 	// daemons are outside it. On Landlock ABI 2 to 5 the command can't
 	// mount, so it doesn't combine there with a sandbox driver that mounts
-	// (driver "bwrap" or a rootless "container" runtime, or mode "enforce"
-	// with driver "auto" selecting one). The bash tool honours it from this
-	// config or from its permissions.Gate's sandbox, either one; mode "off"
-	// (--no-sandbox) in either turns it off. Off by default. On a system
-	// without Landlock ABI 2 (non-Linux, or a kernel before 5.19 or without
-	// Landlock enabled) commands run unscoped and the agent warns once. An
-	// agent binary with file capabilities, or run setuid, can't use it:
-	// every scoped command exits 126 (the helper refuses a secure exec).
+	// (driver "bwrap", "container", or "auto" which activates bwrap/container
+	// on Linux); config validation rejects those combinations on ABI 2–5
+	// kernels (set driver "policy" on ABI 2–5, or upgrade to Linux 6.12+/ABI 6+). The bash tool honours
+	// it from this config or from its permissions.Gate's sandbox, either
+	// one; mode "off" (--no-sandbox) in either turns it off. Off by
+	// default. On a system without Landlock ABI 2 (non-Linux, or a kernel
+	// before 5.19 or without Landlock enabled) commands run unscoped and
+	// the agent warns once in mode "auto", or fail closed with an error in
+	// mode "enforce". An agent binary with file capabilities, or run
+	// setuid, can't use it: every scoped command exits 126 (the helper
+	// refuses a secure exec).
 	ScopeChildren bool `json:"scope_children,omitempty"`
 }
 
@@ -2641,6 +2660,9 @@ func (c *Config) validateMemoryAndMultiSession() error {
 	return c.validateMultiSession()
 }
 
+// landlockABIFunc queries the host Landlock ABI version; overridden in tests.
+var landlockABIFunc = hostLandlockABI
+
 func (c *Config) validateSandbox() error {
 	sb := c.Safety.SandboxConfig()
 	switch sb.Mode {
@@ -2668,6 +2690,28 @@ func (c *Config) validateSandbox() error {
 		if strings.TrimSpace(wp) == "" {
 			return fmt.Errorf("config: safety.sandbox.writable_paths[%d] must not be empty", i)
 		}
+	}
+	return validateSandboxScopeCompat(sb)
+}
+
+// validateSandboxScopeCompat rejects combinations of safety.sandbox.scope_children
+// with mount-based sandbox drivers (bwrap/container) on Linux Landlock ABI 2–5,
+// where Landlock handles LANDLOCK_ACCESS_FS_REFER and therefore denies mount.
+func validateSandboxScopeCompat(sb SandboxConfig) error {
+	if !sb.ScopeChildren || sb.Mode == SandboxModeOff {
+		return nil
+	}
+	abi, err := landlockABIFunc()
+	if err != nil || abi < 2 || abi >= 6 {
+		return nil
+	}
+	switch sb.Driver {
+	case SandboxDriverBwrap, SandboxDriverContainer:
+		return fmt.Errorf("config: safety.sandbox.scope_children is incompatible with driver=%q on Landlock ABI %d (ABI 2–5 denies mount; upgrade to Linux 6.12+/ABI 6+ or set driver=%q)",
+			sb.Driver, abi, SandboxDriverPolicy)
+	case "", SandboxDriverAuto:
+		return fmt.Errorf("config: safety.sandbox.scope_children is incompatible with driver=%q on Landlock ABI %d because auto activates mount-based drivers on Linux (ABI 2–5 denies mount; upgrade to Linux 6.12+/ABI 6+, disable scope_children, or set driver=%q)",
+			SandboxDriverAuto, abi, SandboxDriverPolicy)
 	}
 	return nil
 }

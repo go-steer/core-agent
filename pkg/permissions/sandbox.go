@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-steer/core-agent/v3/pkg/config"
 )
@@ -44,7 +45,6 @@ var (
 type Sandbox struct {
 	mode             string
 	driver           string
-	driverExplicit   bool
 	network          string
 	writablePaths    []string
 	containerImage   string
@@ -52,21 +52,67 @@ type Sandbox struct {
 	scopeChildren    bool
 
 	lookPath   func(string) (string, error)
-	probeBwrap func(string) bool
+	probeBwrap func(bin string, unshareNet bool) bool
+	hostIDs    func() (int, int)
 	goos       string
 }
 
-var (
-	bwrapProbeOnce sync.Once
-	bwrapProbeOK   bool
+const (
+	defaultContainerPidsLimit = "256"
+	defaultContainerMemory    = "2g"
+	fallbackContainerUser     = "65534:65534"
+	bwrapProbeTimeout         = 5 * time.Second
 )
 
-func defaultProbeBwrap(bin string) bool {
-	bwrapProbeOnce.Do(func() {
-		cmd := exec.Command(bin, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "/bin/true") // #nosec G204
-		bwrapProbeOK = cmd.Run() == nil
-	})
-	return bwrapProbeOK
+type bwrapProbeKey struct {
+	bin        string
+	unshareNet bool
+}
+
+var (
+	bwrapProbeMu    sync.Mutex
+	bwrapProbeCache = make(map[bwrapProbeKey]bool)
+)
+
+func bwrapProbeArgs(unshareNet bool) []string {
+	args := []string{
+		"--ro-bind", "/", "/",
+		"--dev", "/dev",
+		"--proc", "/proc",
+		"--tmpfs", "/tmp",
+		"--unshare-user",
+		"--unshare-pid",
+		"--unshare-ipc",
+		"--unshare-uts",
+		"--new-session",
+		"--die-with-parent",
+	}
+	if unshareNet {
+		args = append(args, "--unshare-net")
+	}
+	args = append(args, "/bin/sh", "-c", "true")
+	return args
+}
+
+func defaultProbeBwrap(bin string, unshareNet bool) bool {
+	key := bwrapProbeKey{bin: bin, unshareNet: unshareNet}
+	bwrapProbeMu.Lock()
+	if ok, cached := bwrapProbeCache[key]; cached {
+		bwrapProbeMu.Unlock()
+		return ok
+	}
+	bwrapProbeMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), bwrapProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, bwrapProbeArgs(unshareNet)...) // #nosec G204
+	cmd.Env = []string{}
+	ok := cmd.Run() == nil
+
+	bwrapProbeMu.Lock()
+	bwrapProbeCache[key] = ok
+	bwrapProbeMu.Unlock()
+	return ok
 }
 
 // newSandbox constructs a Sandbox from config.SandboxConfig with normalized defaults.
@@ -76,7 +122,6 @@ func newSandbox(cfg config.SandboxConfig) *Sandbox {
 		mode = config.SandboxModeAuto
 	}
 	driver := strings.TrimSpace(cfg.Driver)
-	driverExplicit := driver != "" && driver != config.SandboxDriverAuto && driver != config.SandboxDriverPolicy
 	if driver == "" {
 		driver = config.SandboxDriverAuto
 	}
@@ -102,7 +147,6 @@ func newSandbox(cfg config.SandboxConfig) *Sandbox {
 	return &Sandbox{
 		mode:             mode,
 		driver:           driver,
-		driverExplicit:   driverExplicit,
 		network:          network,
 		writablePaths:    writable,
 		containerImage:   strings.TrimSpace(cfg.ContainerImage),
@@ -110,6 +154,7 @@ func newSandbox(cfg config.SandboxConfig) *Sandbox {
 		scopeChildren:    cfg.ScopeChildren,
 		lookPath:         exec.LookPath,
 		probeBwrap:       defaultProbeBwrap,
+		hostIDs:          func() (int, int) { return os.Getuid(), os.Getgid() },
 		goos:             runtime.GOOS,
 	}
 }
@@ -882,7 +927,7 @@ func (s *Sandbox) resolveDriver() (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("%w: bwrap binary not found on PATH: %v", ErrSandboxUnavailable, err)
 		}
-		if !s.probeBwrap(bin) {
+		if !s.probeBwrap(bin, s.network == config.SandboxNetworkNone) {
 			return "", fmt.Errorf("%w: bwrap user/mount namespaces are unavailable on this host", ErrSandboxUnavailable)
 		}
 		return config.SandboxDriverBwrap, nil
@@ -912,7 +957,7 @@ func (s *Sandbox) resolveDriver() (string, error) {
 			}
 		}
 		if s.goos == "linux" {
-			if bin, err := s.lookPath("bwrap"); err == nil && s.probeBwrap(bin) {
+			if bin, err := s.lookPath("bwrap"); err == nil && s.probeBwrap(bin, s.network == config.SandboxNetworkNone) {
 				return config.SandboxDriverBwrap, nil
 			}
 		}
@@ -930,17 +975,16 @@ func (s *Sandbox) resolveDriver() (string, error) {
 // WrapBashCommand returns the executable and argument list for running a bash
 // command under the gate's configured OS/container sandbox (#651).
 //
-// When mode is "enforce" or an explicit driver ("bwrap", "seatbelt",
-// "container") is configured, the command is wrapped in the resolved OS or
-// container sandbox. In "enforce" mode, an unavailable driver returns
+// When mode is "auto" or "enforce" and driver is not "policy", the command is
+// wrapped in the resolved OS or container sandbox driver ("bwrap", "seatbelt",
+// or "container"). In "enforce" mode, an unavailable driver returns
 // ErrSandboxUnavailable; in "auto" mode it falls back cleanly to "/bin/sh -c".
+// Explicit opt-outs (mode="off" or driver="policy" in "auto" mode) return
+// "/bin/sh -c".
 func (g *Gate) WrapBashCommand(ctx context.Context, command, workDir string) (string, []string, error) {
 	g = g.resolveSessionGate(ctx)
 	sb := g.Sandbox()
 	if g == nil || !sb.Enabled() {
-		return "/bin/sh", []string{"-c", command}, nil
-	}
-	if sb.mode != config.SandboxModeEnforce && !sb.driverExplicit {
 		return "/bin/sh", []string{"-c", command}, nil
 	}
 	drv, err := sb.resolveDriver()
@@ -1035,29 +1079,116 @@ func (s *Sandbox) buildBwrapArgs(command, workDir string, writableDirs []string)
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
+		"--tmpfs", "/tmp",
+		"--unshare-user",
+		"--unshare-pid",
+		"--unshare-ipc",
+		"--unshare-uts",
+		"--new-session",
 		"--die-with-parent",
 	}
 	if s.network == config.SandboxNetworkNone {
 		args = append(args, "--unshare-net")
 	}
+	var boundDirs []string
 	for _, d := range writableDirs {
+		if d == "/tmp" || d == "/private/tmp" {
+			continue
+		}
 		if info, err := os.Stat(d); err == nil && (info.IsDir() || info.Mode().IsRegular()) {
 			args = append(args, "--bind", d, d)
+			boundDirs = append(boundDirs, d)
 		}
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		for _, rel := range protectedHostCredentialDirs {
-			prot := filepath.Join(home, rel)
-			if info, err := os.Stat(prot); err == nil && info.IsDir() {
-				args = append(args, "--tmpfs", prot)
-			}
-		}
-	}
+	args = appendBwrapControlPlaneRO(args, workDir, boundDirs)
+	args = appendBwrapHomeProtections(args, workDir, boundDirs)
 	if workDir != "" {
 		args = append(args, "--chdir", workDir)
 	}
 	args = append(args, "/bin/sh", "-c", command)
 	return args
+}
+
+// appendBwrapControlPlaneRO mounts existing .agents/ and .git/hooks/ directories
+// read-only after writable workspace binds so later bwrap mounts override the
+// writable workspace bind.
+func appendBwrapControlPlaneRO(args []string, workDir string, boundDirs []string) []string {
+	roots := make([]string, 0, len(boundDirs)+1)
+	if workDir != "" {
+		roots = append(roots, filepath.Clean(workDir))
+	}
+	roots = append(roots, boundDirs...)
+
+	seen := make(map[string]bool)
+	for _, root := range roots {
+		for _, rel := range []string{".agents", filepath.Join(".git", "hooks")} {
+			target := filepath.Join(root, rel)
+			if seen[target] {
+				continue
+			}
+			if info, err := os.Stat(target); err == nil && info.IsDir() {
+				seen[target] = true
+				args = append(args, "--ro-bind", target, target)
+			}
+		}
+	}
+	return args
+}
+
+// appendBwrapHomeProtections overlays read-only binds on protectedHostHomeRelPaths
+// when $HOME is writable (e.g. workDir == $HOME) and masks existing
+// protectedHostCredentialDirs with empty tmpfs mounts.
+func appendBwrapHomeProtections(args []string, workDir string, boundDirs []string) []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return args
+	}
+	homeCandidates := candidatePaths(home)
+	seenRO := make(map[string]bool)
+	seenTmpfs := make(map[string]bool)
+	for _, hc := range homeCandidates {
+		for _, rel := range protectedHostHomeRelPaths {
+			if slices.Contains(protectedHostCredentialDirs, rel) {
+				continue
+			}
+			prot := filepath.Join(hc, rel)
+			if seenRO[prot] || !bwrapPathIsWritable(prot, workDir, boundDirs) {
+				continue
+			}
+			if info, statErr := os.Stat(prot); statErr == nil && (info.IsDir() || info.Mode().IsRegular()) {
+				seenRO[prot] = true
+				args = append(args, "--ro-bind", prot, prot)
+			}
+		}
+	}
+	for _, hc := range homeCandidates {
+		for _, rel := range protectedHostCredentialDirs {
+			prot := filepath.Join(hc, rel)
+			if seenTmpfs[prot] {
+				continue
+			}
+			if info, statErr := os.Stat(prot); statErr == nil && info.IsDir() {
+				seenTmpfs[prot] = true
+				args = append(args, "--tmpfs", prot)
+			}
+		}
+	}
+	return args
+}
+
+func bwrapPathIsWritable(target, workDir string, boundDirs []string) bool {
+	if workDir != "" {
+		wd := filepath.Clean(workDir)
+		if target == wd || isInside(target, wd) {
+			return true
+		}
+	}
+	for _, d := range boundDirs {
+		if target == d || isInside(target, d) {
+			return true
+		}
+	}
+	return false
 }
 
 func escapeSeatbeltString(s string) string {
@@ -1090,10 +1221,21 @@ func (s *Sandbox) buildSeatbeltArgs(command string, writableDirs []string) []str
 }
 
 func (s *Sandbox) buildContainerArgs(command, workDir string, writableDirs []string) []string {
+	userSpec := fallbackContainerUser
+	if s.hostIDs != nil {
+		if uid, gid := s.hostIDs(); uid > 0 && gid >= 0 {
+			userSpec = fmt.Sprintf("%d:%d", uid, gid)
+		}
+	}
 	args := []string{
 		"run", "--rm", "-i",
 		"--read-only",
 		"--tmpfs", "/tmp:rw,noexec,nosuid",
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges",
+		"--user", userSpec,
+		"--pids-limit", defaultContainerPidsLimit,
+		"--memory", defaultContainerMemory,
 	}
 	if s.network == config.SandboxNetworkNone {
 		args = append(args, "--network=none")

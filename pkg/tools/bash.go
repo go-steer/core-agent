@@ -16,6 +16,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -201,7 +202,12 @@ func bashFunc(gate *permissions.Gate, cfg *config.Config) functiontool.Func[bash
 		cmd.Stderr = &stderr
 		group := startInOwnGroup(cmd)
 
-		runErr := runToolChild(cmd, scopeBashChildren(parent, gate, cfg))
+		scope := scopeBashChildren(parent, gate, cfg)
+		enforce := sandboxEnforced(parent, gate, cfg)
+		runErr := runToolChild(cmd, scope, enforce)
+		if errors.Is(runErr, permissions.ErrSandboxUnavailable) {
+			return bashResult{}, runErr
+		}
 		if execCtx.Err() != nil {
 			group.finishCancel()
 		}

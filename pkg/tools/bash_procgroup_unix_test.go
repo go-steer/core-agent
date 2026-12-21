@@ -83,7 +83,7 @@ func TestBash_CancelEndsEverythingTheCommandStarted(t *testing.T) {
 			t.Run(how+"/"+name, func(t *testing.T) {
 				t.Parallel()
 				pidFile := filepath.Join(t.TempDir(), "pid")
-				fn := bashFunc(permissions.New(permissions.Options{Mode: permissions.ModeYolo}), config.DefaultConfig())
+				fn := bashFunc(permissions.New(permissions.Options{Mode: permissions.ModeYolo, Sandbox: config.SandboxConfig{Driver: config.SandboxDriverPolicy}}), config.DefaultConfig())
 				args := bashArgs{Command: fmt.Sprintf(script, pidFile), TimeoutSeconds: 60}
 				var ctx adkagent.Context
 				if how == "timeout" {
@@ -143,7 +143,7 @@ func TestBash_CancelEndsEverythingTheCommandStarted(t *testing.T) {
 func TestBash_ALeftoverGetsSIGTERMEvenWhenTheShellExitedFirst(t *testing.T) {
 	t.Parallel()
 	got := filepath.Join(t.TempDir(), "got-term")
-	fn := bashFunc(permissions.New(permissions.Options{Mode: permissions.ModeYolo}), config.DefaultConfig())
+	fn := bashFunc(permissions.New(permissions.Options{Mode: permissions.ModeYolo, Sandbox: config.SandboxConfig{Driver: config.SandboxDriverPolicy}}), config.DefaultConfig())
 	// The child keeps the tool's stdout; its stderr goes to /dev/null, or the
 	// shell's "Terminated" notice for the killed sleep would hit the closed
 	// pipe and end it with SIGPIPE before its trap ran.
@@ -179,7 +179,7 @@ func TestBash_CancelSendsTheGroupOneSIGTERM(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	terms, pidFile := filepath.Join(dir, "terms"), filepath.Join(dir, "pid")
-	fn := bashFunc(permissions.New(permissions.Options{Mode: permissions.ModeYolo}), config.DefaultConfig())
+	fn := bashFunc(permissions.New(permissions.Options{Mode: permissions.ModeYolo, Sandbox: config.SandboxConfig{Driver: config.SandboxDriverPolicy}}), config.DefaultConfig())
 	cmd := fmt.Sprintf(`sh -c 'trap "echo T >> %s" TERM; echo $$ > %s; while :; do sleep 0.05; done' 2>/dev/null & sleep 30`, terms, pidFile)
 	c, cancel := context.WithCancel(context.Background())
 	go func() {

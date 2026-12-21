@@ -217,7 +217,7 @@ func TestSandbox_WrapBashCommandDriversAndEnforceFallback(t *testing.T) {
 		}
 		return "", errors.New("not found")
 	}
-	gBwrap.sandbox.probeBwrap = func(string) bool { return true }
+	gBwrap.sandbox.probeBwrap = func(string, bool) bool { return true }
 
 	bin, args, err := gBwrap.WrapBashCommand(ctx, "echo hello", workspace)
 	if err != nil {
@@ -404,4 +404,352 @@ func TestSandbox_SymlinkEscapeAndProtectedHostEdgeCases(t *testing.T) {
 	if got := escapeSeatbeltString(`/Users/alice/foo\"bar`); got != `/Users/alice/foo\\\"bar` {
 		t.Errorf("escapeSeatbeltString = %q, want %q", got, `/Users/alice/foo\\\"bar`)
 	}
+}
+
+func TestSandbox_AutoModeActivatesDetectedDrivers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	workspace := t.TempDir()
+	scope, err := NewPathScope(workspace, "", nil)
+	if err != nil {
+		t.Fatalf("NewPathScope: %v", err)
+	}
+
+	// 1. mode=auto, driver=auto on Linux with usable bwrap wraps the command.
+	gLinux := New(Options{
+		Mode:    ModeYolo,
+		Scope:   scope,
+		Sandbox: config.SandboxConfig{Mode: config.SandboxModeAuto, Driver: config.SandboxDriverAuto},
+	})
+	gLinux.sandbox.goos = "linux"
+	gLinux.sandbox.lookPath = func(file string) (string, error) {
+		if file == "bwrap" {
+			return "/usr/bin/bwrap", nil
+		}
+		return "", errors.New("not found")
+	}
+	gLinux.sandbox.probeBwrap = func(string, bool) bool { return true }
+
+	bin, args, err := gLinux.WrapBashCommand(ctx, "echo hello", workspace)
+	if err != nil || bin != "/usr/bin/bwrap" {
+		t.Fatalf("auto+auto linux WrapBashCommand = (%q, %v, %v), want /usr/bin/bwrap", bin, args, err)
+	}
+
+	// 2. mode=auto, driver=auto on darwin with sandbox-exec wraps the command.
+	gDarwin := New(Options{
+		Mode:    ModeYolo,
+		Scope:   scope,
+		Sandbox: config.SandboxConfig{Mode: config.SandboxModeAuto, Driver: config.SandboxDriverAuto},
+	})
+	gDarwin.sandbox.goos = "darwin"
+	gDarwin.sandbox.lookPath = func(file string) (string, error) {
+		if file == "sandbox-exec" {
+			return "/usr/bin/sandbox-exec", nil
+		}
+		return "", errors.New("not found")
+	}
+
+	bin, args, err = gDarwin.WrapBashCommand(ctx, "echo hello", workspace)
+	if err != nil || bin != "/usr/bin/sandbox-exec" {
+		t.Fatalf("auto+auto darwin WrapBashCommand = (%q, %v, %v), want /usr/bin/sandbox-exec", bin, args, err)
+	}
+
+	// 3. mode=auto, driver=auto falls back cleanly to /bin/sh -c when bwrap probe fails.
+	gProbeFail := New(Options{
+		Mode:    ModeYolo,
+		Scope:   scope,
+		Sandbox: config.SandboxConfig{Mode: config.SandboxModeAuto, Driver: config.SandboxDriverAuto},
+	})
+	gProbeFail.sandbox.goos = "linux"
+	gProbeFail.sandbox.lookPath = func(file string) (string, error) {
+		if file == "bwrap" {
+			return "/usr/bin/bwrap", nil
+		}
+		return "", errors.New("not found")
+	}
+	gProbeFail.sandbox.probeBwrap = func(string, bool) bool { return false }
+
+	bin, args, err = gProbeFail.WrapBashCommand(ctx, "echo hello", workspace)
+	if err != nil || bin != "/bin/sh" || !slices.Equal(args, []string{"-c", "echo hello"}) {
+		t.Fatalf("auto+auto probe fail WrapBashCommand = (%q, %v, %v), want /bin/sh -c", bin, args, err)
+	}
+
+	// 4. Explicit opt-out: driver=policy stays on /bin/sh -c even when bwrap is usable.
+	gPolicy := New(Options{
+		Mode:    ModeYolo,
+		Scope:   scope,
+		Sandbox: config.SandboxConfig{Mode: config.SandboxModeAuto, Driver: config.SandboxDriverPolicy},
+	})
+	gPolicy.sandbox.goos = "linux"
+	gPolicy.sandbox.lookPath = func(string) (string, error) { return "/usr/bin/bwrap", nil }
+	gPolicy.sandbox.probeBwrap = func(string, bool) bool { return true }
+
+	bin, args, err = gPolicy.WrapBashCommand(ctx, "echo hello", workspace)
+	if err != nil || bin != "/bin/sh" || !slices.Equal(args, []string{"-c", "echo hello"}) {
+		t.Fatalf("driver=policy WrapBashCommand = (%q, %v, %v), want /bin/sh -c", bin, args, err)
+	}
+
+	// 5. Explicit opt-out: mode=off stays on /bin/sh -c even when bwrap is usable.
+	gOff := New(Options{
+		Mode:    ModeYolo,
+		Scope:   scope,
+		Sandbox: config.SandboxConfig{Mode: config.SandboxModeOff, Driver: config.SandboxDriverBwrap},
+	})
+	gOff.sandbox.goos = "linux"
+	gOff.sandbox.lookPath = func(string) (string, error) { return "/usr/bin/bwrap", nil }
+	gOff.sandbox.probeBwrap = func(string, bool) bool { return true }
+
+	bin, args, err = gOff.WrapBashCommand(ctx, "echo hello", workspace)
+	if err != nil || bin != "/bin/sh" || !slices.Equal(args, []string{"-c", "echo hello"}) {
+		t.Fatalf("mode=off WrapBashCommand = (%q, %v, %v), want /bin/sh -c", bin, args, err)
+	}
+}
+
+func TestSandbox_DefaultProbeBwrapPerBinaryAndNetwork(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	// Script A succeeds only when all hardened namespace flags are present and
+	// fails when --unshare-net is passed (simulating a host where netns fails).
+	scriptA := filepath.Join(dir, "fake-bwrap-a")
+	bodyA := `#!/bin/sh
+args="$*"
+for req in --unshare-user --unshare-pid --unshare-ipc --unshare-uts --new-session --tmpfs; do
+  case " $args " in
+    *" $req "*) ;;
+    *) exit 2 ;;
+  esac
+done
+case " $args " in
+  *" --unshare-net "*) exit 1 ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(scriptA, []byte(bodyA), 0o755); err != nil {
+		t.Fatalf("write scriptA: %v", err)
+	}
+
+	// Script B always fails (distinct binary path must not inherit Script A's cache).
+	scriptB := filepath.Join(dir, "fake-bwrap-b")
+	if err := os.WriteFile(scriptB, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write scriptB: %v", err)
+	}
+
+	if !defaultProbeBwrap(scriptA, false) {
+		t.Fatalf("defaultProbeBwrap(scriptA, false) = false, want true")
+	}
+	if defaultProbeBwrap(scriptA, true) {
+		t.Fatalf("defaultProbeBwrap(scriptA, true) = true, want false (--unshare-net must be probed separately)")
+	}
+	if defaultProbeBwrap(scriptB, false) {
+		t.Fatalf("defaultProbeBwrap(scriptB, false) = true, want false (distinct binaries must not share one sync.Once)")
+	}
+}
+
+func TestSandbox_BwrapHardeningNamespacesTmpfsAndROOverlays(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	// Create protected home files and credential dir in fakeHome.
+	if err := os.WriteFile(filepath.Join(fakeHome, ".bashrc"), []byte("# rc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a workspace under /tmp (t.TempDir()) with .agents/ and .git/hooks/.
+	workspace := t.TempDir()
+	agentsDir := filepath.Join(workspace, ".agents")
+	hooksDir := filepath.Join(workspace, ".git", "hooks")
+	if err := os.MkdirAll(agentsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sb := newSandbox(config.SandboxConfig{
+		Mode:    config.SandboxModeEnforce,
+		Driver:  config.SandboxDriverBwrap,
+		Network: config.SandboxNetworkNone,
+	})
+	args := sb.buildBwrapArgs("echo ok", workspace, []string{workspace, "/tmp", "/private/tmp"})
+
+	for _, flag := range []string{
+		"--unshare-user",
+		"--unshare-pid",
+		"--unshare-ipc",
+		"--unshare-uts",
+		"--new-session",
+		"--die-with-parent",
+		"--unshare-net",
+	} {
+		if !slices.Contains(args, flag) {
+			t.Errorf("bwrap args missing %s: %v", flag, args)
+		}
+	}
+
+	tmpfsIdx := indexPair(args, "--tmpfs", "/tmp")
+	if tmpfsIdx < 0 {
+		t.Fatalf("bwrap args missing --tmpfs /tmp: %v", args)
+	}
+	if indexTriple(args, "--bind", "/tmp", "/tmp") >= 0 {
+		t.Errorf("bwrap args must not bind host /tmp: %v", args)
+	}
+	wsBindIdx := indexTriple(args, "--bind", workspace, workspace)
+	if wsBindIdx <= tmpfsIdx {
+		t.Errorf("workspace bind (%d) must come after --tmpfs /tmp (%d): %v", wsBindIdx, tmpfsIdx, args)
+	}
+	agentsROIdx := indexTriple(args, "--ro-bind", agentsDir, agentsDir)
+	if agentsROIdx <= wsBindIdx {
+		t.Errorf(".agents --ro-bind (%d) must come after workspace --bind (%d): %v", agentsROIdx, wsBindIdx, args)
+	}
+	hooksROIdx := indexTriple(args, "--ro-bind", hooksDir, hooksDir)
+	if hooksROIdx <= wsBindIdx {
+		t.Errorf(".git/hooks --ro-bind (%d) must come after workspace --bind (%d): %v", hooksROIdx, wsBindIdx, args)
+	}
+
+	// When workDir is $HOME, protectedHostHomeRelPaths (.bashrc) must be --ro-bind
+	// after --bind $HOME $HOME, and credential dirs (.ssh) must be --tmpfs (not --ro-bind).
+	homeArgs := sb.buildBwrapArgs("echo ok", fakeHome, []string{fakeHome})
+	homeBindIdx := indexTriple(homeArgs, "--bind", fakeHome, fakeHome)
+	bashrcPath := filepath.Join(fakeHome, ".bashrc")
+	sshPath := filepath.Join(fakeHome, ".ssh")
+	bashrcROIdx := indexTriple(homeArgs, "--ro-bind", bashrcPath, bashrcPath)
+	sshTmpfsIdx := indexPair(homeArgs, "--tmpfs", sshPath)
+	if homeBindIdx < 0 {
+		t.Fatalf("home args missing --bind %s: %v", fakeHome, homeArgs)
+	}
+	if bashrcROIdx <= homeBindIdx {
+		t.Errorf(".bashrc --ro-bind (%d) must come after $HOME --bind (%d): %v", bashrcROIdx, homeBindIdx, homeArgs)
+	}
+	if sshTmpfsIdx <= homeBindIdx {
+		t.Errorf(".ssh --tmpfs (%d) must come after $HOME --bind (%d): %v", sshTmpfsIdx, homeBindIdx, homeArgs)
+	}
+	if indexTriple(homeArgs, "--ro-bind", sshPath, sshPath) >= 0 {
+		t.Errorf(".ssh must be masked with --tmpfs, not exposed via --ro-bind: %v", homeArgs)
+	}
+}
+
+func TestSandbox_ContainerDriverHardeningFlags(t *testing.T) {
+	t.Parallel()
+	workspace := t.TempDir()
+
+	sb := newSandbox(config.SandboxConfig{
+		Mode:           config.SandboxModeEnforce,
+		Driver:         config.SandboxDriverContainer,
+		Network:        config.SandboxNetworkNone,
+		ContainerImage: "alpine:3.20",
+	})
+	sb.hostIDs = func() (int, int) { return 1001, 1002 }
+
+	args := sb.buildContainerArgs("docker", "echo hi", workspace, []string{workspace, "/tmp"})
+	for _, want := range []string{
+		"--read-only",
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges",
+		"--network=none",
+	} {
+		if !slices.Contains(args, want) {
+			t.Errorf("container args missing %s: %v", want, args)
+		}
+	}
+	if indexPair(args, "-e", "HOME=/tmp") < 0 {
+		t.Errorf("container args missing -e HOME=/tmp: %v", args)
+	}
+	if indexPair(args, "--user", "1001:1002") < 0 {
+		t.Errorf("container args missing --user 1001:1002: %v", args)
+	}
+	if slices.Contains(args, "--userns=keep-id") {
+		t.Errorf("docker args should not include --userns=keep-id: %v", args)
+	}
+	if indexPair(args, "--pids-limit", defaultContainerPidsLimit) < 0 {
+		t.Errorf("container args missing --pids-limit %s: %v", defaultContainerPidsLimit, args)
+	}
+	if indexPair(args, "--memory", defaultContainerMemory) < 0 {
+		t.Errorf("container args missing --memory %s: %v", defaultContainerMemory, args)
+	}
+
+	// Rootless podman (non-zero host UID) passes --userns=keep-id so bind-mounted workspace stays writable.
+	podmanArgs := sb.buildContainerArgs("podman", "echo hi", workspace, []string{workspace})
+	if !slices.Contains(podmanArgs, "--userns=keep-id") {
+		t.Errorf("rootless podman args missing --userns=keep-id: %v", podmanArgs)
+	}
+
+	// When host UID is 0 (root), container must fall back to non-root nobody (65534:65534) without --userns=keep-id.
+	sb.hostIDs = func() (int, int) { return 0, 0 }
+	rootArgs := sb.buildContainerArgs("podman", "echo hi", workspace, []string{workspace})
+	if indexPair(rootArgs, "--user", fallbackContainerUser) < 0 {
+		t.Errorf("container args for root host missing --user %s: %v", fallbackContainerUser, rootArgs)
+	}
+	if slices.Contains(rootArgs, "--userns=keep-id") {
+		t.Errorf("root podman args must not include --userns=keep-id: %v", rootArgs)
+	}
+}
+
+func TestSandbox_ScopeChildrenSkipsBwrapOnABI2To5(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	workspace := t.TempDir()
+	scope, err := NewPathScope(workspace, "", nil)
+	if err != nil {
+		t.Fatalf("NewPathScope: %v", err)
+	}
+
+	// auto+auto with scope_children on Landlock ABI 4 skips bwrap and falls back cleanly to /bin/sh -c.
+	gAuto := New(Options{
+		Mode:    ModeYolo,
+		Scope:   scope,
+		Sandbox: config.SandboxConfig{Mode: config.SandboxModeAuto, Driver: config.SandboxDriverAuto, ScopeChildren: true},
+	})
+	gAuto.sandbox.goos = "linux"
+	gAuto.sandbox.lookPath = func(string) (string, error) { return "/usr/bin/bwrap", nil }
+	gAuto.sandbox.probeBwrap = func(string, bool) bool { return true }
+	gAuto.sandbox.landlockABI = func() (int, error) { return 4, nil }
+
+	bin, args, err := gAuto.WrapBashCommand(ctx, "echo ok", workspace)
+	if err != nil || bin != "/bin/sh" || !slices.Equal(args, []string{"-c", "echo ok"}) {
+		t.Fatalf("ABI 4 auto+scope_children WrapBashCommand = (%q, %v, %v), want /bin/sh -c fallback", bin, args, err)
+	}
+
+	// enforce+bwrap with scope_children on Landlock ABI 4 fails closed with ErrSandboxUnavailable.
+	gEnforce := New(Options{
+		Mode:    ModeYolo,
+		Scope:   scope,
+		Sandbox: config.SandboxConfig{Mode: config.SandboxModeEnforce, Driver: config.SandboxDriverBwrap, ScopeChildren: true},
+	})
+	gEnforce.sandbox.goos = "linux"
+	gEnforce.sandbox.lookPath = func(string) (string, error) { return "/usr/bin/bwrap", nil }
+	gEnforce.sandbox.probeBwrap = func(string, bool) bool { return true }
+	gEnforce.sandbox.landlockABI = func() (int, error) { return 4, nil }
+
+	if _, _, err := gEnforce.WrapBashCommand(ctx, "echo ok", workspace); !errors.Is(err, ErrSandboxUnavailable) {
+		t.Fatalf("ABI 4 enforce+bwrap+scope_children WrapBashCommand = %v, want ErrSandboxUnavailable", err)
+	}
+
+	// ABI 6+ allows auto+scope_children to activate bwrap.
+	gAuto.sandbox.landlockABI = func() (int, error) { return 6, nil }
+	bin, _, err = gAuto.WrapBashCommand(ctx, "echo ok", workspace)
+	if err != nil || bin != "/usr/bin/bwrap" {
+		t.Fatalf("ABI 6 auto+scope_children WrapBashCommand = (%q, %v), want /usr/bin/bwrap", bin, err)
+	}
+}
+
+func indexPair(args []string, a, b string) int {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == a && args[i+1] == b {
+			return i
+		}
+	}
+	return -1
+}
+
+func indexTriple(args []string, a, b, c string) int {
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == a && args[i+1] == b && args[i+2] == c {
+			return i
+		}
+	}
+	return -1
 }

@@ -115,7 +115,12 @@ func TestSciontoolNeverInheritsAWithheldCredential(t *testing.T) {
 // and lets the parent judge, so a failure shows the leaked value.
 func credentialChild() {
 	childenv.Withhold(credTestVar)
-	gate := permissions.New(permissions.Options{Mode: permissions.ModeYolo})
+	// Pin driver=policy so bwrap's PID namespace does not isolate /proc before
+	// the pre-Protect control check runs.
+	gate := permissions.New(permissions.Options{
+		Mode:    permissions.ModeYolo,
+		Sandbox: config.SandboxConfig{Driver: config.SandboxDriverPolicy},
+	})
 	// Control, before Protect: the same /proc read must succeed here, or
 	// the post-Protect absence proves nothing — on a host where /proc is
 	// unreadable for some other reason (hidepid, a sandboxed kernel) the

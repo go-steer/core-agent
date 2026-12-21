@@ -569,14 +569,48 @@ func newGoogleOAuthHTTPTransport(resolve googleOAuthResolver, allowEnvProxy bool
 	if !allowEnvProxy {
 		// Ignore ambient HTTP_PROXY/HTTPS_PROXY on ADC-backed google_oauth
 		// transports so a proxy cannot bypass the dial-time SSRF guard (#429,
-		// #1748). Injected-auth sandboxes keep ProxyFromEnvironment so the
-		// egress gateway can intercept outbound requests.
+		// #1748).
 		tr.Proxy = nil
 		tr.DialContext = guard.dialContext
-	} else if os.Getenv("HTTPS_PROXY") == "" && os.Getenv("https_proxy") == "" {
+		return tr
+	}
+	// Injected-auth sandboxes keep ProxyFromEnvironment so the egress
+	// gateway can intercept outbound requests, while still guarding every
+	// direct dial (including NO_PROXY matches) through guard.dialContext.
+	proxyAddr := configuredHTTPSProxyAddr()
+	if proxyAddr == "" {
 		tr.DialContext = guard.dialContext
+	} else {
+		plainDialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if strings.EqualFold(addr, proxyAddr) {
+				return plainDialer.DialContext(ctx, network, addr)
+			}
+			return guard.dialContext(ctx, network, addr)
+		}
 	}
 	return tr
+}
+
+func configuredHTTPSProxyAddr() string {
+	raw := strings.TrimSpace(os.Getenv("HTTPS_PROXY"))
+	if raw == "" {
+		raw = strings.TrimSpace(os.Getenv("https_proxy"))
+	}
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(u.Host); err == nil {
+		return u.Host
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return net.JoinHostPort(u.Host, "443")
+	}
+	return net.JoinHostPort(u.Host, "80")
 }
 
 func validateGoogleOAuthURL(rawURL string) error {

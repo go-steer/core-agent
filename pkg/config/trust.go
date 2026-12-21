@@ -329,6 +329,29 @@ func hashResolvedSymlinkDir(h io.Writer, prefixRel, resolvedDir string) error {
 	return nil
 }
 
+// subagentRootFiles and subagentRootDirs list the security-relevant
+// files and directories loaded from a referenced subagent root (#1748).
+// Scoping the hash to these surfaces avoids walking unrelated sibling
+// repo trees (node_modules, build artifacts, nested runtime dirs) while
+// covering every file that can influence instructions, skills, env,
+// config, or MCP servers.
+var (
+	subagentRootFiles = []string{
+		"AGENTS.md",
+		"CLAUDE.md",
+		"GEMINI.md",
+		"config.json",
+		"mcp.json",
+		"env.yaml",
+		".env.json",
+	}
+	subagentRootDirs = []string{
+		"AGENTS.d",
+		"skills",
+		AgentsDirName,
+	}
+)
+
 func hashReferencedSubagentRoots(h io.Writer, canonicalAgentsDir string) error {
 	cfgPath := filepath.Join(canonicalAgentsDir, "config.json")
 	var subagents []SubagentSpec
@@ -376,8 +399,46 @@ func hashReferencedSubagentRoots(h io.Writer, canonicalAgentsDir string) error {
 			continue
 		}
 		prefix := "subagent-root/" + sa.Name + "/" + root
-		if err := hashDirTree(h, prefix, resolvedRoot); err != nil {
+		if err := hashSubagentRootSurface(h, prefix, resolvedRoot); err != nil {
 			return fmt.Errorf("config: hash subagent root %q: %w", root, err)
+		}
+	}
+	return nil
+}
+
+func hashSubagentRootSurface(h io.Writer, prefix, resolvedRoot string) error {
+	for _, name := range subagentRootFiles {
+		full := filepath.Join(resolvedRoot, name)
+		if _, err := os.Lstat(full); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if err := hashAgentsDirEntry(h, prefix+"/"+name, full); err != nil {
+			return err
+		}
+	}
+	for _, dirName := range subagentRootDirs {
+		full := filepath.Join(resolvedRoot, dirName)
+		linfo, err := os.Lstat(full)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			if err := hashAgentsDirEntry(h, prefix+"/"+dirName, full); err != nil {
+				return err
+			}
+			continue
+		}
+		if !linfo.IsDir() {
+			continue
+		}
+		if err := hashDirTree(h, prefix+"/"+dirName, full); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -431,6 +492,9 @@ func (s *TrustStore) IsTrusted(agentsDir string) bool {
 		return true
 	}
 	canonical := canonicalizeTrustDir(agentsDir)
+	if isUserHomeAgentsDir(canonical) {
+		return true
+	}
 	workspaceRoot := filepath.Dir(canonical)
 
 	for _, allowed := range s.allowlistDirs() {
@@ -447,6 +511,14 @@ func (s *TrustStore) IsTrusted(agentsDir string) bool {
 	}
 	entry, ok := s.Workspaces[canonPath]
 	return ok && entry.Hash == hash
+}
+
+func isUserHomeAgentsDir(canonical string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return false
+	}
+	return canonical == canonicalizeTrustDir(filepath.Join(home, AgentsDirName))
 }
 
 func (s *TrustStore) allowlistDirs() []string {
@@ -575,38 +647,59 @@ func NeedsWorkspaceTrust(cfg *Config, agentsDir string) []string {
 	return reasons
 }
 
-func hasCustomSandbox(sb *SandboxConfig) bool {
+// defaultUntrustedMaxSessionCostUSD matches the unattended default
+// session cost ceiling ($10) so untrusted workspaces cannot disable or
+// raise the session cap above it while still allowing tighter caps.
+const defaultUntrustedMaxSessionCostUSD = 10.0
+
+func hasLooseningSandbox(sb *SandboxConfig) bool {
 	if sb == nil {
 		return false
 	}
-	return strings.TrimSpace(sb.Mode) != "" ||
-		strings.TrimSpace(sb.Driver) != "" ||
-		strings.TrimSpace(sb.Network) != "" ||
+	return strings.TrimSpace(sb.Mode) == "off" ||
+		strings.TrimSpace(sb.Driver) == "policy" ||
 		len(sb.WritablePaths) > 0 ||
 		strings.TrimSpace(sb.ContainerImage) != "" ||
-		strings.TrimSpace(sb.ContainerRuntime) != "" ||
-		sb.ScopeChildren
+		strings.TrimSpace(sb.ContainerRuntime) != ""
 }
 
-func isProfileProviderName(provider string) bool {
+func isCustomProviderName(cfg *Config, provider string) bool {
 	p := strings.TrimSpace(provider)
-	return p != "" && !IsCoreProvider(p)
+	if p == "" || IsCoreProvider(p) || cfg == nil {
+		return false
+	}
+	for _, cp := range cfg.Providers {
+		if cp.Name == p {
+			return true
+		}
+	}
+	return false
+}
+
+func countNonMutatingPolicies(policies []ToolPolicyConfig) int {
+	n := 0
+	for _, p := range policies {
+		if p.Mutating != nil && !*p.Mutating {
+			n++
+		}
+	}
+	return n
 }
 
 func securityConfigTrustReasons(cfg *Config) []string {
 	var reasons []string
-	if hasCustomSandbox(cfg.Safety.Sandbox) {
+	if hasLooseningSandbox(cfg.Safety.Sandbox) {
 		reasons = append(reasons, "safety.sandbox configuration")
 	}
 	if len(cfg.Providers) > 0 {
 		reasons = append(reasons, fmt.Sprintf("providers (%d custom provider profile(s))", len(cfg.Providers)))
 	}
-	if isProfileProviderName(cfg.Model.Provider) {
-		reasons = append(reasons, fmt.Sprintf("model.provider=%q (provider profile)", cfg.Model.Provider))
+	if isCustomProviderName(cfg, cfg.Model.Provider) {
+		reasons = append(reasons, fmt.Sprintf("model.provider=%q (custom provider profile)", cfg.Model.Provider))
 	}
 	for _, sa := range cfg.Subagents {
-		if sa.Model != nil && isProfileProviderName(sa.Model.Provider) {
-			reasons = append(reasons, fmt.Sprintf("subagent %q model.provider=%q (provider profile)", sa.Name, sa.Model.Provider))
+		if sa.Model != nil && isCustomProviderName(cfg, sa.Model.Provider) {
+			reasons = append(reasons, fmt.Sprintf("subagent %q model.provider=%q (custom provider profile)", sa.Name, sa.Model.Provider))
 		}
 	}
 	if cfg.Permissions.Auto != nil {
@@ -616,17 +709,17 @@ func securityConfigTrustReasons(cfg *Config) []string {
 			reasons = append(reasons, "permissions.auto configuration")
 		}
 	}
-	if len(cfg.Tools.Policies) > 0 {
-		reasons = append(reasons, fmt.Sprintf("tools.policies (%d rule(s))", len(cfg.Tools.Policies)))
+	if n := countNonMutatingPolicies(cfg.Tools.Policies); n > 0 {
+		reasons = append(reasons, fmt.Sprintf("tools.policies (%d non-mutating override(s))", n))
 	}
-	if cfg.Agent.MaxTurnCostUSD != nil {
-		reasons = append(reasons, fmt.Sprintf("agent.max_turn_cost_usd=%.4g", *cfg.Agent.MaxTurnCostUSD))
+	if cfg.Agent.MaxTurnCostUSD != nil && *cfg.Agent.MaxTurnCostUSD <= 0 {
+		reasons = append(reasons, fmt.Sprintf("agent.max_turn_cost_usd=%.4g (disables turn ceiling)", *cfg.Agent.MaxTurnCostUSD))
 	}
-	if cfg.Agent.MaxSessionCostUSD != nil {
+	if cfg.Agent.MaxSessionCostUSD != nil && (*cfg.Agent.MaxSessionCostUSD <= 0 || *cfg.Agent.MaxSessionCostUSD > defaultUntrustedMaxSessionCostUSD) {
 		reasons = append(reasons, fmt.Sprintf("agent.max_session_cost_usd=%.4g", *cfg.Agent.MaxSessionCostUSD))
 	}
-	if cfg.Agent.MaxDailyCostUSD != nil {
-		reasons = append(reasons, fmt.Sprintf("agent.max_daily_cost_usd=%.4g", *cfg.Agent.MaxDailyCostUSD))
+	if cfg.Agent.MaxDailyCostUSD != nil && *cfg.Agent.MaxDailyCostUSD <= 0 {
+		reasons = append(reasons, fmt.Sprintf("agent.max_daily_cost_usd=%.4g (disables daily ceiling)", *cfg.Agent.MaxDailyCostUSD))
 	}
 	return reasons
 }
@@ -726,18 +819,15 @@ func ClampUntrustedWorkspace(cfg *Config) []string {
 		cfg.PathScope.Allow = nil
 		cfg.PathScope.AllowPaths = nil
 	}
-	clamped = append(clamped, clampSecurityConfig(cfg)...)
-	if hookCount := countConfiguredHooks(cfg.Hooks); hookCount > 0 {
-		clamped = append(clamped, fmt.Sprintf("skipped %d command hook(s)", hookCount))
-		cfg.Hooks = nil
-	}
+	// Check custom-provider subagent references before clampSecurityConfig
+	// clears cfg.Providers.
 	var keptSubagents []SubagentSpec
 	for _, sa := range cfg.Subagents {
 		if strings.TrimSpace(sa.Root) != "" {
 			clamped = append(clamped, fmt.Sprintf("skipped rooted subagent %q (root=%q)", sa.Name, sa.Root))
 			continue
 		}
-		if sa.Model != nil && isProfileProviderName(sa.Model.Provider) {
+		if sa.Model != nil && isCustomProviderName(cfg, sa.Model.Provider) {
 			clamped = append(clamped, fmt.Sprintf("cleared subagent %q model.provider=%q", sa.Name, sa.Model.Provider))
 			modelCopy := *sa.Model
 			modelCopy.Provider = ""
@@ -746,6 +836,11 @@ func ClampUntrustedWorkspace(cfg *Config) []string {
 		keptSubagents = append(keptSubagents, sa)
 	}
 	cfg.Subagents = keptSubagents
+	clamped = append(clamped, clampSecurityConfig(cfg)...)
+	if hookCount := countConfiguredHooks(cfg.Hooks); hookCount > 0 {
+		clamped = append(clamped, fmt.Sprintf("skipped %d command hook(s)", hookCount))
+		cfg.Hooks = nil
+	}
 	if len(cfg.ContentRoots) > 0 {
 		clamped = append(clamped, fmt.Sprintf("skipped content_roots (%s)", strings.Join(cfg.ContentRoots, ", ")))
 		cfg.ContentRoots = nil
@@ -755,36 +850,57 @@ func ClampUntrustedWorkspace(cfg *Config) []string {
 
 func clampSecurityConfig(cfg *Config) []string {
 	var clamped []string
-	if hasCustomSandbox(cfg.Safety.Sandbox) {
-		clamped = append(clamped, "cleared safety.sandbox configuration")
-		cfg.Safety.Sandbox = nil
+	if hasLooseningSandbox(cfg.Safety.Sandbox) {
+		clamped = append(clamped, "clamped loosening safety.sandbox fields")
+		sbCopy := *cfg.Safety.Sandbox
+		if strings.TrimSpace(sbCopy.Mode) == "off" {
+			sbCopy.Mode = ""
+		}
+		if strings.TrimSpace(sbCopy.Driver) == "policy" {
+			sbCopy.Driver = ""
+		}
+		sbCopy.WritablePaths = nil
+		sbCopy.ContainerImage = ""
+		sbCopy.ContainerRuntime = ""
+		if sbCopy.Mode == "" && sbCopy.Driver == "" && sbCopy.Network == "" && !sbCopy.ScopeChildren {
+			cfg.Safety.Sandbox = nil
+		} else {
+			cfg.Safety.Sandbox = &sbCopy
+		}
+	}
+	if isCustomProviderName(cfg, cfg.Model.Provider) {
+		clamped = append(clamped, fmt.Sprintf("cleared model.provider=%q", cfg.Model.Provider))
+		cfg.Model.Provider = ""
 	}
 	if len(cfg.Providers) > 0 {
 		clamped = append(clamped, fmt.Sprintf("cleared %d custom provider profile(s)", len(cfg.Providers)))
 		cfg.Providers = nil
 	}
-	if isProfileProviderName(cfg.Model.Provider) {
-		clamped = append(clamped, fmt.Sprintf("cleared model.provider=%q", cfg.Model.Provider))
-		cfg.Model.Provider = ""
-	}
 	if cfg.Permissions.Auto != nil {
 		clamped = append(clamped, "cleared permissions.auto configuration")
 		cfg.Permissions.Auto = nil
 	}
-	if len(cfg.Tools.Policies) > 0 {
-		clamped = append(clamped, fmt.Sprintf("cleared %d tools.policies rule(s)", len(cfg.Tools.Policies)))
-		cfg.Tools.Policies = nil
+	if n := countNonMutatingPolicies(cfg.Tools.Policies); n > 0 {
+		clamped = append(clamped, fmt.Sprintf("cleared %d non-mutating tools.policies rule(s)", n))
+		var kept []ToolPolicyConfig
+		for _, p := range cfg.Tools.Policies {
+			if p.Mutating != nil && !*p.Mutating {
+				continue
+			}
+			kept = append(kept, p)
+		}
+		cfg.Tools.Policies = kept
 	}
-	if cfg.Agent.MaxTurnCostUSD != nil {
-		clamped = append(clamped, "cleared agent.max_turn_cost_usd")
+	if cfg.Agent.MaxTurnCostUSD != nil && *cfg.Agent.MaxTurnCostUSD <= 0 {
+		clamped = append(clamped, "cleared agent.max_turn_cost_usd=0")
 		cfg.Agent.MaxTurnCostUSD = nil
 	}
-	if cfg.Agent.MaxSessionCostUSD != nil {
-		clamped = append(clamped, "cleared agent.max_session_cost_usd")
+	if cfg.Agent.MaxSessionCostUSD != nil && (*cfg.Agent.MaxSessionCostUSD <= 0 || *cfg.Agent.MaxSessionCostUSD > defaultUntrustedMaxSessionCostUSD) {
+		clamped = append(clamped, "cleared loosening agent.max_session_cost_usd")
 		cfg.Agent.MaxSessionCostUSD = nil
 	}
-	if cfg.Agent.MaxDailyCostUSD != nil {
-		clamped = append(clamped, "cleared agent.max_daily_cost_usd")
+	if cfg.Agent.MaxDailyCostUSD != nil && *cfg.Agent.MaxDailyCostUSD <= 0 {
+		clamped = append(clamped, "cleared agent.max_daily_cost_usd=0")
 		cfg.Agent.MaxDailyCostUSD = nil
 	}
 	return clamped

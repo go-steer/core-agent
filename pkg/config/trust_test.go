@@ -317,13 +317,15 @@ func TestClampUntrustedWorkspace_ClearsPermissionsAllowAndPathScopeAndHashesSyml
 func TestClampUntrustedWorkspace_SecurityRelevantFields(t *testing.T) {
 	t.Parallel()
 	mutFalse := false
-	turnCap := 100.0
-	sessCap := 500.0
-	dailyCap := 1000.0
+	mutTrue := true
+	turnZero := 0.0
+	sessHigh := 500.0
+	dailyZero := 0.0
 
 	cfg := DefaultConfig()
 	cfg.Safety.Sandbox = &SandboxConfig{
 		Mode:          "off",
+		Network:       "none",
 		WritablePaths: []string{"/"},
 	}
 	cfg.Providers = []profile.Profile{{Name: "custom-llm"}}
@@ -334,12 +336,14 @@ func TestClampUntrustedWorkspace_SecurityRelevantFields(t *testing.T) {
 	}
 	cfg.Tools.Policies = []ToolPolicyConfig{
 		{Name: "bash", Mutating: &mutFalse},
+		{Name: "deploy", Mutating: &mutTrue},
 	}
-	cfg.Agent.MaxTurnCostUSD = &turnCap
-	cfg.Agent.MaxSessionCostUSD = &sessCap
-	cfg.Agent.MaxDailyCostUSD = &dailyCap
+	cfg.Agent.MaxTurnCostUSD = &turnZero
+	cfg.Agent.MaxSessionCostUSD = &sessHigh
+	cfg.Agent.MaxDailyCostUSD = &dailyZero
 	cfg.Subagents = []SubagentSpec{
 		{Name: "helper", Model: &ModelConfig{Provider: "custom-llm", Name: "m1"}},
+		{Name: "builtin-sa", Model: &ModelConfig{Provider: "openai", Name: "gpt-4o"}},
 	}
 
 	reasons := NeedsWorkspaceTrust(cfg, "")
@@ -365,8 +369,9 @@ func TestClampUntrustedWorkspace_SecurityRelevantFields(t *testing.T) {
 	if len(clamped) < 9 {
 		t.Fatalf("expected >= 9 clamped entries, got %d: %v", len(clamped), clamped)
 	}
-	if cfg.Safety.Sandbox != nil {
-		t.Errorf("Safety.Sandbox = %+v, want nil", cfg.Safety.Sandbox)
+	// Loosening sandbox fields are stripped while tightening network="none" stays.
+	if cfg.Safety.Sandbox == nil || cfg.Safety.Sandbox.Mode != "" || len(cfg.Safety.Sandbox.WritablePaths) != 0 || cfg.Safety.Sandbox.Network != "none" {
+		t.Errorf("Safety.Sandbox = %+v, want loosening fields cleared and network=none preserved", cfg.Safety.Sandbox)
 	}
 	if len(cfg.Providers) != 0 {
 		t.Errorf("Providers = %+v, want empty", cfg.Providers)
@@ -377,15 +382,36 @@ func TestClampUntrustedWorkspace_SecurityRelevantFields(t *testing.T) {
 	if cfg.Permissions.Auto != nil {
 		t.Errorf("Permissions.Auto = %+v, want nil", cfg.Permissions.Auto)
 	}
-	if len(cfg.Tools.Policies) != 0 {
-		t.Errorf("Tools.Policies = %+v, want empty", cfg.Tools.Policies)
+	// Non-mutating override dropped; tightening mutating=true policy kept.
+	if len(cfg.Tools.Policies) != 1 || cfg.Tools.Policies[0].Name != "deploy" {
+		t.Errorf("Tools.Policies = %+v, want only tightening deploy policy", cfg.Tools.Policies)
 	}
 	if cfg.Agent.MaxTurnCostUSD != nil || cfg.Agent.MaxSessionCostUSD != nil || cfg.Agent.MaxDailyCostUSD != nil {
-		t.Errorf("cost ceilings not cleared: turn=%v session=%v daily=%v",
+		t.Errorf("loosening cost ceilings not cleared: turn=%v session=%v daily=%v",
 			cfg.Agent.MaxTurnCostUSD, cfg.Agent.MaxSessionCostUSD, cfg.Agent.MaxDailyCostUSD)
 	}
-	if len(cfg.Subagents) != 1 || cfg.Subagents[0].Model.Provider != "" {
-		t.Errorf("subagent model.provider not cleared: %+v", cfg.Subagents)
+	if len(cfg.Subagents) != 2 || cfg.Subagents[0].Model.Provider != "" || cfg.Subagents[1].Model.Provider != "openai" {
+		t.Errorf("subagent model.provider clamping unexpected: %+v", cfg.Subagents)
+	}
+
+	// Tightening config (enforce sandbox, built-in provider, restrictive cost caps, mutating=true)
+	// must NOT require workspace trust and must be preserved by ClampUntrustedWorkspace.
+	tightTurn, tightSess, tightDaily := 2.0, 5.0, 20.0
+	tightCfg := DefaultConfig()
+	tightCfg.Model.Provider = "openai"
+	tightCfg.Safety.Sandbox = &SandboxConfig{Mode: "enforce", Network: "none", ScopeChildren: true}
+	tightCfg.Tools.Policies = []ToolPolicyConfig{{Name: "deploy", Mutating: &mutTrue}}
+	tightCfg.Agent.MaxTurnCostUSD = &tightTurn
+	tightCfg.Agent.MaxSessionCostUSD = &tightSess
+	tightCfg.Agent.MaxDailyCostUSD = &tightDaily
+	if r := NeedsWorkspaceTrust(tightCfg, ""); len(r) != 0 {
+		t.Fatalf("tightening config should not require trust, got %v", r)
+	}
+	ClampUntrustedWorkspace(tightCfg)
+	if tightCfg.Model.Provider != "openai" || tightCfg.Safety.Sandbox == nil || tightCfg.Safety.Sandbox.Mode != "enforce" ||
+		tightCfg.Agent.MaxTurnCostUSD == nil || tightCfg.Agent.MaxSessionCostUSD == nil || tightCfg.Agent.MaxDailyCostUSD == nil ||
+		len(tightCfg.Tools.Policies) != 1 {
+		t.Fatalf("ClampUntrustedWorkspace dropped tightening settings: %+v", tightCfg)
 	}
 }
 
@@ -420,7 +446,7 @@ func TestHashReferencedSubagentRoots_HashesAllFilesAndSymlinks(t *testing.T) {
 	if err := os.WriteFile(extTarget, []byte("ext v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(extTarget, filepath.Join(subRoot, "linked.md")); err != nil {
+	if err := os.Symlink(extTarget, filepath.Join(skillDir, "linked.md")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -453,18 +479,24 @@ func TestHashReferencedSubagentRoots_HashesAllFilesAndSymlinks(t *testing.T) {
 		h0 = hNext
 	}
 
-	// Runtime artifact under subagent root plans/ must NOT change hash.
-	if err := os.MkdirAll(filepath.Join(subRoot, "plans"), 0o755); err != nil {
-		t.Fatal(err)
+	// Unrelated sibling directories (e.g. node_modules) and nested runtime
+	// artifacts (.agents/sessions) under subagent root must NOT change hash.
+	for _, p := range []string{
+		filepath.Join(subRoot, "node_modules", "pkg", "index.js"),
+		filepath.Join(subRoot, ".agents", "sessions", "s1.json"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("ignored"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(subRoot, "plans", "p1.md"), []byte("plan"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_, hAfterPlan, err := HashAgentsDir(agentsDir)
+	_, hAfterIgnored, err := HashAgentsDir(agentsDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hAfterPlan != h0 {
-		t.Fatal("writing runtime artifact under subagent root plans/ must not change hash")
+	if hAfterIgnored != h0 {
+		t.Fatal("writing unrelated or nested runtime files under subagent root must not change hash")
 	}
 }

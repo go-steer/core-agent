@@ -120,11 +120,11 @@ func (g *Gate) bashReadOnlyPathsAllowed(ctx context.Context, command string) boo
 	return true
 }
 
-// hasUnsafeReadPathToken fails closed on unquoted shell glob/brace
-// metacharacters (*, ?, [, {, }) that bash expands after the gate runs, and on
-// ~user tilde forms that expandUser does not resolve.
+// hasUnsafeReadPathToken fails closed on unquoted shell glob/brace/escape
+// metacharacters (*, ?, [, {, }, \) that bash expands or unescapes after the
+// gate runs, and on ~user tilde forms that expandUser does not resolve.
 func hasUnsafeReadPathToken(raw string, unquoted bool) bool {
-	if unquoted && strings.ContainsAny(raw, "*?[{}") {
+	if unquoted && strings.ContainsAny(raw, `*?[{\}`) {
 		return true
 	}
 	if strings.HasPrefix(raw, "~") && raw != "~" && !strings.HasPrefix(raw, "~/") {
@@ -148,10 +148,20 @@ func (g *Gate) dirContainsProtectedCredentialFile(target string) bool {
 	// Do not block ordinary workspace-root commands (`ls -la`, `find .`) when
 	// a project happens to place a custom --session-db-path inside the workspace;
 	// direct reads of the file itself remain refused by credentialFileDenial.
-	// Never exempt $HOME or "/" even if configured as a project root, because
-	// recursive reads from $HOME reach ~/.core-agent/sessions.db* directly.
-	home, _ := os.UserHomeDir()
-	isHomeOrRoot := resolved == "/" || (home != "" && resolved == filepath.Clean(home))
+	// Never exempt $HOME (lexical or symlink-resolved) or "/" even if configured
+	// as a project root, because recursive reads from $HOME reach
+	// ~/.core-agent/sessions.db* directly.
+	isHomeOrRoot := resolved == "/"
+	if !isHomeOrRoot {
+		if home, _ := os.UserHomeDir(); home != "" {
+			for _, hc := range candidatePaths(home) {
+				if resolved == hc {
+					isHomeOrRoot = true
+					break
+				}
+			}
+		}
+	}
 	if g.scope != nil && !isHomeOrRoot {
 		for _, rw := range g.scope.rwRoots {
 			if resolved == rw {
@@ -242,20 +252,15 @@ func extractBashReadCandidates(command string) ([]bashReadCandidate, bool) {
 				if eq := strings.IndexByte(val, '='); eq >= 0 && eq+1 < len(val) {
 					cands = append(cands, bashReadCandidate{val: val[eq+1:], unquoted: unquoted})
 				} else if !strings.HasPrefix(val, "--") && len(val) > 2 {
-					// Short flag cluster with possible attached path/glob
-					// (e.g. -f~/.aws/credentials, -bf/etc/shadow, -bf../secret):
-					// check val[2:] AND every suffix starting at '/', '~', or "..".
-					tail := val[2:]
-					if strings.ContainsAny(tail, "/~*?[{}") || strings.Contains(tail, "..") {
-						cands = append(cands, bashReadCandidate{val: tail, unquoted: unquoted})
-						for _, idx := range []int{
-							strings.IndexByte(tail, '/'),
-							strings.IndexByte(tail, '~'),
-							strings.Index(tail, ".."),
-						} {
-							if idx > 0 {
-								cands = append(cands, bashReadCandidate{val: tail[idx:], unquoted: unquoted})
-							}
+					// Short flag cluster with possible attached path/filename/glob
+					// (e.g. -fcred-link, -ifcred-link, -bf/etc/shadow, -bf../secret):
+					// check every suffix starting after a leading flag letter so
+					// neither bare filenames nor clustered flags can smuggle a
+					// symlink, credential file, or out-of-scope path.
+					for i := 2; i < len(val); i++ {
+						cands = append(cands, bashReadCandidate{val: val[i:], unquoted: unquoted})
+						if val[i] == '/' || val[i] == '~' || val[i] == '.' {
+							break
 						}
 					}
 				}

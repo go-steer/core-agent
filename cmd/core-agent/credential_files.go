@@ -108,20 +108,29 @@ func withholdCredentialFiles(cfg *config.Config, tokenFile string) {
 // a flag-only path never reaches the config FromConfig read. The set is
 // shared by reference, so the sessions derived before this call are
 // covered too, and no tool has run yet.
-func guardCredentialFiles(gate *permissions.Gate, tokenFile string, bashRegistered bool, stderr io.Writer) {
-	guardCredentialFilesWith(gate, tokenFile, bashRegistered, stderr, hostCredentialProbes)
+func guardCredentialFiles(gate *permissions.Gate, tokenFile string, bashRegistered bool, stderr io.Writer, stateFiles ...string) {
+	guardCredentialFilesWith(gate, tokenFile, bashRegistered, stderr, hostCredentialProbes, stateFiles...)
 }
 
-func guardCredentialFilesWith(gate *permissions.Gate, tokenFile string, bashRegistered bool, stderr io.Writer, p credentialProbes) {
+func guardCredentialFilesWith(gate *permissions.Gate, tokenFile string, bashRegistered bool, stderr io.Writer, p credentialProbes, stateFiles ...string) {
 	gate.ProtectCredentialFiles(tokenFile)
-	// Exclude local runtime state files (sessions.db* and trusted_workspaces.json)
-	// from caller-credential exposure warnings and PR_SET_DUMPABLE=0: they remain
-	// refused on the gate, but SQLite must stay readable by the daemon's user.
+	excluded := make(map[string]struct{}, len(stateFiles))
+	for _, sf := range stateFiles {
+		if abs, err := filepath.Abs(sf); err == nil {
+			excluded[filepath.Clean(abs)] = struct{}{}
+		}
+		excluded[filepath.Clean(sf)] = struct{}{}
+	}
+	// Exclude local runtime state files (sessions.db*, custom --session-db-path,
+	// trusted_workspaces.json, and CORE_AGENT_TRUST_FILE) from caller-credential
+	// exposure warnings and PR_SET_DUMPABLE=0: they remain refused on the gate,
+	// but SQLite must stay readable by the daemon's user.
 	var files []string
 	for _, f := range gate.CredentialFiles() {
-		if !isLocalRuntimeStateFile(f) {
-			files = append(files, f)
+		if _, skip := excluded[filepath.Clean(f)]; skip || isLocalRuntimeStateFile(f) {
+			continue
 		}
+		files = append(files, f)
 	}
 	if len(files) > 0 {
 		fmt.Fprintf(stderr, "core-agent: agent tools may not read or write %s (credential files)\n", strings.Join(files, ", "))
@@ -187,6 +196,14 @@ func credentialFileExposure(path string, readable, bash, inScope bool) string {
 }
 
 func isLocalRuntimeStateFile(path string) bool {
+	if envTrust := strings.TrimSpace(os.Getenv("CORE_AGENT_TRUST_FILE")); envTrust != "" {
+		if abs, err := filepath.Abs(envTrust); err == nil && filepath.Clean(path) == filepath.Clean(abs) {
+			return true
+		}
+		if filepath.Clean(path) == filepath.Clean(envTrust) {
+			return true
+		}
+	}
 	base := strings.ToLower(filepath.Base(path))
 	return base == "sessions.db" ||
 		strings.HasPrefix(base, "sessions.db-") ||

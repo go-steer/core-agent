@@ -907,7 +907,11 @@ func stepLoadSkillsAndStartupSummary(s *runState) int {
 		}
 	}
 	s.builtinSelection = b
-	guardCredentialFiles(s.template, s.opts.attach.TokenFile, tools.BashRegistered(b), os.Stderr)
+	var stateFiles []string
+	if dbPath, err := resolveSessionDBPath(s.opts.session.sessionDBPath); err == nil {
+		stateFiles = config.ProtectedStateFiles(s.coreHome, dbPath)
+	}
+	guardCredentialFiles(s.template, s.opts.attach.TokenFile, tools.BashRegistered(b), os.Stderr, stateFiles...)
 
 	loadedSkills, skillsErr := skills.LoadAll(s.ctx, s.agentsDir, s.coreHome, s.gate,
 		skills.WithHomeAgentsSkillsDir(s.homeAgDir),

@@ -164,6 +164,12 @@ func TestAC3_BundleReadOnlyPathAwareBash(t *testing.T) {
 		"grep -if/etc/shadow ./README.md",
 		"file -bf~/.aws/credentials",
 		"file -bf../secret",
+		// Surveyor incremental findings: backslash-escaped paths & bare short-flag filenames:
+		`cat ~/.core-agent/sessions\.db`,
+		`cat ~/.core-agent/trusted_workspaces\.json`,
+		"grep -fcred-link ./README.md",
+		"grep -ifcred-link ./README.md",
+		"file -mcred-link ./README.md",
 	}
 	for _, cmd := range mustEscalate {
 		err := g.CheckBash(ctx, cmd)

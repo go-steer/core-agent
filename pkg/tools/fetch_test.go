@@ -866,12 +866,14 @@ func TestFetchURL_PublicSuffixWildcardAndEmptyPatternRejected(t *testing.T) {
 	}
 
 	// Verify deny lists still block public-suffix and single-label wildcards
-	// (deny must never fail open), while an empty deny pattern does not match all.
-	denyMatcher := newURLMatcher([]string{"*"}, []string{"", "*.github.io", "*.local", "*.co.uk"})
+	// (deny must never fail open), and non-empty empty-host deny entries such
+	// as port-only ":6379" or scheme-only "https://" fail closed.
+	denyMatcher := newURLMatcher([]string{"*"}, []string{"", "*.github.io", "*.local", "*.co.uk", ":6379"})
 	for _, rawURL := range []string{
 		"https://victim.github.io/",
 		"https://host.local/",
 		"https://example.co.uk/",
+		"https://internal-redis.example:6379/",
 	} {
 		u, err := url.Parse(rawURL)
 		if err != nil {
@@ -883,6 +885,16 @@ func TestFetchURL_PublicSuffixWildcardAndEmptyPatternRejected(t *testing.T) {
 	}
 	allowedU, _ := url.Parse("https://api.example.com/")
 	if err := denyMatcher.check(allowedU); err != nil {
-		t.Errorf("empty deny pattern should not block unrelated host, got: %v", err)
+		t.Errorf("unrelated host/port should remain allowed, got: %v", err)
+	}
+	// Scheme-only deny ("https://") fails closed; same pattern on allow still rejects.
+	schemeDeny := newURLMatcher([]string{"*"}, []string{"https://"})
+	if err := schemeDeny.check(allowedU); err == nil || !strings.Contains(err.Error(), "deny pattern") {
+		t.Errorf("scheme-only deny should fail closed, got: %v", err)
+	}
+	portOnlyAllow := newURLMatcher([]string{":6379"}, nil)
+	redisU, _ := url.Parse("https://internal-redis.example:6379/")
+	if err := portOnlyAllow.check(redisU); err == nil {
+		t.Errorf("port-only allow pattern should not match all hosts")
 	}
 }

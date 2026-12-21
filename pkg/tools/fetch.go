@@ -415,11 +415,16 @@ type hostPattern struct {
 	host      string // "github.com", "*.example.com", or "*"
 	port      string // "" = any, "*" = any, else literal
 	allowHTTP bool   // true if pattern carried http:// prefix
+	rawEmpty  bool   // true if the raw input was empty/whitespace-only
 }
 
 func parseHostPattern(raw string) hostPattern {
 	p := hostPattern{}
 	s := strings.TrimSpace(raw)
+	if s == "" {
+		p.rawEmpty = true
+		return p
+	}
 	switch {
 	case strings.HasPrefix(s, "http://"):
 		s = strings.TrimPrefix(s, "http://")
@@ -443,6 +448,14 @@ func (p hostPattern) matches(u *url.URL) bool {
 }
 
 func (p hostPattern) matchesDeny(u *url.URL) bool {
+	if p.host == "" && !p.rawEmpty {
+		// Non-empty deny entries with an empty host — such as port-only
+		// ":6379" or scheme-only "https://" — fail closed by matching any
+		// non-empty host while still checking scheme and port.
+		wild := p
+		wild.host = "*"
+		return wild.matchesWith(u, matchDenyHost)
+	}
 	return p.matchesWith(u, matchDenyHost)
 }
 

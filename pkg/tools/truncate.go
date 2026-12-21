@@ -94,8 +94,8 @@ func trimHeadUTF8(s string, maxBytes int) string {
 	for cut > limit && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	if cut > 0 && !utf8.RuneStart(s[cut]) {
-		// Still on a continuation byte after UTFMax-1 steps: binary data.
+	if !utf8.RuneStart(s[cut]) {
+		// Still on a continuation byte after UTFMax-1 steps (or at index 0): binary data.
 		return s[:maxBytes]
 	}
 	return s[:cut]
@@ -115,6 +115,10 @@ func trimTailUTF8(s string, maxBytes int) string {
 	limit := min(len(s), start+(utf8.UTFMax-1))
 	for start < limit && !utf8.RuneStart(s[start]) {
 		start++
+	}
+	if start == len(s) && !utf8.ValidString(s[max(0, len(s)-maxBytes-utf8.UTFMax):]) {
+		// All trailing bytes were continuation bytes of non-UTF-8 binary data.
+		return s[len(s)-maxBytes:]
 	}
 	return s[start:]
 }

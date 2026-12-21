@@ -72,6 +72,14 @@ func TestTruncate_UTF8Boundary(t *testing.T) {
 	if !strings.HasPrefix(got, "€€€\n... [truncated") {
 		t.Errorf("unexpected truncated UTF-8 head: %q", got)
 	}
+	// Binary data (all continuation bytes) with maxBytes < utf8.UTFMax is not silently emptied.
+	bin := "\x80\x80\x80\x80"
+	if head := trimHeadUTF8(bin, 2); head != "\x80\x80" {
+		t.Errorf("trimHeadUTF8(binary, 2) = %x, want 8080", head)
+	}
+	if tail := trimTailUTF8(bin, 2); tail != "\x80\x80" {
+		t.Errorf("trimTailUTF8(binary, 2) = %x, want 8080", tail)
+	}
 }
 
 func TestTruncateTail_PreservesTailUTF8AndMarker(t *testing.T) {

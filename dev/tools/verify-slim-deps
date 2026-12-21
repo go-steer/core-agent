@@ -80,9 +80,12 @@ cd "$(repo_root)"
 #     encoding/base32, encoding/json/{v2,jsontext,internal{,/jsonflags,/jsonopts,/jsonwire}},
 #     internal/{gate,nettest}, net/http/internal/{http2,httpsfv}, uuid;
 #     minus go/internal/scannerhooks. Raised 577 -> 591.
+#   - golang.org/x/net/publicsuffix + stdlib net/http/cookiejar (via
+#     publicsuffix.List): imported by pkg/tools/fetch.go to reject
+#     public-suffix wildcard patterns in fetch_url (#1747). Raised 591 -> 593.
 # Raise the ceiling only in the PR that knowingly adds weight, and say
 # what came in.
-SLIM_MAX_PACKAGES="${SLIM_MAX_PACKAGES:-591}"
+SLIM_MAX_PACKAGES="${SLIM_MAX_PACKAGES:-593}"
 
 DENYLIST=(
   # Binary entrypoints and TUI/daemon internal packages.

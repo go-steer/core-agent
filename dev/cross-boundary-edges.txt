@@ -52,13 +52,14 @@ pkg-to-internal pkg/evals -> internal/modeltext # intended — pkg/evals calls i
 pkg-to-internal pkg/evals/judge -> internal/modeltext # intended — pkg/evals/judge calls internal/modeltext.Text internally to extract non-thought judge response text without exposing internal types.
 pkg-to-internal pkg/tools/peer -> internal/attachclient # intended — pkg/tools/peer (unsupported) reuses internal/attachclient internally for peer attach RPCs without duplicating the HTTP client or exposing internal types.
 
-# --- promised -> unsupported (22 edges: 14 intended, 8 debt; per dev/api-surface.txt) ---
+# --- promised -> unsupported (23 edges: 15 intended, 8 debt; per dev/api-surface.txt) ---
 promised-to-unsupported pkg/agent -> pkg/approval # intended — pkg/agent wires the durable write-gate plugin and parses confirmation payloads internally without exposing pkg/approval types in its promised API.
 promised-to-unsupported pkg/agent -> pkg/auth # debt (#1313) — pkg/agent exposes unsupported pkg/auth.Caller on six exported Inject/Queue/ResumeWith methods while pkg/auth migrates to go-steer/purser.
 promised-to-unsupported pkg/agent -> pkg/memory/memtools # intended — pkg/agent registers model-facing memory tools and checks permitted recall mounts internally without exposing pkg/memory/memtools types.
 promised-to-unsupported pkg/agent -> pkg/modeltier # intended — pkg/agent reads default compaction thresholds and model tier classification internally without exposing pkg/modeltier types.
 promised-to-unsupported pkg/agent/autonomous -> pkg/auth # debt (#1313) — pkg/agent/autonomous exposes unsupported pkg/auth.Caller on (*Handle).InjectAs while pkg/auth migrates to go-steer/purser.
 promised-to-unsupported pkg/agent/background -> pkg/approval # intended — pkg/agent/background checks approval.PluginName internally when forwarding write-gate plugins to spawned subagents without exposing pkg/approval types.
+promised-to-unsupported pkg/agent/background -> pkg/childenv # intended — pkg/agent/background uses childenv.Environ internally to strip daemon credentials from git worktree subprocesses without exposing pkg/childenv types.
 promised-to-unsupported pkg/config -> pkg/hooks # debt (#1687; follow-up issue needed) — pkg/config.Config.Hooks directly exposes unsupported pkg/hooks.Config in the promised config schema; promote hooks.Config or isolate the schema type.
 promised-to-unsupported pkg/config -> pkg/modeltier # intended — pkg/config validates tier strings internally via modeltier.Tier.Validate without exposing pkg/modeltier types in its promised API.
 promised-to-unsupported pkg/config -> pkg/taskclass # intended — pkg/config resolves task-class model defaults internally via taskclass.ModelForTier without exposing pkg/taskclass types.

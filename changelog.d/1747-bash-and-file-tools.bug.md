@@ -1,0 +1,1 @@
+- **Bash & file tools (`pkg/tools`):** Retain UTF-8-aligned tail output with truncation markers in `bash`, return partial output on `bash` timeout, and preserve existing file modes in `write_file` and `edit_file` ([#1747](https://github.com/go-steer/core-agent/issues/1747))

@@ -1181,8 +1181,8 @@ Governs which URLs the `fetch_url` built-in is allowed to reach. Same Allow/Deny
 
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `allow` | string[] | `[]` | Host patterns. `github.com` (exact), `*.googleapis.com` (subdomain wildcard), `*` (any host), `http://localhost:*` (HTTP + any-port opt-in). HTTPS by default — prefix with `http://` to allow plain HTTP for that pattern only. |
-| `deny` | string[] | `[]` | Patterns that override `allow` on overlap (same grammar). |
+| `allow` | string[] | `[]` | Host patterns. `github.com` (exact), `*.example.com` (subdomain wildcard), `*` (any host), `http://localhost:*` (HTTP + any-port opt-in). Empty patterns and `*.<suffix>` wildcards where `<suffix>` is a public suffix or single-label TLD (e.g. `*.github.io`, `*.web.app`, `*.googleapis.com`, `*.co.uk`, `*.local`, `*.internal`) are rejected on `allow` and `headers`. HTTPS by default — prefix with `http://` to allow plain HTTP for that pattern only. |
+| `deny` | string[] | `[]` | Patterns that override `allow` on overlap (same grammar; suffix wildcards including public-suffix namespaces like `*.github.io` are honored on `deny`). |
 | `max_body_bytes` | int | `65536` | Cap on the response body returned to the model. Per-call `max_bytes` argument can lower this, never raise it. |
 | `timeout_seconds` | int | `30` | HTTP timeout per call. |
 | `headers` | object | `{}` | Per-host header bundles. Map of host-pattern → header-name → value template. Values pass through `os.ExpandEnv` at request time, so rotated env vars take effect on the next fetch without a restart. Most-specific pattern wins (longer wins; exact match beats wildcard). The model **never** sets headers directly — keeps credential exfiltration off the tool-argument surface. |
@@ -1196,7 +1196,7 @@ Worked example:
   "url_scope": {
     "allow": [
       "api.github.com",
-      "*.googleapis.com",
+      "*.example.com",
       "*.svc.cluster.local",
       "http://localhost:*"
     ],
@@ -1233,7 +1233,7 @@ What's **not** in `fetch_url` (by design):
 
 CLI conveniences (no config edit needed):
 
-- `--allow-url-host="github.com,*.googleapis.com"` — appends to `url_scope.allow` for the current invocation.
+- `--allow-url-host="github.com,*.example.com"` — appends to `url_scope.allow` for the current invocation.
 - `--disable-tools=fetch_url` — turns the tool off even if an allowlist is configured.
 
 See [`fetch-url-design.md`](https://github.com/go-steer/core-agent/blob/main/docs/fetch-url-design.md) for the full decision record.

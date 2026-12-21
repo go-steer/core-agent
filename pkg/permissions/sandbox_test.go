@@ -644,7 +644,7 @@ func TestSandbox_ContainerDriverHardeningFlags(t *testing.T) {
 	})
 	sb.hostIDs = func() (int, int) { return 1001, 1002 }
 
-	args := sb.buildContainerArgs("echo hi", workspace, []string{workspace, "/tmp"})
+	args := sb.buildContainerArgs("docker", "echo hi", workspace, []string{workspace, "/tmp"})
 	for _, want := range []string{
 		"--read-only",
 		"--cap-drop=ALL",
@@ -655,8 +655,14 @@ func TestSandbox_ContainerDriverHardeningFlags(t *testing.T) {
 			t.Errorf("container args missing %s: %v", want, args)
 		}
 	}
+	if indexPair(args, "-e", "HOME=/tmp") < 0 {
+		t.Errorf("container args missing -e HOME=/tmp: %v", args)
+	}
 	if indexPair(args, "--user", "1001:1002") < 0 {
 		t.Errorf("container args missing --user 1001:1002: %v", args)
+	}
+	if slices.Contains(args, "--userns=keep-id") {
+		t.Errorf("docker args should not include --userns=keep-id: %v", args)
 	}
 	if indexPair(args, "--pids-limit", defaultContainerPidsLimit) < 0 {
 		t.Errorf("container args missing --pids-limit %s: %v", defaultContainerPidsLimit, args)
@@ -665,11 +671,68 @@ func TestSandbox_ContainerDriverHardeningFlags(t *testing.T) {
 		t.Errorf("container args missing --memory %s: %v", defaultContainerMemory, args)
 	}
 
-	// When host UID is 0 (root), container must fall back to non-root nobody (65534:65534).
+	// Rootless podman (non-zero host UID) passes --userns=keep-id so bind-mounted workspace stays writable.
+	podmanArgs := sb.buildContainerArgs("podman", "echo hi", workspace, []string{workspace})
+	if !slices.Contains(podmanArgs, "--userns=keep-id") {
+		t.Errorf("rootless podman args missing --userns=keep-id: %v", podmanArgs)
+	}
+
+	// When host UID is 0 (root), container must fall back to non-root nobody (65534:65534) without --userns=keep-id.
 	sb.hostIDs = func() (int, int) { return 0, 0 }
-	rootArgs := sb.buildContainerArgs("echo hi", workspace, []string{workspace})
+	rootArgs := sb.buildContainerArgs("podman", "echo hi", workspace, []string{workspace})
 	if indexPair(rootArgs, "--user", fallbackContainerUser) < 0 {
 		t.Errorf("container args for root host missing --user %s: %v", fallbackContainerUser, rootArgs)
+	}
+	if slices.Contains(rootArgs, "--userns=keep-id") {
+		t.Errorf("root podman args must not include --userns=keep-id: %v", rootArgs)
+	}
+}
+
+func TestSandbox_ScopeChildrenSkipsBwrapOnABI2To5(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	workspace := t.TempDir()
+	scope, err := NewPathScope(workspace, "", nil)
+	if err != nil {
+		t.Fatalf("NewPathScope: %v", err)
+	}
+
+	// auto+auto with scope_children on Landlock ABI 4 skips bwrap and falls back cleanly to /bin/sh -c.
+	gAuto := New(Options{
+		Mode:    ModeYolo,
+		Scope:   scope,
+		Sandbox: config.SandboxConfig{Mode: config.SandboxModeAuto, Driver: config.SandboxDriverAuto, ScopeChildren: true},
+	})
+	gAuto.sandbox.goos = "linux"
+	gAuto.sandbox.lookPath = func(string) (string, error) { return "/usr/bin/bwrap", nil }
+	gAuto.sandbox.probeBwrap = func(string, bool) bool { return true }
+	gAuto.sandbox.landlockABI = func() (int, error) { return 4, nil }
+
+	bin, args, err := gAuto.WrapBashCommand(ctx, "echo ok", workspace)
+	if err != nil || bin != "/bin/sh" || !slices.Equal(args, []string{"-c", "echo ok"}) {
+		t.Fatalf("ABI 4 auto+scope_children WrapBashCommand = (%q, %v, %v), want /bin/sh -c fallback", bin, args, err)
+	}
+
+	// enforce+bwrap with scope_children on Landlock ABI 4 fails closed with ErrSandboxUnavailable.
+	gEnforce := New(Options{
+		Mode:    ModeYolo,
+		Scope:   scope,
+		Sandbox: config.SandboxConfig{Mode: config.SandboxModeEnforce, Driver: config.SandboxDriverBwrap, ScopeChildren: true},
+	})
+	gEnforce.sandbox.goos = "linux"
+	gEnforce.sandbox.lookPath = func(string) (string, error) { return "/usr/bin/bwrap", nil }
+	gEnforce.sandbox.probeBwrap = func(string, bool) bool { return true }
+	gEnforce.sandbox.landlockABI = func() (int, error) { return 4, nil }
+
+	if _, _, err := gEnforce.WrapBashCommand(ctx, "echo ok", workspace); !errors.Is(err, ErrSandboxUnavailable) {
+		t.Fatalf("ABI 4 enforce+bwrap+scope_children WrapBashCommand = %v, want ErrSandboxUnavailable", err)
+	}
+
+	// ABI 6+ allows auto+scope_children to activate bwrap.
+	gAuto.sandbox.landlockABI = func() (int, error) { return 6, nil }
+	bin, _, err = gAuto.WrapBashCommand(ctx, "echo ok", workspace)
+	if err != nil || bin != "/usr/bin/bwrap" {
+		t.Fatalf("ABI 6 auto+scope_children WrapBashCommand = (%q, %v), want /usr/bin/bwrap", bin, err)
 	}
 }
 

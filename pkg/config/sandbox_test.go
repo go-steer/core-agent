@@ -44,10 +44,6 @@ func TestValidateSandbox_LandlockABI2To5Compat(t *testing.T) {
 				sb:   SandboxConfig{Mode: SandboxModeAuto, Driver: SandboxDriverAuto, ContainerImage: "alpine:3.20", ScopeChildren: true},
 			},
 			{
-				name: "auto mode with auto driver",
-				sb:   SandboxConfig{Mode: SandboxModeAuto, Driver: SandboxDriverAuto, ScopeChildren: true},
-			},
-			{
 				name: "enforce mode with auto driver",
 				sb:   SandboxConfig{Mode: SandboxModeEnforce, Driver: SandboxDriverAuto, ScopeChildren: true},
 			},
@@ -66,6 +62,10 @@ func TestValidateSandbox_LandlockABI2To5Compat(t *testing.T) {
 			name string
 			sb   SandboxConfig
 		}{
+			{
+				name: "auto mode with auto driver falls back at runtime",
+				sb:   SandboxConfig{Mode: SandboxModeAuto, Driver: SandboxDriverAuto, ScopeChildren: true},
+			},
 			{
 				name: "policy driver",
 				sb:   SandboxConfig{Mode: SandboxModeAuto, Driver: SandboxDriverPolicy, ScopeChildren: true},

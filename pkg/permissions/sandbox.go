@@ -51,10 +51,11 @@ type Sandbox struct {
 	containerRuntime string
 	scopeChildren    bool
 
-	lookPath   func(string) (string, error)
-	probeBwrap func(bin string, unshareNet bool) bool
-	hostIDs    func() (int, int)
-	goos       string
+	lookPath    func(string) (string, error)
+	probeBwrap  func(bin string, unshareNet bool) bool
+	hostIDs     func() (int, int)
+	landlockABI func() (int, error)
+	goos        string
 }
 
 const (
@@ -108,6 +109,9 @@ func defaultProbeBwrap(bin string, unshareNet bool) bool {
 	cmd := exec.CommandContext(ctx, bin, bwrapProbeArgs(unshareNet)...) // #nosec G204
 	cmd.Env = []string{}
 	ok := cmd.Run() == nil
+	if ctx.Err() == context.DeadlineExceeded {
+		return false
+	}
 
 	bwrapProbeMu.Lock()
 	bwrapProbeCache[key] = ok
@@ -155,6 +159,7 @@ func newSandbox(cfg config.SandboxConfig) *Sandbox {
 		lookPath:         exec.LookPath,
 		probeBwrap:       defaultProbeBwrap,
 		hostIDs:          func() (int, int) { return os.Getuid(), os.Getgid() },
+		landlockABI:      sandboxLandlockABI,
 		goos:             runtime.GOOS,
 	}
 }
@@ -906,6 +911,19 @@ func findBashNetworkBinary(command string) (string, bool) {
 	return "", false
 }
 
+// scopeDeniesMount reports whether safety.sandbox.scope_children is enabled on
+// a Linux Landlock ABI 2–5 host, where Landlock's FS_REFER domain denies mount.
+func (s *Sandbox) scopeDeniesMount() (int, bool) {
+	if !s.scopeChildren || s.landlockABI == nil {
+		return 0, false
+	}
+	abi, err := s.landlockABI()
+	if err != nil || abi < 2 || abi >= 6 {
+		return 0, false
+	}
+	return abi, true
+}
+
 // resolveDriver selects and verifies the OS/container sandbox driver.
 func (s *Sandbox) resolveDriver() (string, error) {
 	if s == nil || s.mode == config.SandboxModeOff {
@@ -922,6 +940,9 @@ func (s *Sandbox) resolveDriver() (string, error) {
 	case config.SandboxDriverBwrap:
 		if s.goos != "linux" {
 			return "", fmt.Errorf("%w: bwrap driver requires linux (running on %s)", ErrSandboxUnavailable, s.goos)
+		}
+		if abi, denied := s.scopeDeniesMount(); denied {
+			return "", fmt.Errorf("%w: bwrap is incompatible with safety.sandbox.scope_children on Landlock ABI %d (ABI 2–5 denies mount)", ErrSandboxUnavailable, abi)
 		}
 		bin, err := s.lookPath("bwrap")
 		if err != nil {
@@ -957,8 +978,10 @@ func (s *Sandbox) resolveDriver() (string, error) {
 			}
 		}
 		if s.goos == "linux" {
-			if bin, err := s.lookPath("bwrap"); err == nil && s.probeBwrap(bin, s.network == config.SandboxNetworkNone) {
-				return config.SandboxDriverBwrap, nil
+			if _, denied := s.scopeDeniesMount(); !denied {
+				if bin, err := s.lookPath("bwrap"); err == nil && s.probeBwrap(bin, s.network == config.SandboxNetworkNone) {
+					return config.SandboxDriverBwrap, nil
+				}
 			}
 		}
 		if s.goos == "darwin" {
@@ -1017,7 +1040,7 @@ func (g *Gate) WrapBashCommand(ctx context.Context, command, workDir string) (st
 		if bin == "" {
 			bin = rtName
 		}
-		return bin, sb.buildContainerArgs(command, workDir, writableDirs), nil
+		return bin, sb.buildContainerArgs(rtName, command, workDir, writableDirs), nil
 	default:
 		return "/bin/sh", []string{"-c", command}, nil
 	}
@@ -1048,8 +1071,12 @@ func (g *Gate) sandboxWritableDirs(ctx context.Context, workDir string) []string
 			add(r)
 		}
 	}
-	if len(dirs) == 0 && workDir != "" {
-		add(workDir)
+	if len(dirs) == 0 {
+		if workDir != "" {
+			add(workDir)
+		} else if cwd, err := os.Getwd(); err == nil && cwd != "" {
+			add(cwd)
+		}
 	}
 	if g != nil && g.scope != nil {
 		g.mu.Lock()
@@ -1220,10 +1247,13 @@ func (s *Sandbox) buildSeatbeltArgs(command string, writableDirs []string) []str
 	return []string{"-p", prof.String(), "/bin/sh", "-c", command}
 }
 
-func (s *Sandbox) buildContainerArgs(command, workDir string, writableDirs []string) []string {
+func (s *Sandbox) buildContainerArgs(rtName, command, workDir string, writableDirs []string) []string {
 	userSpec := fallbackContainerUser
+	var uid int
 	if s.hostIDs != nil {
-		if uid, gid := s.hostIDs(); uid > 0 && gid >= 0 {
+		var gid int
+		uid, gid = s.hostIDs()
+		if uid > 0 && gid >= 0 {
 			userSpec = fmt.Sprintf("%d:%d", uid, gid)
 		}
 	}
@@ -1231,11 +1261,15 @@ func (s *Sandbox) buildContainerArgs(command, workDir string, writableDirs []str
 		"run", "--rm", "-i",
 		"--read-only",
 		"--tmpfs", "/tmp:rw,noexec,nosuid",
+		"-e", "HOME=/tmp",
 		"--cap-drop=ALL",
 		"--security-opt=no-new-privileges",
 		"--user", userSpec,
 		"--pids-limit", defaultContainerPidsLimit,
 		"--memory", defaultContainerMemory,
+	}
+	if filepath.Base(rtName) == "podman" && uid > 0 {
+		args = append(args, "--userns=keep-id")
 	}
 	if s.network == config.SandboxNetworkNone {
 		args = append(args, "--network=none")

@@ -378,9 +378,10 @@ type SandboxConfig struct {
 	// git hooks and config, binaries on a writable PATH) and privileged
 	// daemons are outside it. On Landlock ABI 2 to 5 the command can't
 	// mount, so it doesn't combine there with a sandbox driver that mounts
-	// (driver "bwrap", "container", or "auto" which activates bwrap/container
-	// on Linux); config validation rejects those combinations on ABI 2–5
-	// kernels (set driver "policy" on ABI 2–5, or upgrade to Linux 6.12+/ABI 6+). The bash tool honours
+	// (driver "bwrap", "container", "auto" with container_image, or mode
+	// "enforce" with driver "auto"); config validation rejects those
+	// combinations on ABI 2–5 kernels, and in mode "auto" with driver
+	// "auto" the runtime skips bwrap and falls back cleanly to policy. The bash tool honours
 	// it from this config or from its permissions.Gate's sandbox, either
 	// one; mode "off" (--no-sandbox) in either turns it off. Off by
 	// default. On a system without Landlock ABI 2 (non-Linux, or a kernel
@@ -2710,8 +2711,10 @@ func validateSandboxScopeCompat(sb SandboxConfig) error {
 		return fmt.Errorf("config: safety.sandbox.scope_children is incompatible with driver=%q on Landlock ABI %d (ABI 2–5 denies mount; upgrade to Linux 6.12+/ABI 6+ or set driver=%q)",
 			sb.Driver, abi, SandboxDriverPolicy)
 	case "", SandboxDriverAuto:
-		return fmt.Errorf("config: safety.sandbox.scope_children is incompatible with driver=%q on Landlock ABI %d because auto activates mount-based drivers on Linux (ABI 2–5 denies mount; upgrade to Linux 6.12+/ABI 6+, disable scope_children, or set driver=%q)",
-			SandboxDriverAuto, abi, SandboxDriverPolicy)
+		if strings.TrimSpace(sb.ContainerImage) != "" || sb.Mode == SandboxModeEnforce {
+			return fmt.Errorf("config: safety.sandbox.scope_children is incompatible with mount-based sandbox drivers on Landlock ABI %d (ABI 2–5 denies mount; upgrade to Linux 6.12+/ABI 6+, disable scope_children, or set driver=%q)",
+				abi, SandboxDriverPolicy)
+		}
 	}
 	return nil
 }

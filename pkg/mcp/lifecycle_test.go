@@ -21,11 +21,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	adkagent "google.golang.org/adk/v2/agent"
 
 	"github.com/go-steer/core-agent/v3/pkg/agentenv"
+	"github.com/go-steer/core-agent/v3/pkg/childenv"
 	"github.com/go-steer/core-agent/v3/pkg/digest"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 	coretools "github.com/go-steer/core-agent/v3/pkg/tools"
@@ -209,25 +211,15 @@ func TestTransportFor_InjectedGoogleAuthSendsPlaceholder(t *testing.T) {
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", t.TempDir()+"/missing.json")
 	t.Setenv(agentenv.EnvGoogleAuth, agentenv.GoogleAuthInjected)
 
-	var (
-		mu   sync.Mutex
-		auth string
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		auth = r.Header.Get("Authorization")
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	tr, _, err := transportFor(context.Background(), "gke", ServerSpec{
+	base := &captureTransport{}
+	const endpoint = "https://container.googleapis.com/mcp"
+	tr, _, err := transportForWithBase(context.Background(), "gke", ServerSpec{
 		Transport: "http",
-		URL:       srv.URL,
+		URL:       endpoint,
 		Auth: &AuthSpec{
 			GoogleOAuth: &GoogleOAuthAuth{Scopes: []string{"https://www.googleapis.com/auth/container.read-only"}},
 		},
-	})
+	}, base)
 	if err != nil {
 		t.Fatalf("transportFor with injected auth: %v", err)
 	}
@@ -235,7 +227,7 @@ func TestTransportFor_InjectedGoogleAuthSendsPlaceholder(t *testing.T) {
 	if !ok || st.HTTPClient == nil {
 		t.Fatalf("transport = %#v, want *mcpsdk.StreamableClientTransport with HTTPClient", tr)
 	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, srv.URL, nil)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, endpoint, nil)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
@@ -245,11 +237,155 @@ func TestTransportFor_InjectedGoogleAuthSendsPlaceholder(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	mu.Lock()
-	gotAuth := auth
-	mu.Unlock()
+	if !base.called {
+		t.Fatal("base transport was not called")
+	}
+	gotAuth := base.req.Header.Get("Authorization")
 	if want := "Bearer " + agentenv.InjectedGooglePlaceholder; gotAuth != want {
 		t.Errorf("Authorization = %q, want %q", gotAuth, want)
+	}
+}
+
+func TestGoogleOAuthEndpointValidation(t *testing.T) {
+	t.Setenv(agentenv.EnvGoogleAuth, agentenv.GoogleAuthInjected)
+
+	badURLs := []string{
+		"http://container.googleapis.com/mcp",
+		"https://127.0.0.1/mcp",
+		"https://[::1]/mcp",
+		"https://10.0.0.1/mcp",
+		"https://172.16.0.1/mcp",
+		"https://192.168.1.1/mcp",
+		"https://169.254.169.254/latest/meta-data",
+		"https://[::ffff:127.0.0.1]/mcp",
+		"https://[fe80::1%25eth0]/mcp",
+		"https://[::1%25lo]/mcp",
+		"https://localhost/mcp",
+		"https://sub.localhost/mcp",
+		"https://metadata.google.internal/computeMetadata/v1",
+	}
+	for _, rawURL := range badURLs {
+		spec := ServerSpec{
+			Transport: "http",
+			URL:       rawURL,
+			Auth: &AuthSpec{
+				GoogleOAuth: &GoogleOAuthAuth{Scopes: []string{"https://www.googleapis.com/auth/container.read-only"}},
+			},
+		}
+		if err := spec.Validate("gke"); err == nil {
+			t.Errorf("ServerSpec.Validate accepted invalid google_oauth URL %q", rawURL)
+		}
+		if _, _, err := transportFor(context.Background(), "gke", spec); err == nil {
+			t.Errorf("transportFor accepted invalid google_oauth URL %q", rawURL)
+		}
+	}
+}
+
+func TestGoogleOAuthSSRFGuard_DialContextAndRedirect(t *testing.T) {
+	t.Parallel()
+	blockedSets := [][]netip.Addr{
+		{netip.MustParseAddr("127.0.0.1")},
+		{netip.MustParseAddr("::1")},
+		{netip.MustParseAddr("fe80::1%eth0")},
+		{netip.MustParseAddr("169.254.169.254")},
+		{netip.MustParseAddr("10.1.2.3")},
+		{netip.MustParseAddr("8.8.8.8"), netip.MustParseAddr("192.168.1.1")},
+	}
+	for _, addrs := range blockedSets {
+		guard := &googleOAuthSSRFGuard{
+			resolve: func(context.Context, string) ([]netip.Addr, error) {
+				return addrs, nil
+			},
+		}
+		if _, err := guard.dialContext(context.Background(), "tcp", "example.com:443"); err == nil {
+			t.Errorf("dialContext allowed resolved addrs %v", addrs)
+		}
+	}
+
+	origReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "container.googleapis.com", Path: "/mcp"}}
+	for _, target := range []string{
+		"http://127.0.0.1/mcp",
+		"https://127.0.0.1/mcp",
+		"https://169.254.169.254/latest/meta-data",
+		"https://evil.example.com/steal",
+	} {
+		u, err := url.Parse(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := googleOAuthCheckRedirect(&http.Request{URL: u}, []*http.Request{origReq}); err == nil {
+			t.Errorf("googleOAuthCheckRedirect allowed redirect to %q", target)
+		}
+	}
+	sameHost, _ := url.Parse("https://container.googleapis.com/mcp/")
+	if err := googleOAuthCheckRedirect(&http.Request{URL: sameHost}, []*http.Request{origReq}); err != nil {
+		t.Errorf("googleOAuthCheckRedirect rejected same-host HTTPS redirect: %v", err)
+	}
+	if tr := newGoogleOAuthHTTPTransport(nil, false); tr.Proxy != nil {
+		t.Error("ADC google_oauth transport must ignore ambient env proxies (tr.Proxy == nil)")
+	}
+}
+
+func TestTransportFor_WithheldEnvFilteredInHeadersAndStdioEnv(t *testing.T) {
+	const withheldKey = "CORE_AGENT_1748_MCP_SECRET"
+	const publicKey = "CORE_AGENT_1748_MCP_PUBLIC"
+	t.Setenv(withheldKey, "top-secret-value")
+	t.Setenv(publicKey, "public-value")
+	childenv.Withhold(withheldKey)
+
+	// HTTP headers must not expand withheld var, while non-withheld var expands.
+	base := &captureTransport{}
+	tr, _, err := transportForWithBase(context.Background(), "hdr", ServerSpec{
+		Transport: "http",
+		URL:       "https://example.com/mcp",
+		Headers: map[string]string{
+			"X-Secret": "tok=${env:" + withheldKey + "}",
+			"X-Public": "pub=${env:" + publicKey + "}",
+		},
+	}, base)
+	if err != nil {
+		t.Fatalf("transportFor http: %v", err)
+	}
+	st := tr.(*mcpsdk.StreamableClientTransport)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://example.com/mcp", nil)
+	resp, err := st.HTTPClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	_ = resp.Body.Close()
+	if got := base.req.Header.Get("X-Secret"); got != "tok=" {
+		t.Errorf("X-Secret = %q, want %q", got, "tok=")
+	}
+	if got := base.req.Header.Get("X-Public"); got != "pub=public-value" {
+		t.Errorf("X-Public = %q, want %q", got, "pub=public-value")
+	}
+
+	// Stdio env must not expand withheld var either.
+	_, cmd, err := transportFor(context.Background(), "std", ServerSpec{
+		Transport: "stdio",
+		Command:   "/bin/true",
+		Env: map[string]string{
+			"LEAK":   "${env:" + withheldKey + "}",
+			"NORMAL": "${env:" + publicKey + "}",
+		},
+	})
+	if err != nil {
+		t.Fatalf("transportFor stdio: %v", err)
+	}
+	var gotLeak, gotNormal string
+	for _, kv := range cmd.Env {
+		if v, ok := strings.CutPrefix(kv, "LEAK="); ok {
+			gotLeak = v
+		}
+		if v, ok := strings.CutPrefix(kv, "NORMAL="); ok {
+			gotNormal = v
+		}
+	}
+	if gotLeak != "" {
+		t.Errorf("stdio env LEAK = %q, want empty", gotLeak)
+	}
+	if gotNormal != "public-value" {
+		t.Errorf("stdio env NORMAL = %q, want %q", gotNormal, "public-value")
 	}
 }
 

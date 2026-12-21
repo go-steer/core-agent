@@ -84,7 +84,7 @@ Both `env` values (stdio) and `headers` values (http) support `${env:NAME}` plac
 }
 ```
 
-This keeps secrets out of `mcp.json` (which you can commit) and in your local env (which you don't).
+This keeps secrets out of `mcp.json` (which you can commit) and in your local env (which you don't). Daemon credentials registered as withheld (such as `CORE_AGENT_ATTACH_TOKEN`) are never expanded by `${env:NAME}` interpolation.
 
 The same `${env:NAME}` syntax works in `AGENTS.md`, skill files, and skill references when the bundle ships a `.agents/env.yaml` manifest — see [Environment variables (env.yaml)](/concepts/env-manifest/) for boot-time required-var validation, sensitive-value handling, and drift diagnostics.
 
@@ -119,7 +119,7 @@ Authenticates outbound MCP requests with a Google OAuth 2.0 access token sourced
 |---|---|
 | `scopes` | Required. OAuth 2.0 scopes to request on the access token. No default — each server documents its own minimum, and an implicit broad default (e.g. `cloud-platform`) would grant more privilege than necessary. |
 
-**What happens at startup:** `core-agent` calls `google.FindDefaultCredentials(ctx, scopes...)` and pre-fetches one token so any ADC misconfiguration (no credentials, missing scope grants, unreachable metadata server) surfaces at server-init time, not on the first tool call. The returned `oauth2.TokenSource` then caches and refreshes the token transparently for every subsequent MCP HTTP request.
+**What happens at startup:** `core-agent` validates that the endpoint uses `https://` and does not resolve to a loopback, private (RFC1918/ULA), link-local, or cloud-metadata address (enforced at dial time and across redirects, with cross-host redirects refused). It then calls `google.FindDefaultCredentials(ctx, scopes...)` and pre-fetches one token so any ADC misconfiguration (no credentials, missing scope grants, unreachable metadata server) surfaces at server-init time, not on the first tool call. The returned `oauth2.TokenSource` then caches and refreshes the token transparently for every subsequent MCP HTTP request.
 
 **Required setup** for the GKE example above:
 

@@ -16,8 +16,13 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -150,7 +155,7 @@ func CloseAll(servers []*Server) {
 // the user's home-agents dir, merges the resulting server maps
 // (project wins on name collision), and starts every declared server
 // in parallel. The send callback receives non-fatal startup notices
-// (such as skipped untrusted stdio servers).
+// (such as skipped untrusted MCP servers).
 //
 // homeAgentsDir is the portable user-scope root (typically
 // $HOME/.agents/); pass "" to skip. See LoadAll for the merge rules.
@@ -418,6 +423,10 @@ func unmatchedToolNotes(notes map[string]string, prefix string, exposed []string
 // (e.g. google.FindDefaultCredentials); name is used to scope error
 // messages back to the misconfigured server.
 func transportFor(ctx context.Context, name string, spec ServerSpec) (mcpsdk.Transport, *exec.Cmd, error) {
+	return transportForWithBase(ctx, name, spec, nil)
+}
+
+func transportForWithBase(ctx context.Context, name string, spec ServerSpec, baseRT http.RoundTripper) (mcpsdk.Transport, *exec.Cmd, error) {
 	switch spec.Transport {
 	case "stdio":
 		// Spec is sourced from the user's own .agents/mcp.json; spawning
@@ -433,66 +442,226 @@ func transportFor(ctx context.Context, name string, spec ServerSpec) (mcpsdk.Tra
 		}
 		return &mcpsdk.CommandTransport{Command: cmd}, cmd, nil
 	case "http":
-		rt := http.DefaultTransport
-
-		// Auth wraps innermost (closest to the wire) so the static
-		// header layer above can't accidentally overwrite Authorization
-		// via misconfiguration. Net effect: auth-set Authorization
-		// always wins over a header-set one.
-		if spec.Auth != nil && spec.Auth.GoogleOAuth != nil {
-			if err := agentenv.ValidateGoogleAuthEnv(); err != nil {
-				return nil, nil, fmt.Errorf("mcp: %q: %w", name, err)
-			}
-			if agentenv.InjectedGoogleAuth() {
-				rt = &googleAuthTransport{base: rt, source: agentenv.InjectedGoogleTokenSource()}
-			} else {
-				creds, err := google.FindDefaultCredentials(ctx, spec.Auth.GoogleOAuth.Scopes...)
-				if err != nil {
-					return nil, nil, fmt.Errorf(
-						"mcp: %q: load Google default credentials: %w "+
-							"(run `gcloud auth application-default login` or "+
-							"ensure metadata server is reachable)", name, err)
-				}
-				// Fail-fast: pre-fetch a token so misconfig (no ADC,
-				// missing scopes grant, etc.) surfaces at server-init
-				// time instead of on the first tool call.
-				if _, err := creds.TokenSource.Token(); err != nil {
-					return nil, nil, fmt.Errorf(
-						"mcp: %q: initial Google OAuth token fetch: %w", name, err)
-				}
-				rt = &googleAuthTransport{base: rt, source: creds.TokenSource}
-			}
-		}
-
-		headers := InterpolateMap(spec.Headers)
-		if len(headers) > 0 {
-			rt = &headerTransport{base: rt, headers: headers}
-		}
-
-		// JSON-RPC error extraction wraps below OTel so the span records
-		// the raw HTTP outcome, but above auth/headers so it sees the
-		// server's real response. See #180: without this, the SDK
-		// surfaces only http.StatusText and drops the JSON-RPC body
-		// (which is where MCP servers put actionable messages like the
-		// missing IAM permission name).
-		rt = &jsonRPCErrorTransport{base: rt}
-
-		// OTel wrap outermost so the span covers the full outbound
-		// MCP call (including auth-token attachment + custom headers)
-		// AND traceparent gets injected on every request. This closes
-		// the daemon → MCP-server link in the trace chain started by
-		// the incoming inject request (see pkg/attach/server.go). No-
-		// op when the global tracer provider is noop (telemetry off).
-		// See #217.
-		rt = otelhttp.NewTransport(rt)
-
-		return &mcpsdk.StreamableClientTransport{
-			Endpoint:   spec.URL,
-			HTTPClient: &http.Client{Transport: rt},
-		}, nil, nil
+		return httpTransportFor(ctx, name, spec, baseRT)
 	default:
 		return nil, nil, fmt.Errorf("unknown transport %q", spec.Transport)
 	}
+}
+
+func httpTransportFor(ctx context.Context, name string, spec ServerSpec, baseRT http.RoundTripper) (mcpsdk.Transport, *exec.Cmd, error) {
+	rt := baseRT
+	httpClient := &http.Client{}
+
+	// Auth wraps innermost (closest to the wire) so the static
+	// header layer above can't accidentally overwrite Authorization
+	// via misconfiguration. Net effect: auth-set Authorization
+	// always wins over a header-set one.
+	if spec.Auth != nil && spec.Auth.GoogleOAuth != nil {
+		if err := agentenv.ValidateGoogleAuthEnv(); err != nil {
+			return nil, nil, fmt.Errorf("mcp: %q: %w", name, err)
+		}
+		if err := validateGoogleOAuthURL(spec.URL); err != nil {
+			return nil, nil, fmt.Errorf("mcp: %q: %w", name, err)
+		}
+		if rt == nil {
+			rt = newGoogleOAuthHTTPTransport(nil, agentenv.InjectedGoogleAuth())
+		}
+		httpClient.CheckRedirect = googleOAuthCheckRedirect
+		src, err := googleOAuthTokenSource(ctx, name, spec.Auth.GoogleOAuth)
+		if err != nil {
+			return nil, nil, err
+		}
+		rt = &googleAuthTransport{base: rt, source: src}
+	} else if rt == nil {
+		rt = http.DefaultTransport
+	}
+
+	headers := InterpolateMap(spec.Headers)
+	if len(headers) > 0 {
+		rt = &headerTransport{base: rt, headers: headers}
+	}
+
+	// JSON-RPC error extraction wraps below OTel so the span records
+	// the raw HTTP outcome, but above auth/headers so it sees the
+	// server's real response. See #180: without this, the SDK
+	// surfaces only http.StatusText and drops the JSON-RPC body
+	// (which is where MCP servers put actionable messages like the
+	// missing IAM permission name).
+	rt = &jsonRPCErrorTransport{base: rt}
+
+	// OTel wrap outermost so the span covers the full outbound
+	// MCP call (including auth-token attachment + custom headers)
+	// AND traceparent gets injected on every request. This closes
+	// the daemon → MCP-server link in the trace chain started by
+	// the incoming inject request (see pkg/attach/server.go). No-
+	// op when the global tracer provider is noop (telemetry off).
+	// See #217.
+	rt = otelhttp.NewTransport(rt)
+	httpClient.Transport = rt
+
+	return &mcpsdk.StreamableClientTransport{
+		Endpoint:   spec.URL,
+		HTTPClient: httpClient,
+	}, nil, nil
+}
+
+func googleOAuthTokenSource(ctx context.Context, name string, auth *GoogleOAuthAuth) (oauth2.TokenSource, error) {
+	if agentenv.InjectedGoogleAuth() {
+		return agentenv.InjectedGoogleTokenSource(), nil
+	}
+	creds, err := google.FindDefaultCredentials(ctx, auth.Scopes...)
+	if err != nil {
+		return nil, fmt.Errorf(
+			"mcp: %q: load Google default credentials: %w "+
+				"(run `gcloud auth application-default login` or "+
+				"ensure metadata server is reachable)", name, err)
+	}
+	// Fail-fast: pre-fetch a token so misconfig (no ADC,
+	// missing scopes grant, etc.) surfaces at server-init
+	// time instead of on the first tool call.
+	if _, err := creds.TokenSource.Token(); err != nil {
+		return nil, fmt.Errorf(
+			"mcp: %q: initial Google OAuth token fetch: %w", name, err)
+	}
+	return creds.TokenSource, nil
+}
+
+// googleOAuthBlockedRanges lists non-public IP ranges refused for
+// outbound google_oauth MCP endpoints (loopback, RFC1918, CGNAT,
+// link-local/cloud metadata, multicast, and special-purpose ranges)
+// (#1748).
+var googleOAuthBlockedRanges = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local incl. 169.254.169.254
+	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
+	netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IMDS IPv6
+	netip.MustParsePrefix("192.0.0.0/24"),       // IETF protocol assignments / metadata-adjacent
+	netip.MustParsePrefix("127.0.0.0/8"),        // IPv4 loopback
+	netip.MustParsePrefix("::1/128"),            // IPv6 loopback
+	netip.MustParsePrefix("10.0.0.0/8"),         // RFC1918
+	netip.MustParsePrefix("172.16.0.0/12"),      // RFC1918
+	netip.MustParsePrefix("192.168.0.0/16"),     // RFC1918
+	netip.MustParsePrefix("100.64.0.0/10"),      // CGNAT
+	netip.MustParsePrefix("fc00::/7"),           // IPv6 ULA
+	netip.MustParsePrefix("0.0.0.0/8"),          // "this network"
+	netip.MustParsePrefix("::/96"),              // IPv6 unspecified + IPv4-compatible
+	netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),     // NAT64 local-use
+	netip.MustParsePrefix("198.18.0.0/15"),      // benchmarking
+	netip.MustParsePrefix("255.255.255.255/32"), // limited broadcast
+	netip.MustParsePrefix("224.0.0.0/4"),        // IPv4 multicast
+	netip.MustParsePrefix("ff00::/8"),           // IPv6 multicast
+}
+
+type googleOAuthResolver func(ctx context.Context, host string) ([]netip.Addr, error)
+
+type googleOAuthSSRFGuard struct {
+	resolve googleOAuthResolver
+}
+
+func newGoogleOAuthHTTPTransport(resolve googleOAuthResolver, allowEnvProxy bool) *http.Transport {
+	if resolve == nil {
+		resolve = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		}
+	}
+	guard := &googleOAuthSSRFGuard{resolve: resolve}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if !allowEnvProxy {
+		// Ignore ambient HTTP_PROXY/HTTPS_PROXY on ADC-backed google_oauth
+		// transports so a proxy cannot bypass the dial-time SSRF guard (#429,
+		// #1748). Injected-auth sandboxes keep ProxyFromEnvironment so the
+		// egress gateway can intercept outbound requests.
+		tr.Proxy = nil
+		tr.DialContext = guard.dialContext
+	} else if os.Getenv("HTTPS_PROXY") == "" && os.Getenv("https_proxy") == "" {
+		tr.DialContext = guard.dialContext
+	}
+	return tr
+}
+
+func validateGoogleOAuthURL(rawURL string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("google_oauth: parse url %q: %w", rawURL, err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("google_oauth requires https URL, got scheme %q", u.Scheme)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("google_oauth: url %q has no host", rawURL)
+	}
+	lowerHost := strings.ToLower(strings.TrimSuffix(host, "."))
+	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") || lowerHost == "metadata.google.internal" {
+		return fmt.Errorf("google_oauth: host %q is not allowed", host)
+	}
+	if ip, perr := netip.ParseAddr(host); perr == nil {
+		return checkGoogleOAuthAddr(ip, host)
+	}
+	return nil
+}
+
+func checkGoogleOAuthAddr(addr netip.Addr, host string) error {
+	if addr.Zone() != "" {
+		return fmt.Errorf("google_oauth: %s resolves to zoned address %s; refused", host, addr)
+	}
+	a := addr.Unmap().WithZone("")
+	if !a.IsValid() {
+		return fmt.Errorf("google_oauth: %s resolved to invalid address", host)
+	}
+	for _, p := range googleOAuthBlockedRanges {
+		if p.Contains(a) {
+			return fmt.Errorf("google_oauth: %s resolves to non-public address %s; refused", host, a)
+		}
+	}
+	return nil
+}
+
+func (g *googleOAuthSSRFGuard) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: google_oauth: split %q: %w", addr, err)
+	}
+	var addrs []netip.Addr
+	if ip, perr := netip.ParseAddr(host); perr == nil {
+		addrs = []netip.Addr{ip}
+	} else {
+		addrs, err = g.resolve(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: google_oauth: resolve %s: %w", host, err)
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("mcp: google_oauth: resolve %s: no addresses", host)
+		}
+	}
+	for _, a := range addrs {
+		if err := checkGoogleOAuthAddr(a, host); err != nil {
+			return nil, fmt.Errorf("mcp: %w", err)
+		}
+	}
+	d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	var lastErr error
+	for _, a := range addrs {
+		conn, derr := d.DialContext(ctx, network, net.JoinHostPort(a.Unmap().String(), port))
+		if derr == nil {
+			return conn, nil
+		}
+		lastErr = derr
+	}
+	return nil, lastErr
+}
+
+func googleOAuthCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("mcp: google_oauth: stopped after 10 redirects")
+	}
+	if err := validateGoogleOAuthURL(req.URL.String()); err != nil {
+		return fmt.Errorf("mcp: redirect: %w", err)
+	}
+	if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+		return fmt.Errorf("mcp: google_oauth: cross-host redirect from %q to %q refused", via[0].URL.Host, req.URL.Host)
+	}
+	return nil
 }
 
 // headerTransport injects custom headers into every outgoing request.
@@ -523,6 +692,13 @@ type googleAuthTransport struct {
 }
 
 func (t *googleAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL == nil || !strings.EqualFold(req.URL.Scheme, "https") {
+		scheme := ""
+		if req.URL != nil {
+			scheme = req.URL.Scheme
+		}
+		return nil, fmt.Errorf("mcp: google_oauth requires https URL, got scheme %q", scheme)
+	}
 	tok, err := t.source.Token()
 	if err != nil {
 		return nil, fmt.Errorf("mcp: fetch Google auth token: %w", err)

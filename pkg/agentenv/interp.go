@@ -39,6 +39,8 @@ import (
 	"os"
 	"regexp"
 	"sort"
+
+	"github.com/go-steer/core-agent/v3/pkg/childenv"
 )
 
 // interpRe matches ${env:NAME} where NAME is a POSIX-shell-style
@@ -71,13 +73,19 @@ func interpolate(s string, lookup func(string) string) string {
 }
 
 // InterpolateEnv is the legacy free-function used by pkg/mcp. It looks
-// up each ${env:NAME} directly via os.Getenv with no manifest awareness
-// — no required-var checks, no sensitive tracking, no drift warnings.
-// Kept exported so pkg/mcp callers didn't churn when interpolation
-// moved into this package; new call sites should go through a Resolver
-// instead (see NewResolver).
+// up each ${env:NAME} via os.Getenv — excluding any variable registered
+// with childenv.Withhold (which always resolves to "") — with no
+// manifest awareness (no required-var checks, no sensitive tracking, no
+// drift warnings). Kept exported so pkg/mcp callers didn't churn when
+// interpolation moved into this package; new call sites should go
+// through a Resolver instead (see NewResolver).
 func InterpolateEnv(s string) string {
-	return interpolate(s, os.Getenv)
+	return interpolate(s, func(name string) string {
+		if childenv.IsWithheld(name) {
+			return ""
+		}
+		return os.Getenv(name)
+	})
 }
 
 // InterpolateMap returns a copy of m with each value run through

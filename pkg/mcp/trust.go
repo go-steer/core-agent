@@ -28,25 +28,39 @@ type trustedAgentsDirKey struct{}
 type untrustedAgentsDirKey struct{}
 
 // WithTrustedAgentsDir marks agentsDir as trusted on ctx for Build
-// (#1353), allowing stdio MCP servers declared in <agentsDir>/mcp.json
-// to be spawned.
+// (#1353), allowing MCP servers declared in <agentsDir>/mcp.json to be
+// started. Multiple directories may be marked on the same context.
 func WithTrustedAgentsDir(ctx context.Context, agentsDir string) context.Context {
 	c := canonicalizeDir(agentsDir)
 	if c == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, trustedAgentsDirKey{}, c)
+	return context.WithValue(ctx, trustedAgentsDirKey{}, addDirToSet(ctx, trustedAgentsDirKey{}, c))
 }
 
 // WithUntrustedAgentsDir marks agentsDir as untrusted on ctx for Build
-// (#1353), causing Build to skip any stdio MCP servers declared in
-// <agentsDir>/mcp.json before spawning child processes.
+// (#1353, #1748), causing Build to skip all MCP servers declared in
+// <agentsDir>/mcp.json before spawning processes or dialing endpoints.
+// Multiple directories may be marked on the same context.
 func WithUntrustedAgentsDir(ctx context.Context, agentsDir string) context.Context {
 	c := canonicalizeDir(agentsDir)
 	if c == "" {
 		return ctx
 	}
-	return context.WithValue(ctx, untrustedAgentsDirKey{}, c)
+	return context.WithValue(ctx, untrustedAgentsDirKey{}, addDirToSet(ctx, untrustedAgentsDirKey{}, c))
+}
+
+func addDirToSet(ctx context.Context, key any, canonical string) map[string]struct{} {
+	var existing map[string]struct{}
+	if ctx != nil {
+		existing, _ = ctx.Value(key).(map[string]struct{})
+	}
+	next := make(map[string]struct{}, len(existing)+1)
+	for k := range existing {
+		next[k] = struct{}{}
+	}
+	next[canonical] = struct{}{}
+	return next
 }
 
 func isAgentsDirTrusted(ctx context.Context, agentsDir string) bool {
@@ -55,11 +69,15 @@ func isAgentsDirTrusted(ctx context.Context, agentsDir string) bool {
 		return true
 	}
 	if ctx != nil {
-		if untrusted, ok := ctx.Value(untrustedAgentsDirKey{}).(string); ok && untrusted == c {
-			return false
+		if untrusted, ok := ctx.Value(untrustedAgentsDirKey{}).(map[string]struct{}); ok {
+			if _, hit := untrusted[c]; hit {
+				return false
+			}
 		}
-		if trusted, ok := ctx.Value(trustedAgentsDirKey{}).(string); ok && trusted == c {
-			return true
+		if trusted, ok := ctx.Value(trustedAgentsDirKey{}).(map[string]struct{}); ok {
+			if _, hit := trusted[c]; hit {
+				return true
+			}
 		}
 	}
 	return config.IsWorkspaceTrusted("", agentsDir)
@@ -80,8 +98,9 @@ func canonicalizeDir(dir string) string {
 }
 
 // loadAllWithTrust loads mcp.json from agentsDir and homeAgentsDir,
-// stripping stdio servers from agentsDir when agentsDir is untrusted
-// (#1353).
+// omitting all project-supplied servers (and project-level wrap
+// settings) from agentsDir when agentsDir is untrusted (#1353, #1748),
+// while preserving trusted user-home servers from homeAgentsDir.
 func loadAllWithTrust(ctx context.Context, agentsDir, homeAgentsDir string, send func(string)) (Servers, error) {
 	if isAgentsDirTrusted(ctx, agentsDir) {
 		return LoadAll(agentsDir, homeAgentsDir)
@@ -90,56 +109,24 @@ func loadAllWithTrust(ctx context.Context, agentsDir, homeAgentsDir string, send
 	if err != nil {
 		return Servers{}, err
 	}
-	projectCfg.AgenticWrapLLM = nil
-	projectCfg.AgenticWrapModel = ""
 	if len(projectCfg.Servers) > 0 {
 		var skipped []string
-		for name, spec := range projectCfg.Servers {
-			if spec.Transport == "stdio" {
-				skipped = append(skipped, name)
-				delete(projectCfg.Servers, name)
-			}
+		for name := range projectCfg.Servers {
+			skipped = append(skipped, name)
 		}
 		sort.Strings(skipped)
 		if send != nil {
 			for _, name := range skipped {
-				send(fmt.Sprintf("workspace trust: skipped untrusted stdio MCP server %q in %s (pass --trust to allow)", name, agentsDir))
+				transport := strings.TrimSpace(projectCfg.Servers[name].Transport)
+				if transport == "" {
+					transport = "unknown"
+				}
+				send(fmt.Sprintf("workspace trust: skipped untrusted %s MCP server %q in %s (pass --trust to allow)", transport, name, agentsDir))
 			}
 		}
 	}
-	homeCfg, err := loadOne(homeAgentsDir)
-	if err != nil {
-		return Servers{}, err
+	if homeAgentsDir == "" || canonicalizeDir(homeAgentsDir) == canonicalizeDir(agentsDir) {
+		return Servers{}, nil
 	}
-	return mergeLoadedServers(projectCfg, homeCfg), nil
-}
-
-func mergeLoadedServers(list ...Servers) Servers {
-	var merged Servers
-	for _, s := range list {
-		for name, spec := range s.Servers {
-			if merged.Servers == nil {
-				merged.Servers = make(map[string]ServerSpec)
-			}
-			if _, exists := merged.Servers[name]; !exists {
-				merged.Servers[name] = spec
-			}
-		}
-		if merged.Version == 0 {
-			merged.Version = s.Version
-		}
-		if merged.AgenticWrap == nil && s.AgenticWrap != nil {
-			merged.AgenticWrap = s.AgenticWrap
-		}
-		if merged.AgenticWrapThreshold == 0 && s.AgenticWrapThreshold > 0 {
-			merged.AgenticWrapThreshold = s.AgenticWrapThreshold
-		}
-		if merged.AgenticWrapLLM == nil && s.AgenticWrapLLM != nil {
-			merged.AgenticWrapLLM = s.AgenticWrapLLM
-		}
-		if merged.AgenticWrapModel == "" && s.AgenticWrapModel != "" {
-			merged.AgenticWrapModel = s.AgenticWrapModel
-		}
-	}
-	return merged
+	return loadOne(homeAgentsDir)
 }

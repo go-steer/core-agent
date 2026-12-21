@@ -17,6 +17,8 @@ package agentenv
 import (
 	"reflect"
 	"testing"
+
+	"github.com/go-steer/core-agent/v3/pkg/childenv"
 )
 
 func TestInterpolateEnv(t *testing.T) {
@@ -84,6 +86,32 @@ func TestInterpolateMap(t *testing.T) {
 				t.Errorf("InterpolateMap = %#v; want %#v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestInterpolateEnvAndMap_FiltersWithheldVars(t *testing.T) {
+	const withheldKey = "CORE_AGENT_1748_WITHHELD_TOKEN"
+	const normalKey = "CORE_AGENT_1748_NORMAL_VAR"
+	t.Setenv(withheldKey, "super-secret-daemon-token")
+	t.Setenv(normalKey, "allowed-value")
+	childenv.Withhold(withheldKey)
+
+	if got := InterpolateEnv("Bearer ${env:" + withheldKey + "}"); got != "Bearer " {
+		t.Fatalf("InterpolateEnv expanded withheld var: got %q, want %q", got, "Bearer ")
+	}
+	if got := InterpolateEnv("ok=${env:" + normalKey + "}"); got != "ok=allowed-value" {
+		t.Fatalf("InterpolateEnv broke non-withheld var: got %q, want %q", got, "ok=allowed-value")
+	}
+	gotMap := InterpolateMap(map[string]string{
+		"Authorization": "Bearer ${env:" + withheldKey + "}",
+		"X-Allowed":     "${env:" + normalKey + "}",
+	})
+	wantMap := map[string]string{
+		"Authorization": "Bearer ",
+		"X-Allowed":     "allowed-value",
+	}
+	if !reflect.DeepEqual(gotMap, wantMap) {
+		t.Fatalf("InterpolateMap = %#v, want %#v", gotMap, wantMap)
 	}
 }
 

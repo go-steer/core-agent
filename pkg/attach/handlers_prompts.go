@@ -122,12 +122,21 @@ func (h *handlers) doPermsRespond(w http.ResponseWriter, r *http.Request, entry 
 		http.Error(w, rerr.Error(), http.StatusBadRequest)
 		return
 	}
-	if decision != permissions.DecisionDeny && h.enforceACL && !h.allowNonAdminBash {
+	if decision != permissions.DecisionDeny && h.enforceACL {
 		c, _ := auth.CallerFromContext(r.Context())
 		if !auth.Authorize(c, auth.ActionDaemonAdmin, auth.SessionACL{}) {
-			if frame, ok := broker.PendingFrame(req.ID); ok && (frame.Kind == "bash" || frame.ToolName == "bash" || frame.PersistTool == "bash") {
-				http.Error(w, "perms/respond: approving bash on a multi-session daemon requires an admin identity (or attach.multi_session.allow_non_admin_bash in config) because sessions share the daemon's OS user (#1355)", http.StatusForbidden)
-				return
+			if frame, ok := broker.PendingFrame(req.ID); ok {
+				switch {
+				case frame.Kind == kindToWire(permissions.PromptKindControlPlaneWrite):
+					http.Error(w, "perms/respond: approving control-plane writes on a multi-session daemon requires an admin identity because control-plane files govern the shared daemon (#1749)", http.StatusForbidden)
+					return
+				case frame.Kind == kindToWire(permissions.PromptKindPathScope):
+					http.Error(w, "perms/respond: approving out-of-scope path access on a multi-session daemon requires an admin identity because sessions share the daemon's OS user and filesystem (#1749)", http.StatusForbidden)
+					return
+				case !h.allowNonAdminBash && (frame.Kind == kindToWire(permissions.PromptKindBash) || frame.ToolName == "bash" || frame.PersistTool == "bash"):
+					http.Error(w, "perms/respond: approving bash on a multi-session daemon requires an admin identity (or attach.multi_session.allow_non_admin_bash in config) because sessions share the daemon's OS user (#1355)", http.StatusForbidden)
+					return
+				}
 			}
 		}
 	}

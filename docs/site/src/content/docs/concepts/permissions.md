@@ -236,13 +236,13 @@ For a real bash boundary, don't lean on the denylist — **allowlist** the comma
 
 Writes to any file the boot path loads — or that steers the host's git toolchain on the human's next `git` command — belong to the **control-plane write tier**:
 
-- `.git/**` (`.git/config`, `.git/hooks/*`, worktree `.git` pointers).
+- `.git/**` (`.git/config`, `.git/hooks/*`, worktree `.git` pointers), `.gitattributes`, and `.gitmodules` (matched case-insensitively).
 - Every boot-loaded `mcp.json` (`.agents/mcp.json`, `~/.agents/mcp.json`, `~/.core-agent/mcp.json`, and rooted declarative subagents' `<root>/mcp.json`).
 - `.agents/` boot files and subtrees: `config.json`, `env.yaml` / `env.yml` / `env.json`, `pricing.json`, `agent-card.json`, and `.agents/{skills,subagents,providers,AGENTS.d}/**`. Runtime output directories (`.agents/plans/`, `.agents/sessions/`) stay normally writable.
 - Instruction files: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and `AGENTS.d/**` (project, rooted subagent, `~/.agents/`, and `~/.core-agent/`).
-- User-global `~/.core-agent/**` (including `~/.core-agent/pricing.json` and `~/.core-agent/AGENTS.md`), which is also read-only (`AccessRead`) in `PathScope`.
+- User-global `~/.core-agent/**` (including `~/.core-agent/pricing.json` and `~/.core-agent/AGENTS.md`), which is also read-only (`AccessRead`) in `PathScope` except for `sessions.db*` and `trusted_workspaces.json` which are protected against agent tool reads and writes in all modes.
 
-Writes to control-plane files require an **elevated interactive approval** (`PromptKindControlPlaneWrite`). This approval is **never** satisfied by `yolo`/`acceptEdits` mode, a session/verb/tool grant, an allowlist entry, or a built-in bundle — only an explicit prompt approval passes. With no interactive prompter available (headless), the write is **denied** with `ErrControlPlaneWrite`. Classification runs on the symlink-resolved path, so a symlink pointing at a control-plane file is caught too. Each elevated approval authorizes exactly one write; it is not remembered.
+Writes to control-plane files require an **elevated interactive approval** (`PromptKindControlPlaneWrite`). This approval is **never** satisfied by `yolo`/`acceptEdits` mode, a session/verb/tool grant, an allowlist entry, or a built-in bundle — only an explicit prompt approval passes. With no interactive prompter available (headless), the write is **denied** with `ErrControlPlaneWrite`. Classification runs on the symlink-resolved path, so a symlink pointing at a control-plane file is caught too. Each elevated approval authorizes exactly one write; it is not remembered. For `bash` commands, the gate also extracts redirection and mutating-verb targets via AST parsing (`mvdan.cc/sh/v3`) and routes control-plane targets through the same elevated check across all modes as defense-in-depth alongside OS sandboxing. Built-in `read_only` bash allow rules (`cat`, `head`, `tail`, `grep`, `sort`, `ls`, etc.) are path-scoped against `PathScope` and credential-file protections so out-of-scope or credential reads escalate in `ask` mode while in-workspace reads remain allowed.
 
 ## Hook command execution
 

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -72,9 +73,20 @@ func (g *Gate) ProtectCredentialFiles(paths ...string) {
 	defer g.creds.mu.Unlock()
 	g.creds.set.Add(paths...)
 	wd, _ := os.Getwd()
+	home, _ := os.UserHomeDir()
 	spellings := g.creds.set.Spellings(wd)
 	pats := make([]*regexp.Regexp, 0, len(spellings))
 	for _, forms := range spellings {
+		if home != "" {
+			prefix := filepath.Clean(home) + string(filepath.Separator)
+			var tildeForms []string
+			for _, f := range forms {
+				if strings.HasPrefix(f, prefix) {
+					tildeForms = append(tildeForms, "~/"+strings.TrimPrefix(f, prefix))
+				}
+			}
+			forms = append(forms, tildeForms...)
+		}
 		pats = append(pats, bashMentionPattern(forms))
 	}
 	g.creds.bashPat = pats

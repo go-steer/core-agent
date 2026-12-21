@@ -14,7 +14,11 @@
 
 package config
 
-import "os"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+)
 
 // CredentialFiles returns every file this config makes the daemon read
 // a caller credential from — a credential that authenticates someone to
@@ -59,6 +63,50 @@ func (c *Config) CredentialFiles() []string {
 		if x := expandKeepUnset(p); x != p {
 			out = append(out, x)
 		}
+	}
+	return out
+}
+
+// ProtectedStateFiles returns the runtime session-store and workspace-trust
+// paths under userRoot (typically ~/.core-agent) plus any explicit
+// sessionDBPath — including SQLite -wal and -shm sidecar files — that agent
+// tools must never read or write (#1749).
+//
+// Kept separate from CredentialFiles() so config-declared caller credentials
+// remain distinct from local runtime state while still registering on the
+// gate's ProtectCredentialFiles refusal set and childenv.WithholdFiles.
+func ProtectedStateFiles(userRoot, sessionDBPath string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	addDB := func(db string) {
+		db = strings.TrimSpace(db)
+		if db == "" {
+			return
+		}
+		add(db)
+		add(db + "-wal")
+		add(db + "-shm")
+	}
+	if root := strings.TrimSpace(userRoot); root != "" {
+		addDB(filepath.Join(root, "sessions.db"))
+		add(filepath.Join(root, TrustStoreFileName))
+	}
+	if envTrust := strings.TrimSpace(os.Getenv("CORE_AGENT_TRUST_FILE")); envTrust != "" {
+		add(envTrust)
+	}
+	if sessionDBPath != "" {
+		addDB(sessionDBPath)
 	}
 	return out
 }

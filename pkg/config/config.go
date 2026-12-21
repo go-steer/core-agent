@@ -2324,6 +2324,16 @@ type MultiSessionConfig struct {
 	// shell execution runs as the daemon's OS user across all tenant
 	// sessions and requires an admin identity by default.
 	AllowNonAdminBash bool `json:"allow_non_admin_bash,omitempty"`
+
+	// MaxMode caps the highest permission mode a non-admin caller may
+	// switch a session into via POST /sessions/{id}/perms/mode on a
+	// multi-session daemon (#1749). Recognized values from most
+	// restrictive to most permissive: "plan", "ask", "auto",
+	// "acceptEdits", "yolo". Empty keeps the default ceiling
+	// ("acceptEdits" unless allow_non_admin_yolo is true). Setting
+	// max_mode to "ask" or "plan" prevents non-admin callers from
+	// switching to "acceptEdits" as well as "yolo".
+	MaxMode string `json:"max_mode,omitempty"`
 }
 
 // MultiSessionAuthConfig selects which Authenticator implementation
@@ -2745,6 +2755,15 @@ func (c *Config) validateMultiSession() error {
 		}
 		if c.Attach.MultiSession.ProxyUnprovisioned && len(c.Attach.MultiSession.ProxyIdentities) == 0 {
 			return errors.New("config: attach.multi_session.proxy_unprovisioned requires proxy_identities")
+		}
+	}
+	if m := c.Attach.MultiSession.MaxMode; m != "" {
+		switch m {
+		case PermissionModePlan, PermissionModeAsk, PermissionModeAuto, PermissionModeAcceptEdits, PermissionModeYolo:
+			// valid ceiling
+		default:
+			return fmt.Errorf("config: unknown attach.multi_session.max_mode %q (want one of %q, %q, %q, %q, %q)",
+				m, PermissionModePlan, PermissionModeAsk, PermissionModeAuto, PermissionModeAcceptEdits, PermissionModeYolo)
 		}
 	}
 	return nil

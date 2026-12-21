@@ -388,6 +388,11 @@ func (g *Gate) checkMutatingBash(ctx context.Context, key string, args map[strin
 	if denied, reason := IsBashDenied(cmd); denied {
 		return fmt.Errorf("bash refused: %s", reason)
 	}
+	if target := g.findBashControlPlaneTarget(ctx, cmd); target != "" {
+		if !g.HasLiveInteractivePrompter() {
+			return fmt.Errorf("bash denied: %q is a privilege-bearing control-plane file (%w); it can only be modified with an explicit interactive approval, which is unavailable in this session", target, ErrControlPlaneWrite)
+		}
+	}
 	if err := g.checkSandboxBash(ctx, cmd); err != nil {
 		return err
 	}
@@ -473,6 +478,9 @@ func (g *Gate) IsPreAllowedMutatingCall(ctx context.Context, toolName string, ar
 	if g.planFirstDenial(toolName, false) != nil {
 		return false
 	}
+	if g.Mode() == ModePlan {
+		return false
+	}
 	switch toolName {
 	case "bash":
 		return g.isPreAllowedBash(ctx, args)
@@ -494,6 +502,9 @@ func (g *Gate) isPreAllowedBash(ctx context.Context, args map[string]any) bool {
 		return false
 	}
 	if denied, _ := IsBashDenied(cmd); denied {
+		return false
+	}
+	if g.findBashControlPlaneTarget(ctx, cmd) != "" {
 		return false
 	}
 	if g.checkSandboxBash(ctx, cmd) != nil {

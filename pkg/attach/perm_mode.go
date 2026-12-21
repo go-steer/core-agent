@@ -95,6 +95,38 @@ func ParseRemotePermMode(s string) (permissions.Mode, error) {
 // PermModeEventAuthor and NewPermModeAuditEvent — is declared in
 // pkg/attach/wire and re-exported from wire.go.
 
+// permModeRank orders remote-settable permission modes from most restrictive
+// to most permissive for attach.multi_session.max_mode enforcement (#1749).
+func permModeRank(m permissions.Mode) int {
+	switch m {
+	case permissions.ModePlan:
+		return 0
+	case permissions.ModeAsk:
+		return 1
+	case permissions.ModeAuto:
+		return 2
+	case permissions.ModeAcceptEdits:
+		return 3
+	case permissions.ModeYolo:
+		return 4
+	default:
+		return 100
+	}
+}
+
+// nonAdminModeAllowed reports whether a non-admin caller on a multi-session
+// daemon is permitted to switch a session into mode, returning a descriptive
+// refusal message when blocked.
+func (h *handlers) nonAdminModeAllowed(mode permissions.Mode) (bool, string) {
+	if mode == permissions.ModeYolo && !h.allowNonAdminYolo {
+		return false, `perms/mode: switching to "yolo" on a multi-session daemon requires an admin identity (or attach.multi_session.allow_non_admin_yolo in config) because sessions share the daemon's OS user and working directory (#1355)`
+	}
+	if h.nonAdminMaxMode != "" && permModeRank(mode) > permModeRank(h.nonAdminMaxMode) {
+		return false, fmt.Sprintf("perms/mode: switching to %q exceeds attach.multi_session.max_mode %q on this multi-session daemon and requires an admin identity (#1749)", mode, h.nonAdminMaxMode)
+	}
+	return true, ""
+}
+
 // doPermMode — POST /perms/mode.
 func (h *handlers) doPermMode(w http.ResponseWriter, r *http.Request, entry *Entry) {
 	p, ok := entry.Agent.(PermModeController)
@@ -112,11 +144,13 @@ func (h *handlers) doPermMode(w http.ResponseWriter, r *http.Request, entry *Ent
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if mode == permissions.ModeYolo && h.enforceACL && !h.allowNonAdminYolo {
+	if h.enforceACL {
 		c, _ := auth.CallerFromContext(r.Context())
 		if !auth.Authorize(c, auth.ActionDaemonAdmin, auth.SessionACL{}) {
-			http.Error(w, "perms/mode: switching to \"yolo\" on a multi-session daemon requires an admin identity (or attach.multi_session.allow_non_admin_yolo in config) because sessions share the daemon's OS user and working directory (#1355)", http.StatusForbidden)
-			return
+			if allowed, msg := h.nonAdminModeAllowed(mode); !allowed {
+				http.Error(w, msg, http.StatusForbidden)
+				return
+			}
 		}
 	}
 	// Attribution comes from the authenticated context, like

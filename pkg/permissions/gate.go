@@ -585,10 +585,11 @@ func FromConfig(cfg *config.Config, projectRoot, userRoot string, prompter Promp
 	if err != nil {
 		return nil, fmt.Errorf("permissions: %w", err)
 	}
-	merged := make([]string, 0, len(builtin)+len(cfg.Permissions.Allow))
-	merged = append(merged, builtin...)
+	builtinNormal, builtinPathScoped := splitBuiltinReadOnlyRules(builtin)
+	merged := make([]string, 0, len(builtinNormal)+len(cfg.Permissions.Allow))
+	merged = append(merged, builtinNormal...)
 	merged = append(merged, cfg.Permissions.Allow...)
-	policy, err := NewPolicy(merged, cfg.Permissions.Deny)
+	policy, err := newPolicyWithPathScoped(merged, builtinPathScoped, cfg.Permissions.Deny)
 	if err != nil {
 		return nil, fmt.Errorf("permissions policy: %w", err)
 	}
@@ -657,8 +658,11 @@ func FromConfig(cfg *config.Config, projectRoot, userRoot string, prompter Promp
 	// @include refusal too. Add-only and idempotent.
 	g.ProtectCredentialFiles(cfg.CredentialFiles()...)
 	g.ProtectCredentialFiles(cfg.VCSCredentialFiles()...)
+	stateFiles := config.ProtectedStateFiles(userRoot, "")
+	g.ProtectCredentialFiles(stateFiles...)
 	childenv.WithholdFiles(cfg.CredentialFiles()...)
 	childenv.WithholdFiles(cfg.VCSCredentialFiles()...)
+	childenv.WithholdFiles(stateFiles...)
 	if len(cfg.Tools.Policies) > 0 {
 		classes := make(map[string]ToolClass, len(cfg.Tools.Policies))
 		for _, p := range cfg.Tools.Policies {
@@ -730,6 +734,9 @@ func (g *Gate) SetMode(m Mode) {
 	}
 	g.mu.Lock()
 	g.mode = m
+	if m == ModePlan {
+		g.clearSessionGrantsLocked()
+	}
 	if m != ModeYolo && g.mutatingMode == MutatingModeApply {
 		g.mutatingMode = MutatingModeRequireApproval
 	}
@@ -748,11 +755,22 @@ func (g *Gate) SwapMode(m Mode) (previous Mode) {
 	previous = g.mode
 	if valid {
 		g.mode = m
+		if m == ModePlan {
+			g.clearSessionGrantsLocked()
+		}
 		if m != ModeYolo && g.mutatingMode == MutatingModeApply {
 			g.mutatingMode = MutatingModeRequireApproval
 		}
 	}
 	return previous
+}
+
+// clearSessionGrantsLocked clears per-session standing grants when
+// transitioning into ModePlan so prior grants cannot bypass plan mode (#1749).
+func (g *Gate) clearSessionGrantsLocked() {
+	g.sessionAllow = make(map[string]struct{})
+	g.sessionAllowTools = make(map[string]struct{})
+	g.sessionAllowVerbs = make(map[string]struct{})
 }
 
 // switchableTo is whether a running gate may change into m: ValidateMode,
@@ -1168,15 +1186,25 @@ func (g *Gate) matchPolicy(tool, key string) Outcome {
 }
 
 func (g *Gate) matchPolicyInCtx(ctx context.Context, tool, key string) Outcome {
-	return g.matchPolicyInDir(tool, key, g.effectiveWorkDir(ctx))
+	var pathAllowed func(string) bool
+	if tool == "bash" {
+		pathAllowed = func(cmd string) bool {
+			return g.bashReadOnlyPathsAllowed(ctx, cmd)
+		}
+	}
+	return g.matchPolicyInDirWithPathCheck(tool, key, g.effectiveWorkDir(ctx), pathAllowed)
 }
 
 func (g *Gate) matchPolicyInDir(tool, key, baseDir string) Outcome {
-	shared := g.policy.matchInDir(tool, key, baseDir)
+	return g.matchPolicyInDirWithPathCheck(tool, key, baseDir, nil)
+}
+
+func (g *Gate) matchPolicyInDirWithPathCheck(tool, key, baseDir string, pathAllowed func(string) bool) Outcome {
+	shared := g.policy.matchInDirWithPathCheck(tool, key, baseDir, pathAllowed)
 	if g.sessionPolicy == nil || shared == OutcomeDeny {
 		return shared
 	}
-	switch g.sessionPolicy.matchInDir(tool, key, baseDir) {
+	switch g.sessionPolicy.matchInDirWithPathCheck(tool, key, baseDir, pathAllowed) {
 	case OutcomeDeny:
 		return OutcomeDeny
 	case OutcomeAllow:
@@ -1321,6 +1349,17 @@ func (g *Gate) checkBash(ctx context.Context, command string, args lazyArgs) err
 		if binary, native, hit := SearchShapedCommand(command); hit && g.nativeRegistered(native) {
 			return fmt.Errorf("bash refused: %s", SearchGateMessage(binary, native))
 		}
+	}
+	// Defense-in-depth control-plane protection for bash (#1749): parse
+	// redirection and mutating-verb targets via mvdan.cc/sh/v3 and route
+	// control-plane targets through checkControlPlaneWriteBash in every mode
+	// (including yolo and matching allow grants). Runs AFTER sandbox/search
+	// checks and checks config deny on the full command before prompting
+	// with the full command text. AST extraction complements OS sandboxing
+	// and is not a substitute for it against variable/glob indirection or
+	// arbitrary interpreters such as `python3 -c`.
+	if targets := g.findBashControlPlaneTargets(ctx, command); len(targets) > 0 {
+		return g.checkControlPlaneWriteBash(ctx, command, targets, args)
 	}
 	return g.gateRequest(ctx, PromptKindBash, "bash", command, "bash", command, "bash", false, args)
 }
@@ -1537,10 +1576,6 @@ func (g *Gate) checkFileWrite(ctx context.Context, toolName, path string, args l
 	if !access.Allows(AccessWrite) {
 		return g.promptForPath(ctx, toolName, path, AccessWrite)
 	}
-	if g.sessionToolAllowed(toolName) {
-		g.consumeMutationAuth(ctx, false)
-		return nil
-	}
 	return g.gateRequest(ctx, PromptKindFileWrite, toolName, path, toolName, path, toolName, false, args)
 }
 
@@ -1562,6 +1597,9 @@ func (g *Gate) checkControlPlaneWrite(ctx context.Context, toolName, path string
 	}
 	if g.matchPolicy(toolName, path) == OutcomeDeny {
 		return fmt.Errorf("%s denied by config policy: %q", toolName, path)
+	}
+	if g.Mode() == ModePlan {
+		return denial(ErrPlanMode, "%s denied: tool execution disabled in 'plan' mode — cycle the permission chip (Shift+Tab) to leave plan mode", toolName)
 	}
 	// An explicit operator approval carried through the durable write gate
 	// (RecordMutationVerdict or deferred live prompt for this exact path;
@@ -1634,17 +1672,92 @@ func (g *Gate) checkControlPlaneWrite(ctx context.Context, toolName, path string
 	return nil
 }
 
+// checkControlPlaneWriteBash applies elevated control-plane approval to a
+// bash command targeting one or more control-plane paths (#1749). It checks
+// plan-first, policy deny against both the full command and every target, and
+// ModePlan first, then prompts with the full command text so an operator
+// cannot be tricked into approving a hidden chained command.
+func (g *Gate) checkControlPlaneWriteBash(ctx context.Context, command string, targets []string, args lazyArgs) error {
+	if err := g.planFirstDenial("bash", false); err != nil {
+		return err
+	}
+	if g.matchPolicyInCtx(ctx, "bash", command) == OutcomeDeny {
+		return fmt.Errorf("bash denied by config policy: %q", command)
+	}
+	for _, target := range targets {
+		if g.matchPolicy("bash", target) == OutcomeDeny {
+			return fmt.Errorf("bash denied by config policy: %q", target)
+		}
+	}
+	if g.Mode() == ModePlan {
+		return denial(ErrPlanMode, "bash denied: tool execution disabled in 'plan' mode — cycle the permission chip (Shift+Tab) to leave plan mode")
+	}
+	targetSummary := strings.Join(targets, ", ")
+	prompter := g.currentPrompter()
+	if prompter == nil {
+		return fmt.Errorf("bash denied: %q is a privilege-bearing control-plane file (%w); it can only be modified with an explicit interactive approval, which is unavailable in this session. Edit it directly outside the agent if the change is intended", targetSummary, ErrControlPlaneWrite)
+	}
+	if g.Mode() == ModeAllow && g.matchPolicyInCtx(ctx, "bash", command) != OutcomeAllow {
+		return fmt.Errorf("bash requires an allowlist entry in 'allow' mode: %q", command)
+	}
+	requireLive := RequireLiveDeliveryFromContext(ctx) || g.isRequireLiveCall(ctx)
+	if requireLive {
+		ctx = WithRequireLiveDelivery(ctx)
+		if lp, ok := prompter.(livePrompter); ok && !lp.HasLiveSubscribers() {
+			return fmt.Errorf("bash denied: %q is a privilege-bearing control-plane file (%w); it can only be modified with an explicit interactive approval, which reached no live operator in this session", targetSummary, ErrControlPlaneWrite)
+		}
+	}
+	detail := fmt.Sprintf("modify control-plane file(s) %s via bash: %s", targetSummary, command)
+	if kind, refused := g.turnRefusal(PromptRequest{ToolName: "bash", Detail: detail}); refused {
+		return repeatRefusalError(kind, "bash", detail)
+	}
+	if g.autoRefuseEscalation && g.Mode() == ModeAuto {
+		req := PromptRequest{Kind: PromptKindControlPlaneWrite, ToolName: "bash", Detail: detail,
+			Ineligible: "control-plane writes are never the approver's to grant"}
+		g.rememberTurnRefusal(req, refusedNoPersonAsked)
+		return refusedEscalation(req)
+	}
+	approval, err := askApproval(ctx, prompter, PromptRequest{
+		Kind:        PromptKindControlPlaneWrite,
+		ToolName:    "bash",
+		Detail:      detail,
+		PersistTool: "bash",
+		PersistKey:  command,
+		Source:      SubagentSourceFromContext(ctx),
+		Access:      AccessWrite,
+		Args:        args.get(),
+	})
+	if err != nil {
+		if errors.Is(err, ErrPromptUndelivered) {
+			return fmt.Errorf("bash denied: %q is a privilege-bearing control-plane file (%w); it can only be modified with an explicit interactive approval, which reached no live operator in this session", targetSummary, ErrControlPlaneWrite)
+		}
+		return fmt.Errorf("permissions: %w", err)
+	}
+	if approval.Decision == DecisionDeny {
+		g.rememberTurnRefusal(PromptRequest{ToolName: "bash", Detail: detail}, refusedByDeny)
+		return denial(ErrDeniedByUser, "bash denied by user: control-plane write to %s.%s %s", targetSummary, operatorReason(approval), denyGuidance)
+	}
+	g.recordApproval("bash", command, DecisionAllowOnce, approval.By)
+	return nil
+}
+
 // args yields the call's full arguments as JSON, or is nil when the
 // call site does not pass them. It is evaluated only on the prompt
 // path, into PromptRequest.Args, and in ModeAuto a request without it
 // never goes to the approver (#1175).
 func (g *Gate) gateRequest(ctx context.Context, kind PromptKind, toolName, key, persistTool, persistKey, sessToolKey string, readOnly bool, args lazyArgs) error {
-	// Plan-first pre-check runs before mode/policy logic. Even
-	// ModeYolo respects it — the operator opted into "no actions
-	// before plan" by setting RequirePlanArtifact. Once a plan is
-	// recorded, this returns nil and normal flow resumes.
+	// Plan-first, explicit policy deny, and ModePlan all take precedence
+	// over allowlists, pre-authorizations, and session grants (#1749).
 	if err := g.planFirstDenial(toolName, readOnly); err != nil {
 		return err
+	}
+	policyOutcome := g.matchPolicyInCtx(ctx, toolName, key)
+	if policyOutcome == OutcomeDeny {
+		return fmt.Errorf("%s denied by config policy: %q", toolName, key)
+	}
+	mode := g.Mode()
+	if mode == ModePlan {
+		return denial(ErrPlanMode, "%s denied: tool execution disabled in 'plan' mode — cycle the permission chip (Shift+Tab) to leave plan mode", toolName)
 	}
 	preAuth := false
 	if !readOnly {
@@ -1654,10 +1767,7 @@ func (g *Gate) gateRequest(ctx context.Context, kind PromptKind, toolName, key, 
 			preAuth = g.consumeMutationAuth(ctx, false)
 		}
 	}
-	switch g.matchPolicyInCtx(ctx, toolName, key) {
-	case OutcomeDeny:
-		return fmt.Errorf("%s denied by config policy: %q", toolName, key)
-	case OutcomeAllow:
+	if policyOutcome == OutcomeAllow {
 		return nil
 	}
 	if preAuth {
@@ -1688,14 +1798,11 @@ func (g *Gate) gateRequest(ctx context.Context, kind PromptKind, toolName, key, 
 			}
 		}
 	}
-	mode := g.Mode()
 	switch mode {
 	case ModeYolo:
 		return nil
 	case ModeAllow:
 		return fmt.Errorf("%s requires an allowlist entry in 'allow' mode: %q", toolName, key)
-	case ModePlan:
-		return denial(ErrPlanMode, "%s denied: tool execution disabled in 'plan' mode — cycle the permission chip (Shift+Tab) to leave plan mode", toolName)
 	case ModeAcceptEdits:
 		// AcceptEdits auto-approves file-write tool calls (R-PERM-7
 		// "accept all edits" semantics). Everything else still goes
@@ -1729,12 +1836,15 @@ func (g *Gate) promptForPath(ctx context.Context, toolName, path string, op Acce
 	if err := g.planFirstDenial(toolName, false); err != nil {
 		return err
 	}
+	mode := g.Mode()
+	if mode == ModePlan {
+		return denial(ErrPlanMode, "%s denied: tool execution disabled in 'plan' mode (path %q)", toolName, path)
+	}
 	if op == AccessWrite && g.matchPolicy("path_scope", path) != OutcomeDeny {
 		if _, ok := g.consumeMutationAuthForPath(ctx, path, true); ok {
 			return nil
 		}
 	}
-	mode := g.Mode()
 	if mode == ModeYolo {
 		if op == AccessWrite {
 			return g.checkSandboxWorkspaceWrite(ctx, toolName, path)
@@ -1743,9 +1853,6 @@ func (g *Gate) promptForPath(ctx context.Context, toolName, path string, op Acce
 	}
 	if mode == ModeAllow {
 		return denial(ErrOutsideScope, "%s denied: path %q is outside scope and 'allow' mode does not prompt", toolName, path)
-	}
-	if mode == ModePlan {
-		return denial(ErrPlanMode, "%s denied: tool execution disabled in 'plan' mode (path %q)", toolName, path)
 	}
 	// AcceptEdits auto-allows in-workspace (and sandbox-permitted) writes
 	// without prompting. Out-of-workspace writes are confined by the execution

@@ -171,12 +171,12 @@ func (h *handlers) doPerms(w http.ResponseWriter, r *http.Request, entry *Entry)
 	if p, ok := entry.Agent.(PermsProvider); ok {
 		out = p.AttachPerms()
 	}
-	if h.enforceACL && !h.allowNonAdminYolo && len(out.SettableModes) > 0 {
+	if h.enforceACL && len(out.SettableModes) > 0 {
 		c, _ := auth.CallerFromContext(r.Context())
 		if !auth.Authorize(c, auth.ActionDaemonAdmin, auth.SessionACL{}) {
 			filtered := make([]string, 0, len(out.SettableModes))
 			for _, m := range out.SettableModes {
-				if m != string(permissions.ModeYolo) {
+				if allowed, _ := h.nonAdminModeAllowed(permissions.Mode(m)); allowed {
 					filtered = append(filtered, m)
 				}
 			}
@@ -210,6 +210,23 @@ func patternMatchesBash(pat string) bool {
 	return toolPrefix == "" || toolPrefix == "*" || toolPrefix == "bash"
 }
 
+// patternMatchesFileWrite reports whether a policy pattern could auto-allow
+// file-write tools (write_file, edit_file, delete_file, or unprefixed/wildcard),
+// which would bypass attach.multi_session.max_mode below acceptEdits (#1749).
+func patternMatchesFileWrite(pat string) bool {
+	trimmed := strings.TrimSpace(pat)
+	i := strings.Index(trimmed, ":")
+	if i <= 0 {
+		return true
+	}
+	toolPrefix := strings.TrimSpace(trimmed[:i])
+	switch toolPrefix {
+	case "", "*", "write_file", "edit_file", "delete_file":
+		return true
+	}
+	return false
+}
+
 func (h *handlers) doPermsMutation(w http.ResponseWriter, r *http.Request, entry *Entry, deny bool) {
 	p, ok := entry.Agent.(PermsController)
 	if !ok {
@@ -225,12 +242,16 @@ func (h *handlers) doPermsMutation(w http.ResponseWriter, r *http.Request, entry
 		http.Error(w, "patterns: empty list", http.StatusBadRequest)
 		return
 	}
-	if !deny && h.enforceACL && !h.allowNonAdminBash {
+	if !deny && h.enforceACL {
 		c, _ := auth.CallerFromContext(r.Context())
 		if !auth.Authorize(c, auth.ActionDaemonAdmin, auth.SessionACL{}) {
 			for _, pat := range body.Patterns {
-				if patternMatchesBash(pat) {
+				if !h.allowNonAdminBash && patternMatchesBash(pat) {
 					http.Error(w, fmt.Sprintf("perms/allow: pattern %q can allow bash execution, which requires an admin identity on a multi-session daemon (or attach.multi_session.allow_non_admin_bash in config) because sessions share the daemon's OS user (#1355)", pat), http.StatusForbidden)
+					return
+				}
+				if h.nonAdminMaxMode != "" && permModeRank(h.nonAdminMaxMode) < permModeRank(permissions.ModeAcceptEdits) && patternMatchesFileWrite(pat) {
+					http.Error(w, fmt.Sprintf("perms/allow: pattern %q can auto-allow file writes, which exceeds attach.multi_session.max_mode %q and requires an admin identity (#1749)", pat, h.nonAdminMaxMode), http.StatusForbidden)
 					return
 				}
 			}

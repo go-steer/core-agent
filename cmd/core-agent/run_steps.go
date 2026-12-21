@@ -40,6 +40,7 @@ import (
 	"github.com/go-steer/core-agent/v3/pkg/approval"
 	"github.com/go-steer/core-agent/v3/pkg/attach"
 	"github.com/go-steer/core-agent/v3/pkg/attachadapter"
+	"github.com/go-steer/core-agent/v3/pkg/childenv"
 	"github.com/go-steer/core-agent/v3/pkg/compose"
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/digest"
@@ -493,6 +494,14 @@ func stepApplyCLIAndTaskProfileOverrides(s *runState) int {
 	s.opts.attach = mergeAttachOpts(s.opts.attach, s.cfg.Attach, flagSet)
 	withholdDaemonCredentials(s.cfg, s.opts.attach.TokenEnv, os.Stderr)
 	withholdCredentialFiles(s.cfg, s.opts.attach.TokenFile) // #1201: before the first instruction load below
+	if dbPath, err := resolveSessionDBPath(s.opts.session.sessionDBPath); err == nil {
+		userHome, _ := os.UserHomeDir()
+		var coreHome string
+		if userHome != "" {
+			coreHome = filepath.Join(userHome, ".core-agent")
+		}
+		childenv.WithholdFiles(config.ProtectedStateFiles(coreHome, dbPath)...)
+	}
 	s.credentialsWithheld = true
 
 	attachToken, err := attachTokenIfUsed(s.opts.attach, os.Stderr)
@@ -751,6 +760,11 @@ func stepBuildPermissionGate(s *runState) int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "core-agent: %v\n", err)
 		return runner.ExitConfigError
+	}
+	if dbPath, err := resolveSessionDBPath(s.opts.session.sessionDBPath); err == nil {
+		stateFiles := config.ProtectedStateFiles(s.coreHome, dbPath)
+		template.ProtectCredentialFiles(stateFiles...)
+		childenv.WithholdFiles(stateFiles...)
 	}
 	template.SetGrantStore(&permissions.ConfigGrantStore{AgentsDir: s.agentsDir})
 	template.SetMutatingMode(approval.MutatingModeForConfig(s.cfg))
@@ -1793,6 +1807,7 @@ func (s *runState) bindAndServeAttachServer(attachReg *attach.SessionRegistry, a
 		AllowAnonymous:      s.cfg.Attach.MultiSession.AllowAnonymous,
 		AllowNonAdminYolo:   s.cfg.Attach.MultiSession.AllowNonAdminYolo,
 		AllowNonAdminBash:   s.cfg.Attach.MultiSession.AllowNonAdminBash,
+		NonAdminMaxMode:     permissions.Mode(s.cfg.Attach.MultiSession.MaxMode),
 		ProxyHeader:         s.cfg.Attach.MultiSession.AssertedCallerHeader,
 		SessionFactory:      sessionFactory,
 		Resumer:             sessionResumer,

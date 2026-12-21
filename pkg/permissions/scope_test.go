@@ -310,12 +310,21 @@ func TestPathScope_UserRootIsReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotUser, err := s.AccessFor(filepath.Join(user, "sessions.db"))
+	gotUser, err := s.AccessFor(filepath.Join(user, "AGENTS.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if gotUser != AccessRead {
-		t.Errorf("userRoot AccessFor = %v, want AccessRead (read-only to tools; #1354)", gotUser)
+		t.Errorf("userRoot AccessFor(AGENTS.md) = %v, want AccessRead (read-only to tools; #1354)", gotUser)
+	}
+	for _, protected := range []string{"sessions.db", "sessions.db-wal", "sessions.db-shm", "trusted_workspaces.json"} {
+		gotProtected, err := s.AccessFor(filepath.Join(user, protected))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotProtected != AccessNone {
+			t.Errorf("userRoot AccessFor(%s) = %v, want AccessNone (#1749)", protected, gotProtected)
+		}
 	}
 	gotProj, err := s.AccessFor(filepath.Join(proj, "main.go"))
 	if err != nil {

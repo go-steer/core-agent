@@ -15,6 +15,7 @@
 package permissions
 
 import (
+	"path/filepath"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
@@ -135,10 +136,12 @@ func literalWord(w *syntax.Word) (string, bool) {
 
 // safeEnvAssignmentKeys is the short list of harmless build/locale
 // environment variable names permitted as leading KEY=VAL assignments
-// on a command that rides a verb grant or safecmd check (#1356).
+// on a command that rides a verb grant or safecmd check (#1356, #1749).
+// GOWORK is deliberately excluded because pointing it at an attacker-
+// controlled go.work file redirects module resolution.
 var safeEnvAssignmentKeys = setOf(
 	"CGO_ENABLED", "GOOS", "GOARCH", "GOAMD64", "GOARM", "GOEXPERIMENT",
-	"GO111MODULE", "GOWORK", "TZ", "LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR", "TERM",
+	"GO111MODULE", "TZ", "LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR", "TERM",
 )
 
 // verbAutoAllowDenyTokens maps a command verb to the set of argv
@@ -425,14 +428,15 @@ func bashSafeForAutoAllow(command string) bool {
 	if !ok || !hasOnlySafeEnvAssigns(command) {
 		return false
 	}
-	if denied, hasProfile := verbAutoAllowDenyTokens[argv[0]]; hasProfile {
+	verb := filepath.Base(argv[0])
+	if denied, hasProfile := verbAutoAllowDenyTokens[verb]; hasProfile {
 		for _, tok := range argv[1:] {
 			if _, hit := denied[tok]; hit {
 				return false
 			}
 		}
 	}
-	if profile, hasProfile := verbAutoAllowProfiles[argv[0]]; hasProfile {
+	if profile, hasProfile := verbAutoAllowProfiles[verb]; hasProfile {
 		if !profile(argv[1:]) {
 			return false
 		}

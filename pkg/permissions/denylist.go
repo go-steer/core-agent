@@ -56,8 +56,12 @@
 package permissions
 
 import (
+	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // regexRule is a denylist entry: a regexp matched verbatim against the
@@ -85,6 +89,7 @@ var dangerousRmTargets = map[string]struct{}{
 	"/*":       {},
 	"~":        {},
 	"~/":       {},
+	"~/.":      {},
 	"~/*":      {},
 	"$HOME":    {},
 	"$HOME/":   {},
@@ -113,26 +118,80 @@ func IsBashDenied(command string) (denied bool, reason string) {
 	return false, ""
 }
 
-// checkDangerousRm returns a non-empty reason string if command is
-// `rm`-with-recursive-and-force pointed at a destructive target. The
-// flag parsing intentionally accepts any combination/order (-rf, -fr,
-// -Rfv, --recursive --force, etc.).
+// checkDangerousRm returns a non-empty reason string if command contains
+// `rm`-with-recursive-and-force pointed at a destructive target anywhere in
+// a simple or compound shell command (&&, ||, ;, |, subshells, wrappers,
+// or explicit binary paths such as /bin/rm; #1749). The flag parsing
+// intentionally accepts any combination/order (-rf, -fr, -Rfv,
+// --recursive --force, etc.).
 func checkDangerousRm(command string) string {
-	tokens := strings.Fields(strings.TrimSpace(command))
-	if len(tokens) < 3 || tokens[0] != "rm" {
+	return checkDangerousRmDepth(command, 0)
+}
+
+func checkDangerousRmDepth(command string, depth int) string {
+	if depth > 4 {
+		return ""
+	}
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := parser.Parse(strings.NewReader(command), "")
+	if err != nil {
+		return checkDangerousRmTokens(strings.Fields(strings.TrimSpace(command)))
+	}
+	var reason string
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if reason != "" {
+			return false
+		}
+		call, ok := node.(*syntax.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		tokens := make([]string, 0, len(call.Args))
+		for _, w := range call.Args {
+			tokens = append(tokens, denylistWordString(w))
+		}
+		tokens = unwrapCommandTokens(tokens)
+		if len(tokens) == 0 {
+			return true
+		}
+		if inner, ok := extractShellDashCScript(tokens); ok {
+			if r := checkDangerousRmDepth(inner, depth+1); r != "" {
+				reason = r
+				return false
+			}
+			return true
+		}
+		if r := checkDangerousRmTokens(tokens); r != "" {
+			reason = r
+			return false
+		}
+		return true
+	})
+	return reason
+}
+
+func checkDangerousRmTokens(tokens []string) string {
+	if len(tokens) < 3 || filepath.Base(strings.ReplaceAll(tokens[0], `\`, "")) != "rm" {
 		return ""
 	}
 	hasR, hasF := false, false
+	afterDash := false
 	var positional []string
 	for _, t := range tokens[1:] {
+		if afterDash {
+			positional = append(positional, t)
+			continue
+		}
 		switch {
+		case t == "--":
+			afterDash = true
 		case t == "--recursive":
 			hasR = true
 		case t == "--force":
 			hasF = true
 		case strings.HasPrefix(t, "--"):
 			// other long flags (e.g. --no-preserve-root) — ignored
-		case strings.HasPrefix(t, "-"):
+		case strings.HasPrefix(t, "-") && len(t) > 1:
 			for _, c := range t[1:] {
 				switch c {
 				case 'r', 'R':
@@ -149,9 +208,173 @@ func checkDangerousRm(command string) string {
 		return ""
 	}
 	for _, p := range positional {
-		if _, bad := dangerousRmTargets[p]; bad {
+		if isDangerousRmTarget(p) {
 			return "refuses to recursively delete the filesystem root or $HOME"
 		}
 	}
 	return ""
+}
+
+func isDangerousRmTarget(p string) bool {
+	if _, bad := dangerousRmTargets[p]; bad {
+		return true
+	}
+	if strings.HasPrefix(p, "/") {
+		cleaned := path.Clean(p)
+		if _, bad := dangerousRmTargets[cleaned]; bad {
+			return true
+		}
+	}
+	return false
+}
+
+// denylistWordString flattens a shell word for best-effort denylist
+// inspection, preserving literal text, quoted text, and $HOME/${HOME}.
+func denylistWordString(w *syntax.Word) string {
+	if w == nil {
+		return ""
+	}
+	var sb strings.Builder
+	for _, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			sb.WriteString(p.Value)
+		case *syntax.SglQuoted:
+			sb.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, inner := range p.Parts {
+				writeDenylistWordPart(&sb, inner)
+			}
+		default:
+			writeDenylistWordPart(&sb, part)
+		}
+	}
+	return sb.String()
+}
+
+func writeDenylistWordPart(sb *strings.Builder, part syntax.WordPart) {
+	switch p := part.(type) {
+	case *syntax.Lit:
+		sb.WriteString(p.Value)
+	case *syntax.ParamExp:
+		if p.Param != nil {
+			if p.Short {
+				sb.WriteByte('$')
+				sb.WriteString(p.Param.Value)
+			} else {
+				sb.WriteString("${")
+				sb.WriteString(p.Param.Value)
+				sb.WriteByte('}')
+			}
+		}
+	}
+}
+
+// unwrapCommandTokens strips common wrapper verbs (env, command, sudo,
+// nohup, nice, time, exec, builtin) and their leading flags/assignments.
+func unwrapCommandTokens(tokens []string) []string {
+	for len(tokens) > 0 {
+		base := filepath.Base(tokens[0])
+		switch base {
+		case "env":
+			i := 1
+			for i < len(tokens) {
+				t := tokens[i]
+				if t == "--" {
+					i++
+					break
+				}
+				if t == "-u" || t == "--unset" || t == "-C" || t == "--chdir" || t == "-S" || t == "--split-string" {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(t, "-") || (strings.Contains(t, "=") && !strings.HasPrefix(t, "/")) {
+					i++
+					continue
+				}
+				break
+			}
+			tokens = tokens[i:]
+		case "command", "builtin", "exec", "nohup", "time":
+			i := 1
+			for i < len(tokens) && strings.HasPrefix(tokens[i], "-") {
+				if tokens[i] == "--" {
+					i++
+					break
+				}
+				i++
+			}
+			tokens = tokens[i:]
+		case "nice":
+			i := 1
+			for i < len(tokens) {
+				t := tokens[i]
+				if t == "--" {
+					i++
+					break
+				}
+				if t == "-n" || t == "--adjustment" {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(t, "-") {
+					i++
+					continue
+				}
+				break
+			}
+			tokens = tokens[i:]
+		case "sudo":
+			i := 1
+			for i < len(tokens) {
+				t := tokens[i]
+				if t == "--" {
+					i++
+					break
+				}
+				if t == "-u" || t == "-g" || t == "-C" || t == "-h" || t == "-p" || t == "-r" || t == "-t" || t == "-U" {
+					i += 2
+					continue
+				}
+				if strings.HasPrefix(t, "-") || (strings.Contains(t, "=") && !strings.HasPrefix(t, "/")) {
+					i++
+					continue
+				}
+				break
+			}
+			tokens = tokens[i:]
+		default:
+			return tokens
+		}
+	}
+	return tokens
+}
+
+// extractShellDashCScript extracts the script string from `sh -c '...'`,
+// `bash -lc '...'`, and sibling POSIX shells.
+func extractShellDashCScript(tokens []string) (string, bool) {
+	if len(tokens) < 3 {
+		return "", false
+	}
+	switch filepath.Base(tokens[0]) {
+	case "sh", "bash", "dash", "zsh", "ash", "ksh":
+	default:
+		return "", false
+	}
+	for i := 1; i < len(tokens); i++ {
+		t := tokens[i]
+		if t == "--" {
+			return "", false
+		}
+		if t == "-c" || (strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") && strings.ContainsRune(t[1:], 'c')) {
+			if i+1 < len(tokens) {
+				return tokens[i+1], true
+			}
+			return "", false
+		}
+		if !strings.HasPrefix(t, "-") {
+			return "", false
+		}
+	}
+	return "", false
 }

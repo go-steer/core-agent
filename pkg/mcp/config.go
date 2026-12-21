@@ -302,6 +302,11 @@ func (s ServerSpec) Validate(name string) error {
 		if err := s.Auth.Validate(name); err != nil {
 			return err
 		}
+		if s.Auth != nil && s.Auth.GoogleOAuth != nil {
+			if err := validateGoogleOAuthURL(s.URL); err != nil {
+				return fmt.Errorf("mcp: server %q: %w", name, err)
+			}
+		}
 	case "":
 		return fmt.Errorf("mcp: server %q: transport is required (\"stdio\" or \"http\")", name)
 	default:
@@ -429,10 +434,11 @@ func loadOne(agentsDir string) (Servers, error) {
 // InterpolateEnv is retained as a delegating alias for pkg/agentenv.
 // The regex + resolver logic migrated to pkg/agentenv when the wider
 // ${env:VAR} substitution mechanism landed (#322); this file keeps the
-// symbol so lifecycle.go call sites don't need touching. New callers
-// should use agentenv.NewResolver to get manifest-aware interpolation
-// (fail-loud required checks, sensitive-value tracking, drift
-// diagnostics) rather than this bare-os.Getenv path.
+// symbol so lifecycle.go call sites don't need touching. Variables
+// registered with childenv.Withhold are never expanded (resolve to "").
+// New callers should use agentenv.NewResolver to get manifest-aware
+// interpolation (fail-loud required checks, sensitive-value tracking,
+// drift diagnostics) rather than this free-function path.
 func InterpolateEnv(s string) string { return agentenv.InterpolateEnv(s) }
 
 // InterpolateMap runs each value through InterpolateEnv. Used for

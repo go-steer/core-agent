@@ -30,8 +30,10 @@ import (
 )
 
 // applyWorkspaceTrust gates repo-supplied privileged capabilities in
-// agentsDir (#1353): stdio MCP servers, command hooks, permission modes
-// above "ask", rooted subagents, and external content_roots.
+// agentsDir (#1353, #1748): MCP servers (all transports), command hooks,
+// permission modes above "ask", permissions.auto, tools.policies,
+// safety.sandbox, custom providers, cost ceilings, rooted subagents,
+// and external content_roots.
 //
 // When the operator explicitly passed -c <path> on the CLI
 // (agentsDirFrom == agentsDirFromCfg), that config file was named by
@@ -53,8 +55,13 @@ func applyWorkspaceTrust(ctx context.Context, cfg *config.Config, agentsDir, dis
 		if err != nil {
 			return ctx, fmt.Errorf("workspace trust: %w", err)
 		}
-		if !discTrusted && len(discClamped) > 0 && send != nil {
-			send(fmt.Sprintf("workspace trust: %s is untrusted (%s); pass --trust to allow", discoveredAgentsDir, strings.Join(discClamped, "; ")))
+		if discTrusted {
+			ctx = mcp.WithTrustedAgentsDir(ctx, discoveredAgentsDir)
+		} else {
+			if len(discClamped) > 0 && send != nil {
+				send(fmt.Sprintf("workspace trust: %s is untrusted (%s); pass --trust to allow", discoveredAgentsDir, strings.Join(discClamped, "; ")))
+			}
+			ctx = mcp.WithUntrustedAgentsDir(ctx, discoveredAgentsDir)
 		}
 	}
 	if agentsDir == "" {

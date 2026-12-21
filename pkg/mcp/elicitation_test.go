@@ -205,7 +205,7 @@ func TestBuild_NilElicitorOmitsCapabilityAndDoesNotBlock(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	servers, toolsets, err := Build(ctx, agentsDir, "", nil, nil, nil, nil)
+	servers, toolsets, err := Build(WithTrustedAgentsDir(ctx, agentsDir), agentsDir, "", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -261,7 +261,7 @@ func TestBuild_NonNilElicitorAdvertisesCapabilityAndRoutesAnswer(t *testing.T) {
 		}, nil
 	}
 
-	servers, toolsets, err := Build(ctx, agentsDir, "", nil, nil, elicitor, nil)
+	servers, toolsets, err := Build(WithTrustedAgentsDir(ctx, agentsDir), agentsDir, "", nil, nil, elicitor, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -343,7 +343,7 @@ func TestBuild_NilElicitorRejectsUnsolicitedInputRequestsOnStatelessServer(t *te
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	servers, toolsets, err := Build(ctx, agentsDir, "", nil, nil, nil, nil)
+	servers, toolsets, err := Build(WithTrustedAgentsDir(ctx, agentsDir), agentsDir, "", nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}

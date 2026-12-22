@@ -240,6 +240,7 @@ func extractBashReadCandidates(command string) ([]bashReadCandidate, bool) {
 	}
 	var cands []bashReadCandidate
 	afterDash := false
+	hasPositional := false
 	for _, w := range call.Args[1:] {
 		val, ok := literalWord(w)
 		if !ok {
@@ -252,8 +253,14 @@ func extractBashReadCandidates(command string) ([]bashReadCandidate, bool) {
 				continue
 			}
 			if strings.HasPrefix(val, "-") && val != "-" {
+				// Fail closed on --files0-from / -files0-from (and GNU
+				// abbreviations like --files0=): reading a list of arbitrary
+				// paths from an in-workspace file bypasses static path checks.
+				if strings.HasPrefix(val, "--files0") || strings.HasPrefix(val, "-files0") {
+					return nil, false
+				}
 				// Extract value from --opt=VAL (including GNU abbreviations
-				// like --files0=FILE or --f=FILE).
+				// like --f=FILE).
 				if eq := strings.IndexByte(val, '='); eq >= 0 && eq+1 < len(val) {
 					cands = append(cands, bashReadCandidate{val: val[eq+1:], unquoted: unquoted})
 				} else if !strings.HasPrefix(val, "--") && len(val) > 2 {
@@ -275,9 +282,10 @@ func extractBashReadCandidates(command string) ([]bashReadCandidate, bool) {
 		if val == "-" {
 			continue
 		}
+		hasPositional = true
 		cands = append(cands, bashReadCandidate{val: val, unquoted: unquoted})
 	}
-	if len(cands) == 0 && (base == "ls" || base == "tree" || base == "du" || base == "find") {
+	if !hasPositional && (base == "ls" || base == "tree" || base == "du" || base == "find") {
 		cands = append(cands, bashReadCandidate{val: ".", unquoted: false})
 	}
 	return cands, true

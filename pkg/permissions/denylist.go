@@ -244,7 +244,7 @@ func denylistWordString(w *syntax.Word) string {
 	for _, part := range w.Parts {
 		switch p := part.(type) {
 		case *syntax.Lit:
-			sb.WriteString(p.Value)
+			sb.WriteString(unescapeShellLit(p.Value))
 		case *syntax.SglQuoted:
 			sb.WriteString(p.Value)
 		case *syntax.DblQuoted:
@@ -261,7 +261,7 @@ func denylistWordString(w *syntax.Word) string {
 func writeDenylistWordPart(sb *strings.Builder, part syntax.WordPart) {
 	switch p := part.(type) {
 	case *syntax.Lit:
-		sb.WriteString(p.Value)
+		sb.WriteString(unescapeShellLit(p.Value))
 	case *syntax.ParamExp:
 		if p.Param != nil {
 			if p.Short {
@@ -274,6 +274,24 @@ func writeDenylistWordPart(sb *strings.Builder, part syntax.WordPart) {
 			}
 		}
 	}
+}
+
+// unescapeShellLit strips unquoted bash backslash escapes (e.g. `config\.json`
+// -> `config.json`, `\rm` -> `rm`) so AST target extraction matches the path
+// the shell actually opens.
+func unescapeShellLit(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+		}
+		sb.WriteByte(s[i])
+	}
+	return sb.String()
 }
 
 // unwrapCommandTokens strips common wrapper verbs (env, command, sudo,
@@ -290,7 +308,25 @@ func unwrapCommandTokens(tokens []string) []string {
 					i++
 					break
 				}
-				if t == "-u" || t == "--unset" || t == "-C" || t == "--chdir" || t == "-S" || t == "--split-string" {
+				if t == "-S" || t == "--split-string" {
+					if i+1 < len(tokens) {
+						split := strings.Fields(tokens[i+1])
+						split = append(split, tokens[i+2:]...)
+						tokens = split
+						i = 0
+						continue
+					}
+					i++
+					break
+				}
+				if strings.HasPrefix(t, "--split-string=") {
+					split := strings.Fields(strings.TrimPrefix(t, "--split-string="))
+					split = append(split, tokens[i+1:]...)
+					tokens = split
+					i = 0
+					continue
+				}
+				if t == "-u" || t == "--unset" || t == "-C" || t == "--chdir" {
 					i = min(i+2, len(tokens))
 					continue
 				}

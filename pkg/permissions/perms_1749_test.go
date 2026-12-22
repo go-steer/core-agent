@@ -167,6 +167,7 @@ func TestAC3_BundleReadOnlyPathAwareBash(t *testing.T) {
 		// Surveyor incremental findings: backslash-escaped paths & bare short-flag filenames:
 		`cat ~/.core-agent/sessions\.db`,
 		`cat ~/.core-agent/trusted_workspaces\.json`,
+		`cat "./a\\b"`,
 		"grep -fcred-link ./README.md",
 		"grep -ifcred-link ./README.md",
 		"file -mcred-link ./README.md",

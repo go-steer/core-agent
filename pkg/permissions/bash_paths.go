@@ -120,11 +120,16 @@ func (g *Gate) bashReadOnlyPathsAllowed(ctx context.Context, command string) boo
 	return true
 }
 
-// hasUnsafeReadPathToken fails closed on unquoted shell glob/brace/escape
-// metacharacters (*, ?, [, {, }, \) that bash expands or unescapes after the
-// gate runs, and on ~user tilde forms that expandUser does not resolve.
+// hasUnsafeReadPathToken fails closed on unquoted shell glob/brace
+// metacharacters (*, ?, [, {, }) that bash expands after the gate runs, on
+// any backslash escape (which literalWord preserves un-unescaped in both
+// unquoted and double-quoted words), and on ~user tilde forms that expandUser
+// does not resolve.
 func hasUnsafeReadPathToken(raw string, unquoted bool) bool {
-	if unquoted && strings.ContainsAny(raw, `*?[{\}`) {
+	if strings.ContainsRune(raw, '\\') {
+		return true
+	}
+	if unquoted && strings.ContainsAny(raw, "*?[{}") {
 		return true
 	}
 	if strings.HasPrefix(raw, "~") && raw != "~" && !strings.HasPrefix(raw, "~/") {

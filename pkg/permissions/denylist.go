@@ -308,20 +308,9 @@ func unwrapCommandTokens(tokens []string) []string {
 					i++
 					break
 				}
-				if t == "-S" || t == "--split-string" {
-					if i+1 < len(tokens) {
-						split := strings.Fields(tokens[i+1])
-						split = append(split, tokens[i+2:]...)
-						tokens = split
-						i = 0
-						continue
-					}
-					i++
-					break
-				}
-				if strings.HasPrefix(t, "--split-string=") {
-					split := strings.Fields(strings.TrimPrefix(t, "--split-string="))
-					split = append(split, tokens[i+1:]...)
+				if splitStr, consumed, ok := envSplitStringArg(t, tokens, i); ok {
+					split := splitShellArgTokens(splitStr)
+					split = append(split, tokens[i+1+consumed:]...)
 					tokens = split
 					i = 0
 					continue
@@ -390,6 +379,52 @@ func unwrapCommandTokens(tokens []string) []string {
 		}
 	}
 	return tokens
+}
+
+// envSplitStringArg extracts the script payload from GNU env's -S / --split-string
+// forms, including attached short flags like -S'cmd args' and -iS'cmd args'.
+func envSplitStringArg(tok string, tokens []string, idx int) (val string, consumed int, ok bool) {
+	if tok == "-S" || tok == "--split-string" {
+		if idx+1 < len(tokens) {
+			return tokens[idx+1], 1, true
+		}
+		return "", 0, true
+	}
+	if strings.HasPrefix(tok, "--split-string=") {
+		return strings.TrimPrefix(tok, "--split-string="), 0, true
+	}
+	if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") {
+		if sIdx := strings.IndexByte(tok[1:], 'S'); sIdx >= 0 {
+			rest := tok[1+sIdx+1:]
+			if rest != "" {
+				return rest, 0, true
+			}
+			if idx+1 < len(tokens) {
+				return tokens[idx+1], 1, true
+			}
+			return "", 0, true
+		}
+	}
+	return "", 0, false
+}
+
+// splitShellArgTokens parses a quoted env -S payload with mvdan.cc/sh/v3 so
+// nested quotes (e.g. `env -S "sh -c 'rm -rf /'"`) stay intact.
+func splitShellArgTokens(script string) []string {
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	file, err := parser.Parse(strings.NewReader(script), "")
+	if err != nil || len(file.Stmts) == 0 {
+		return strings.Fields(script)
+	}
+	call, ok := file.Stmts[0].Cmd.(*syntax.CallExpr)
+	if !ok {
+		return strings.Fields(script)
+	}
+	out := make([]string, 0, len(call.Args))
+	for _, w := range call.Args {
+		out = append(out, denylistWordString(w))
+	}
+	return out
 }
 
 // extractShellDashCScript extracts the script string from `sh -c '...'`,

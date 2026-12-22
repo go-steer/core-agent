@@ -73,8 +73,9 @@ func splitBuiltinReadOnlyRules(patterns []string) (normal, pathScoped []string) 
 // shell word was unquoted (and therefore subject to bash glob, brace, or tilde
 // expansion).
 type bashReadCandidate struct {
-	val      string
-	unquoted bool
+	val               string
+	unquoted          bool
+	hasEscapableSlash bool // true when `\` appears in unquoted Lit or DblQuoted (not SglQuoted)
 }
 
 // bashReadOnlyPathsAllowed parses a simple literal bash command with
@@ -91,7 +92,7 @@ func (g *Gate) bashReadOnlyPathsAllowed(ctx context.Context, command string) boo
 	}
 	wt := IsolatedWorktreeFromContext(ctx)
 	for _, c := range cands {
-		if hasUnsafeReadPathToken(c.val, c.unquoted) {
+		if hasUnsafeReadPathToken(c.val, c.unquoted, c.hasEscapableSlash) {
 			return false
 		}
 		target := g.resolveBashPath(ctx, c.val)
@@ -122,11 +123,11 @@ func (g *Gate) bashReadOnlyPathsAllowed(ctx context.Context, command string) boo
 
 // hasUnsafeReadPathToken fails closed on unquoted shell glob/brace
 // metacharacters (*, ?, [, {, }) that bash expands after the gate runs, on
-// any backslash escape (which literalWord preserves un-unescaped in both
-// unquoted and double-quoted words), and on ~user tilde forms that expandUser
-// does not resolve.
-func hasUnsafeReadPathToken(raw string, unquoted bool) bool {
-	if strings.ContainsRune(raw, '\\') {
+// backslash escapes outside single quotes (which literalWord preserves
+// un-unescaped in unquoted and double-quoted words), and on ~user tilde forms
+// that expandUser does not resolve.
+func hasUnsafeReadPathToken(raw string, unquoted, hasEscapableSlash bool) bool {
+	if hasEscapableSlash && strings.ContainsRune(raw, '\\') {
 		return true
 	}
 	if unquoted && strings.ContainsAny(raw, "*?[{}") {
@@ -240,29 +241,30 @@ func extractBashReadCandidates(command string) ([]bashReadCandidate, bool) {
 	}
 	var cands []bashReadCandidate
 	afterDash := false
-	hasPositional := false
 	for _, w := range call.Args[1:] {
 		val, ok := literalWord(w)
 		if !ok {
 			return nil, false
 		}
 		unquoted := wordHasUnquotedLit(w)
+		escapableSlash := wordHasEscapableBackslash(w)
 		if !afterDash {
 			if val == "--" {
 				afterDash = true
 				continue
 			}
 			if strings.HasPrefix(val, "-") && val != "-" {
-				// Fail closed on --files0-from / -files0-from (and GNU
-				// abbreviations like --files0=): reading a list of arbitrary
-				// paths from an in-workspace file bypasses static path checks.
-				if strings.HasPrefix(val, "--files0") || strings.HasPrefix(val, "-files0") {
+				// Fail closed on --files0-from / -files0-from (including GNU
+				// getopt unambiguous abbreviations like --fi= on sort/wc/du):
+				// reading a list of arbitrary paths from a workspace file
+				// bypasses static path checks.
+				if strings.HasPrefix(val, "--fi") || strings.HasPrefix(val, "-files0") ||
+					((base == "wc" || base == "du" || base == "sort") && strings.HasPrefix(val, "--f")) {
 					return nil, false
 				}
-				// Extract value from --opt=VAL (including GNU abbreviations
-				// like --f=FILE).
+				// Extract value from --opt=VAL (including GNU abbreviations).
 				if eq := strings.IndexByte(val, '='); eq >= 0 && eq+1 < len(val) {
-					cands = append(cands, bashReadCandidate{val: val[eq+1:], unquoted: unquoted})
+					cands = append(cands, bashReadCandidate{val: val[eq+1:], unquoted: unquoted, hasEscapableSlash: escapableSlash})
 				} else if !strings.HasPrefix(val, "--") && len(val) > 2 {
 					// Short flag cluster with possible attached path/filename/glob
 					// (e.g. -fcred-link, -ifcred-link, -bf/etc/shadow, -bf../secret):
@@ -270,7 +272,7 @@ func extractBashReadCandidates(command string) ([]bashReadCandidate, bool) {
 					// neither bare filenames nor clustered flags can smuggle a
 					// symlink, credential file, or out-of-scope path.
 					for i := 2; i < len(val); i++ {
-						cands = append(cands, bashReadCandidate{val: val[i:], unquoted: unquoted})
+						cands = append(cands, bashReadCandidate{val: val[i:], unquoted: unquoted, hasEscapableSlash: escapableSlash})
 						if val[i] == '/' || val[i] == '~' || val[i] == '.' {
 							break
 						}
@@ -282,13 +284,37 @@ func extractBashReadCandidates(command string) ([]bashReadCandidate, bool) {
 		if val == "-" {
 			continue
 		}
-		hasPositional = true
-		cands = append(cands, bashReadCandidate{val: val, unquoted: unquoted})
+		cands = append(cands, bashReadCandidate{val: val, unquoted: unquoted, hasEscapableSlash: escapableSlash})
 	}
-	if !hasPositional && (base == "ls" || base == "tree" || base == "du" || base == "find") {
+	// Always check "." for directory-defaulting verbs (ls, tree, du, find):
+	// in a normal workspace "." passes trivially, and when projectRoot is
+	// $HOME or "/" it ensures `find -maxdepth 3` / `tree -L 2` / `ls -la`
+	// still hit dirContainsProtectedCredentialFile.
+	if base == "ls" || base == "tree" || base == "du" || base == "find" {
 		cands = append(cands, bashReadCandidate{val: ".", unquoted: false})
 	}
 	return cands, true
+}
+
+// wordHasEscapableBackslash reports whether w contains a backslash inside an
+// unquoted *syntax.Lit or *syntax.DblQuoted part (where bash processes escapes,
+// unlike *syntax.SglQuoted where backslashes are literal).
+func wordHasEscapableBackslash(w *syntax.Word) bool {
+	for _, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if strings.ContainsRune(p.Value, '\\') {
+				return true
+			}
+		case *syntax.DblQuoted:
+			for _, inner := range p.Parts {
+				if lit, ok := inner.(*syntax.Lit); ok && strings.ContainsRune(lit.Value, '\\') {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // wordHasUnquotedLit reports whether w contains any unquoted *syntax.Lit part.

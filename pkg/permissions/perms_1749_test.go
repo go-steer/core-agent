@@ -199,6 +199,7 @@ func TestAC3_BundleReadOnlyPathAwareBash(t *testing.T) {
 		"pwd",
 		"find . -name '*.go'",
 		"grep -E 'a{2}' ./README.md",
+		`grep '\d+' ./README.md`,
 	}
 	for _, cmd := range mustAllow {
 		if err := g.CheckBash(ctx, cmd); err != nil {
@@ -474,6 +475,7 @@ func TestAC6_DangerousRmCompoundAndBasename(t *testing.T) {
 		`\env rm -rf /`,
 		`\sh -c 'rm -rf /'`,
 		`env -S 'rm -rf /'`,
+		`env -iS"sh -c 'rm -rf /'"`,
 	}
 	for _, cmd := range denied {
 		if ok, _ := IsBashDenied(cmd); !ok {

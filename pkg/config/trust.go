@@ -645,11 +645,14 @@ func hasLooseningSandbox(sb *SandboxConfig) bool {
 	if sb == nil {
 		return false
 	}
-	return strings.TrimSpace(sb.Mode) == "off" ||
-		strings.TrimSpace(sb.Driver) == "policy" ||
+	mode := strings.TrimSpace(sb.Mode)
+	driver := strings.TrimSpace(sb.Driver)
+	return (mode != "" && mode != SandboxModeAuto && mode != SandboxModeEnforce) ||
+		(driver != "" && driver != SandboxDriverAuto) ||
 		len(sb.WritablePaths) > 0 ||
 		strings.TrimSpace(sb.ContainerImage) != "" ||
-		strings.TrimSpace(sb.ContainerRuntime) != ""
+		strings.TrimSpace(sb.ContainerRuntime) != "" ||
+		sb.ScopeChildren
 }
 
 func isCustomProviderName(cfg *Config, provider string) bool {
@@ -842,15 +845,16 @@ func clampSecurityConfig(cfg *Config) []string {
 	if hasLooseningSandbox(cfg.Safety.Sandbox) {
 		clamped = append(clamped, "clamped loosening safety.sandbox fields")
 		sbCopy := *cfg.Safety.Sandbox
-		if strings.TrimSpace(sbCopy.Mode) == "off" {
+		if m := strings.TrimSpace(sbCopy.Mode); m != SandboxModeAuto && m != SandboxModeEnforce {
 			sbCopy.Mode = ""
 		}
-		if strings.TrimSpace(sbCopy.Driver) == "policy" {
+		if d := strings.TrimSpace(sbCopy.Driver); d != SandboxDriverAuto {
 			sbCopy.Driver = ""
 		}
 		sbCopy.WritablePaths = nil
 		sbCopy.ContainerImage = ""
 		sbCopy.ContainerRuntime = ""
+		sbCopy.ScopeChildren = false
 		if sbCopy.Mode == "" && sbCopy.Driver == "" && sbCopy.Network == "" && !sbCopy.ScopeChildren {
 			cfg.Safety.Sandbox = nil
 		} else {

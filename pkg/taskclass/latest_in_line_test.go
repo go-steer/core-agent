@@ -54,6 +54,14 @@ var deferredPromotions = map[string]deferredPromotion{
 			"meantime; pin it with --model gemini-3.8-flash to do the UAT. Promote " +
 			"and drop this entry once that passes — go-steer/core-agent#936.",
 	},
+	"claude-opus-5-5": {
+		Newer: "claude-opus-5-6",
+		Why:   "added in core-models v0.17.3 pricing refresh ahead of v3.3.1; defer default promotion out of the pricing bump pending live UAT and an explicit promotion PR (#259)",
+	},
+	"claude-sonnet-5-5": {
+		Newer: "claude-sonnet-5-6",
+		Why:   "added in core-models v0.17.3 pricing refresh ahead of v3.3.1; defer default promotion out of the pricing bump pending live UAT and an explicit promotion PR (#259)",
+	},
 }
 
 // TestModelForTier_ReturnsLatestInLine enforces the policy documented on

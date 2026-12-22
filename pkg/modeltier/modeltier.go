@@ -183,6 +183,10 @@ func Classify(modelID string) string {
 	// classifies them the same way.
 	case containsAny(m, "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"):
 		return TierFrontier
+	// Gemini Helium: mid-tier model ($1.50/$7.50 per MTok, 1M window,
+	// priced from core-models v0.17.3); not a default.
+	case containsAny(m, "gemini-helium"):
+		return TierMid
 	// gemini-3.5-flash was Google's headline agentic release at I/O
 	// 2026 (May 20, 2026). Beats gemini-3.1-pro on agent + coding
 	// benchmarks per Google's own scorecards; pitched as the default

@@ -1,0 +1,1 @@
+- **Permissions & multi-session:** Path-scope `read_only` bash allows, enforce control-plane checks on bash targets, protect `sessions.db*`/`trusted_workspaces.json`, fix `ModePlan`/deny precedence, and add multi-session ceilings ([#1749](https://github.com/go-steer/core-agent/issues/1749))

@@ -226,24 +226,39 @@ func (s *PathScope) AccessFor(path string) (Access, error) {
 		return AccessNone, nil
 	}
 
-	isUserCoreAgent := slices.Contains(splitPathComponents(abs), userCoreAgentDirName)
+	isUserCoreAgent := slices.ContainsFunc(splitPathComponents(abs), func(p string) bool {
+		return strings.EqualFold(p, userCoreAgentDirName)
+	})
+	protectedUserState := isProtectedUserCoreAgentFile(abs)
 	for _, root := range s.rwRoots {
 		if isInside(abs, root) {
-			if isUserCoreAgent && !slices.Contains(splitPathComponents(root), userCoreAgentDirName) {
+			if isUserCoreAgent && !slices.ContainsFunc(splitPathComponents(root), func(p string) bool {
+				return strings.EqualFold(p, userCoreAgentDirName)
+			}) {
+				if protectedUserState {
+					return AccessNone, nil
+				}
 				return AccessRead, nil
+			}
+			if protectedUserState {
+				return AccessNone, nil
 			}
 			return AccessReadWrite, nil
 		}
 	}
 	// Longest-prefix wins: track the best match's pattern length so a
 	// narrower /a/b:rw beats a broader /a:r when resolving /a/b/foo.
-	// User-global roots (~/.core-agent) are read-only to tools (#1354).
+	// User-global roots (~/.core-agent) are read-only to tools (#1354),
+	// except session DB and workspace trust store files which never get
+	// automatic AccessRead (#1749).
 	best := AccessNone
 	bestLen := -1
-	for _, root := range s.userRoots {
-		if isInside(abs, root) && len(root) > bestLen {
-			best = AccessRead
-			bestLen = len(root)
+	if !protectedUserState {
+		for _, root := range s.userRoots {
+			if isInside(abs, root) && len(root) > bestLen {
+				best = AccessRead
+				bestLen = len(root)
+			}
 		}
 	}
 	for _, e := range s.allow {
@@ -347,6 +362,21 @@ func isInside(path, root string) bool {
 		return false
 	}
 	return !strings.HasPrefix(rel, "..") && rel != ".."
+}
+
+// isProtectedUserCoreAgentFile reports whether abs is a sensitive runtime
+// state or workspace-trust file under ~/.core-agent (sessions.db, its SQLite
+// -wal/-shm sidecars, or trusted_workspaces.json) that must never receive
+// automatic AccessRead from PathScope's userRoot (#1749).
+func isProtectedUserCoreAgentFile(abs string) bool {
+	parts := splitPathComponents(abs)
+	if !slices.ContainsFunc(parts, func(p string) bool { return strings.EqualFold(p, userCoreAgentDirName) }) {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(abs))
+	return base == "sessions.db" ||
+		strings.HasPrefix(base, "sessions.db-") ||
+		base == "trusted_workspaces.json"
 }
 
 func matchesPattern(path, pattern string) bool {

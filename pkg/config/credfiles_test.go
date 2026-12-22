@@ -60,3 +60,37 @@ func TestCredentialFilesIncludeTheAttachTokenFile(t *testing.T) {
 		t.Errorf("CredentialFiles() = %v", got)
 	}
 }
+
+func TestProtectedStateFiles(t *testing.T) {
+	t.Setenv("CORE_AGENT_TRUST_FILE", "/custom/trust.json")
+	got := ProtectedStateFiles("/home/u/.core-agent", "/var/lib/custom.db")
+	want := []string{
+		"/home/u/.core-agent/sessions.db",
+		"/home/u/.core-agent/sessions.db-wal",
+		"/home/u/.core-agent/sessions.db-shm",
+		"/home/u/.core-agent/trusted_workspaces.json",
+		"/custom/trust.json",
+		"/var/lib/custom.db",
+		"/var/lib/custom.db-wal",
+		"/var/lib/custom.db-shm",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("ProtectedStateFiles() = %v, want %v", got, want)
+	}
+}
+
+func TestValidateMultiSessionMaxMode(t *testing.T) {
+	t.Parallel()
+	for _, valid := range []string{"", "plan", "ask", "auto", "acceptEdits", "yolo"} {
+		c := DefaultConfig()
+		c.Attach.MultiSession.MaxMode = valid
+		if err := c.Validate(); err != nil {
+			t.Errorf("MaxMode=%q rejected: %v", valid, err)
+		}
+	}
+	c := DefaultConfig()
+	c.Attach.MultiSession.MaxMode = "invalid"
+	if err := c.Validate(); err == nil {
+		t.Error("invalid MaxMode was accepted")
+	}
+}

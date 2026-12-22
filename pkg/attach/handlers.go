@@ -30,6 +30,7 @@ import (
 
 	"github.com/go-steer/core-agent/v3/pkg/attach/wire"
 	"github.com/go-steer/core-agent/v3/pkg/auth"
+	"github.com/go-steer/core-agent/v3/pkg/permissions"
 )
 
 // DefaultMaxInjectBytes is the default cap on the POST /inject and
@@ -73,6 +74,7 @@ type handlers struct {
 	enforceACL        bool
 	allowNonAdminYolo bool
 	allowNonAdminBash bool
+	nonAdminMaxMode   permissions.Mode
 	// factory, when non-nil, enables the POST /sessions endpoint.
 	// Set from Options.SessionFactory by the Server constructor.
 	factory SessionFactory

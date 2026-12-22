@@ -36,6 +36,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -194,13 +195,46 @@ func ApproverContextFromContext(ctx context.Context) (ApproverContext, bool) {
 }
 
 // controlPlaneMentions are the substrings that keep a call away from
-// the approver however the recipe's eligible list reads (decision 4).
-// The gate's own control-plane check only sees file-tool paths, so
-// `sed -i … .agents/config.json` would otherwise reach the approver as
-// an ordinary bash prompt.
-var controlPlaneMentions = []string{
-	controlPlaneDirName + "/config.json",
-	controlPlaneDirName + "/mcp.json",
+// the approver however the recipe's eligible list reads (decision 4, #1749).
+// Derived in lockstep with controlplane.go so every boot-loaded file,
+// subtree, instruction file, user runtime directory, and git metadata
+// target escalates to a person rather than the approver model.
+var controlPlaneMentions = buildControlPlaneMentions()
+
+func buildControlPlaneMentions() []string {
+	var out []string
+	var basenames []string
+	for name := range controlPlaneBasenames {
+		basenames = append(basenames, name)
+	}
+	slices.Sort(basenames)
+	for _, name := range basenames {
+		out = append(out, controlPlaneDirName+"/"+name)
+	}
+	var subtrees []string
+	for sub := range controlPlaneAgentsSubtrees {
+		subtrees = append(subtrees, sub)
+	}
+	slices.Sort(subtrees)
+	for _, sub := range subtrees {
+		out = append(out, controlPlaneDirName+"/"+sub)
+	}
+	var insts []string
+	for inst := range controlPlaneInstructionBasenames {
+		insts = append(insts, inst)
+	}
+	slices.Sort(insts)
+	out = append(out, insts...)
+	out = append(out,
+		".git/hooks",
+		".git/config",
+		".gitattributes",
+		".gitmodules",
+		"mcp.json",
+		userCoreAgentDirName+"/",
+		"AGENTS.d",
+	)
+	return out
 }
 
 // protectedMentions builds the never-list substrings for a gate: the

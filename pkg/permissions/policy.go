@@ -46,8 +46,9 @@ type Policy struct {
 }
 
 type rule struct {
-	tool string // empty = applies to all tools
-	pat  string // glob pattern
+	tool       string // empty = applies to all tools
+	pat        string // glob pattern
+	pathScoped bool   // true for built-in BundleReadOnly file-reading bash rules (#1749)
 }
 
 // NewPolicy parses the configured allow/deny patterns. Bad patterns
@@ -109,13 +110,39 @@ func (p *Policy) Match(tool, key string) Outcome {
 	return p.matchInDir(tool, key, "")
 }
 
+func newPolicyWithPathScoped(allow, pathScopedAllow, deny []string) (*Policy, error) {
+	psa, err := parseRules(pathScopedAllow)
+	if err != nil {
+		return nil, err
+	}
+	for i := range psa {
+		psa[i].pathScoped = true
+	}
+	a, err := parseRules(allow)
+	if err != nil {
+		return nil, err
+	}
+	d, err := parseRules(deny)
+	if err != nil {
+		return nil, err
+	}
+	combined := make([]rule, 0, len(psa)+len(a))
+	combined = append(combined, psa...)
+	combined = append(combined, a...)
+	return &Policy{allow: combined, deny: d}, nil
+}
+
 func (p *Policy) matchInDir(tool, key, baseDir string) Outcome {
+	return p.matchInDirWithPathCheck(tool, key, baseDir, nil)
+}
+
+func (p *Policy) matchInDirWithPathCheck(tool, key, baseDir string, pathAllowed func(string) bool) Outcome {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	if matchAny(p.deny, tool, key) {
 		return OutcomeDeny
 	}
-	if matchAnyAllowInDir(p.allow, tool, key, baseDir) {
+	if matchAnyAllowInDir(p.allow, tool, key, baseDir, pathAllowed) {
 		return OutcomeAllow
 	}
 	return OutcomeUnmatched
@@ -163,7 +190,7 @@ func (p *Policy) AddDeny(patterns []string) error {
 
 func containsRule(rs []rule, r rule) bool {
 	for _, existing := range rs {
-		if existing.tool == r.tool && existing.pat == r.pat {
+		if existing.tool == r.tool && existing.pat == r.pat && existing.pathScoped == r.pathScoped {
 			return true
 		}
 	}
@@ -237,30 +264,71 @@ func matchAny(rules []rule, tool, key string) bool {
 // The safecmd result is computed at most once per Match call and only
 // when an open-prefix bash rule actually matches, so the parser cost
 // is not paid on the hot path for non-bash tools.
-func matchAnyAllowInDir(rules []rule, tool, key, baseDir string) bool {
+func matchAnyAllowInDir(rules []rule, tool, key, baseDir string, pathAllowed func(string) bool) bool {
 	safeComputed, safe := false, false
+	pathComputed, pathOK := false, false
 	for _, r := range rules {
 		if r.tool != "" && r.tool != tool {
 			continue
 		}
 		if r.pat == key && !hasGlobEscape(r.pat) {
-			return true // exact match: unchanged semantics
+			if !r.pathScoped || pathAllowed == nil {
+				return true // exact match: unchanged semantics
+			}
+			if !pathComputed {
+				pathOK = pathAllowed(key)
+				pathComputed = true
+			}
+			if pathOK {
+				return true
+			}
+			continue
 		}
 		if !globMatchAllow(r.pat, key, baseDir, tool == "bash") {
 			continue
 		}
-		if tool != "bash" || !isOpenPrefixPattern(r.pat) {
+		if tool == "bash" && hasUnescapedGlob(r.pat) {
+			if !safeComputed {
+				safe = bashSafeForAutoAllow(key)
+				safeComputed = true
+			}
+			if !safe {
+				// Unsafe command matched a wildcard bash rule: keep scanning —
+				// a later exact rule may still legitimately match.
+				continue
+			}
+		}
+		if r.pathScoped && pathAllowed != nil {
+			if !pathComputed {
+				pathOK = pathAllowed(key)
+				pathComputed = true
+			}
+			if !pathOK {
+				// Out-of-scope or credential path matched a path-scoped built-in
+				// read_only rule: keep scanning in case an explicit operator rule
+				// allows it.
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// hasUnescapedGlob reports whether pattern contains any unescaped glob
+// metacharacter (*, ?, or [). Escaped literals produced by escapeGlob
+// return false so operator "allow always" grants for an exact command
+// keep matching only that exact command (#1179, #1749).
+func hasUnescapedGlob(pattern string) bool {
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] == '\\' && i+1 < len(pattern) {
+			i++
+			continue
+		}
+		switch pattern[i] {
+		case '*', '?', '[':
 			return true
 		}
-		if !safeComputed {
-			safe = bashSafeForAutoAllow(key)
-			safeComputed = true
-		}
-		if safe {
-			return true
-		}
-		// Unsafe command matched an open-prefix rule: keep scanning —
-		// a later exact rule may still legitimately match.
 	}
 	return false
 }

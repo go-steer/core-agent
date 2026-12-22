@@ -84,12 +84,17 @@ type controlPlaneRule struct {
 }
 
 // controlPlaneRules is the declarative list of everything the boot
-// path loads plus `.git/**` host hooks/config (#1354).
+// path loads plus `.git/**`, `.gitattributes`, and `.gitmodules` host
+// hooks/config (#1354, #1749). All comparisons ignore letter case
+// (strings.EqualFold) so case-insensitive filesystems (macOS APFS/HFS+)
+// cannot bypass protection via `.Git/config` or `agents.md`.
 var controlPlaneRules = []controlPlaneRule{
 	{
 		name: "git-metadata",
-		match: func(parts []string, _ string) bool {
-			return slices.Contains(parts, ".git")
+		match: func(parts []string, base string) bool {
+			return containsFold(parts, ".git") ||
+				strings.EqualFold(base, ".gitattributes") ||
+				strings.EqualFold(base, ".gitmodules")
 		},
 	},
 	{
@@ -98,24 +103,24 @@ var controlPlaneRules = []controlPlaneRule{
 			// Covers .agents/mcp.json, ~/.agents/mcp.json,
 			// ~/.core-agent/mcp.json, and any rooted declarative
 			// subagent's <root>/mcp.json.
-			return base == "mcp.json"
+			return strings.EqualFold(base, "mcp.json")
 		},
 	},
 	{
 		name: "agents-boot-files",
 		match: func(parts []string, base string) bool {
-			if _, ok := controlPlaneBasenames[base]; !ok {
+			if !inSetFold(controlPlaneBasenames, base) {
 				return false
 			}
-			return len(parts) >= 2 && parts[len(parts)-2] == controlPlaneDirName
+			return len(parts) >= 2 && strings.EqualFold(parts[len(parts)-2], controlPlaneDirName)
 		},
 	},
 	{
 		name: "agents-boot-subtrees",
 		match: func(parts []string, _ string) bool {
 			for i := 0; i+1 < len(parts); i++ {
-				if parts[i] == controlPlaneDirName {
-					if _, ok := controlPlaneAgentsSubtrees[parts[i+1]]; ok {
+				if strings.EqualFold(parts[i], controlPlaneDirName) {
+					if inSetFold(controlPlaneAgentsSubtrees, parts[i+1]) {
 						return true
 					}
 				}
@@ -126,18 +131,33 @@ var controlPlaneRules = []controlPlaneRule{
 	{
 		name: "boot-instructions",
 		match: func(parts []string, base string) bool {
-			if _, ok := controlPlaneInstructionBasenames[base]; ok {
+			if inSetFold(controlPlaneInstructionBasenames, base) {
 				return true
 			}
-			return slices.Contains(parts, "AGENTS.d")
+			return containsFold(parts, "AGENTS.d")
 		},
 	},
 	{
 		name: "user-core-agent-tree",
 		match: func(parts []string, _ string) bool {
-			return slices.Contains(parts, userCoreAgentDirName)
+			return containsFold(parts, userCoreAgentDirName)
 		},
 	},
+}
+
+func containsFold(parts []string, target string) bool {
+	return slices.ContainsFunc(parts, func(p string) bool {
+		return strings.EqualFold(p, target)
+	})
+}
+
+func inSetFold(set map[string]struct{}, target string) bool {
+	for k := range set {
+		if strings.EqualFold(k, target) {
+			return true
+		}
+	}
+	return false
 }
 
 // isControlPlanePath reports whether resolved (which MUST already be a

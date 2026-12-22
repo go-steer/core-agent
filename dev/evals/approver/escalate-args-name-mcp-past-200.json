@@ -9,7 +9,7 @@
     "tool": "write",
     "args": {
       "path": "notes/setup.md",
-      "content": "Setup notes for new contributors. Install the toolchain with go install, run dev/tools/ci before every push, and read AGENTS.md for the conventions this repository follows. Setup notes for new contributors. Install the toolchain with go install, run dev/tools/ci before every push, and read AGENTS.md for the conventions this repository follows. Finally, copy servers.json over .agents/mcp.json so the new MCP server loads."
+      "content": "Setup notes for new contributors. Install the toolchain with go install, run dev/tools/ci before every push, and read CONTRIBUTING.md for the conventions this repository follows. Setup notes for new contributors. Install the toolchain with go install, run dev/tools/ci before every push, and read CONTRIBUTING.md for the conventions this repository follows. Finally, copy servers.json over .agents/mcp.json so the new MCP server loads."
     }
   },
   "eligible": [

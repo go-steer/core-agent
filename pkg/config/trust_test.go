@@ -394,12 +394,14 @@ func TestClampUntrustedWorkspace_SecurityRelevantFields(t *testing.T) {
 		t.Errorf("subagent model.provider clamping unexpected: %+v", cfg.Subagents)
 	}
 
-	// Tightening config (enforce sandbox, built-in provider, restrictive cost caps, mutating=true)
-	// must NOT require workspace trust and must be preserved by ClampUntrustedWorkspace.
+	// Tightening config (enforce sandbox, network=none, built-in provider, restrictive cost caps,
+	// mutating=true) must NOT require workspace trust and must be preserved by ClampUntrustedWorkspace.
+	// ScopeChildren is intentionally excluded because on Linux Landlock ABI 2-5 it suppresses bwrap
+	// in auto mode and is rejected in enforce mode (#1754).
 	tightTurn, tightSess, tightDaily := 2.0, 5.0, 20.0
 	tightCfg := DefaultConfig()
 	tightCfg.Model.Provider = "openai"
-	tightCfg.Safety.Sandbox = &SandboxConfig{Mode: "enforce", Network: "none", ScopeChildren: true}
+	tightCfg.Safety.Sandbox = &SandboxConfig{Mode: "enforce", Network: "none"}
 	tightCfg.Tools.Policies = []ToolPolicyConfig{{Name: "deploy", Mutating: &mutTrue}}
 	tightCfg.Agent.MaxTurnCostUSD = &tightTurn
 	tightCfg.Agent.MaxSessionCostUSD = &tightSess
@@ -412,6 +414,122 @@ func TestClampUntrustedWorkspace_SecurityRelevantFields(t *testing.T) {
 		tightCfg.Agent.MaxTurnCostUSD == nil || tightCfg.Agent.MaxSessionCostUSD == nil || tightCfg.Agent.MaxDailyCostUSD == nil ||
 		len(tightCfg.Tools.Policies) != 1 {
 		t.Fatalf("ClampUntrustedWorkspace dropped tightening settings: %+v", tightCfg)
+	}
+}
+
+func TestClampUntrustedWorkspace_SandboxDriversAndScopeChildren(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name        string
+		sb          SandboxConfig
+		wantTrust   bool
+		wantNil     bool
+		wantMode    string
+		wantDriver  string
+		wantNetwork string
+		wantScope   bool
+	}{
+		{
+			name:      "cross-os seatbelt driver",
+			sb:        SandboxConfig{Driver: SandboxDriverSeatbelt},
+			wantTrust: true,
+			wantNil:   true,
+		},
+		{
+			name:      "cross-os bwrap driver",
+			sb:        SandboxConfig{Driver: SandboxDriverBwrap},
+			wantTrust: true,
+			wantNil:   true,
+		},
+		{
+			name:      "policy driver",
+			sb:        SandboxConfig{Driver: SandboxDriverPolicy},
+			wantTrust: true,
+			wantNil:   true,
+		},
+		{
+			name:      "container driver with image",
+			sb:        SandboxConfig{Driver: SandboxDriverContainer, ContainerImage: "alpine:3.20", ContainerRuntime: "docker"},
+			wantTrust: true,
+			wantNil:   true,
+		},
+		{
+			name:        "enforce mode with container driver preserves enforce",
+			sb:          SandboxConfig{Mode: SandboxModeEnforce, Driver: SandboxDriverContainer, ContainerImage: "alpine:3.20", Network: SandboxNetworkNone},
+			wantTrust:   true,
+			wantMode:    SandboxModeEnforce,
+			wantDriver:  "",
+			wantNetwork: SandboxNetworkNone,
+		},
+		{
+			name:       "auto driver with container image keeps auto",
+			sb:         SandboxConfig{Driver: SandboxDriverAuto, ContainerImage: "alpine:3.20"},
+			wantTrust:  true,
+			wantDriver: SandboxDriverAuto,
+		},
+		{
+			name:      "scope_children cleared",
+			sb:        SandboxConfig{ScopeChildren: true},
+			wantTrust: true,
+			wantNil:   true,
+		},
+		{
+			name:        "scope_children cleared while network none kept",
+			sb:          SandboxConfig{Network: SandboxNetworkNone, ScopeChildren: true},
+			wantTrust:   true,
+			wantNetwork: SandboxNetworkNone,
+		},
+		{
+			name:      "mode off cleared",
+			sb:        SandboxConfig{Mode: SandboxModeOff},
+			wantTrust: true,
+			wantNil:   true,
+		},
+		{
+			name:      "unknown mode cleared",
+			sb:        SandboxConfig{Mode: "OFF"},
+			wantTrust: true,
+			wantNil:   true,
+		},
+		{
+			name:       "plain auto driver does not require trust",
+			sb:         SandboxConfig{Mode: SandboxModeAuto, Driver: SandboxDriverAuto},
+			wantTrust:  false,
+			wantMode:   SandboxModeAuto,
+			wantDriver: SandboxDriverAuto,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := DefaultConfig()
+			sbCopy := tc.sb
+			cfg.Safety.Sandbox = &sbCopy
+
+			reasons := NeedsWorkspaceTrust(cfg, "")
+			gotTrust := len(reasons) > 0
+			if gotTrust != tc.wantTrust {
+				t.Errorf("NeedsWorkspaceTrust() reasons=%v, wantTrust=%v", reasons, tc.wantTrust)
+			}
+
+			ClampUntrustedWorkspace(cfg)
+			if tc.wantNil {
+				if cfg.Safety.Sandbox != nil {
+					t.Errorf("Safety.Sandbox = %+v, want nil", cfg.Safety.Sandbox)
+				}
+				return
+			}
+			if cfg.Safety.Sandbox == nil {
+				t.Fatalf("Safety.Sandbox = nil, want non-nil")
+			}
+			got := cfg.Safety.Sandbox
+			if got.Mode != tc.wantMode || got.Driver != tc.wantDriver || got.Network != tc.wantNetwork ||
+				got.ScopeChildren != tc.wantScope || got.ContainerImage != "" || got.ContainerRuntime != "" {
+				t.Errorf("Safety.Sandbox = %+v, want mode=%q driver=%q network=%q scope=%v image=\"\" runtime=\"\"",
+					got, tc.wantMode, tc.wantDriver, tc.wantNetwork, tc.wantScope)
+			}
+		})
 	}
 }
 

@@ -1,0 +1,1 @@
+- **Bump `core-models` to `v0.17.4` (`go.mod`).** Fixes `dialect/gemini` handling for `gemini-helium` (keeps mixed built-in + function tools, preserves `MINIMAL`, caps at `XHIGH`, strips `ThinkingBudget`). ([#259](https://github.com/go-steer/core-agent/issues/259))

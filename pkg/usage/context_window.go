@@ -299,7 +299,7 @@ func contextWindowSizeFor(model string) int {
 	}
 
 	switch {
-	case containsAny(model, "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"):
+	case containsAny(model, "gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium"):
 		return 1_048_576
 	case containsAny(model, "gemini-3.1-pro", "gemini-3-pro"):
 		return 1_000_000

@@ -1,0 +1,1 @@
+- **Bump `core-models` to `v0.17.3` (`go.mod`, `pkg/modeltier`).** Refreshes LiteLLM pricing (adding `gemini-helium`, `claude-opus-5-6`, `claude-sonnet-5-6`) and classifies `gemini-helium` as `mid` while keeping existing tier defaults. ([#259](https://github.com/go-steer/core-agent/issues/259))

@@ -41,7 +41,16 @@ type deferredPromotion struct {
 // Empty is the healthy state: it means every tier default is the newest
 // model in its line. The gemini-3.7-flash → gemini-3.8-flash entry that
 // lived here was retired when Gemini defaults moved to Gemini 4 (#936).
-var deferredPromotions = map[string]deferredPromotion{}
+var deferredPromotions = map[string]deferredPromotion{
+	"claude-opus-5-5": {
+		Newer: "claude-opus-5-6",
+		Why:   "added in core-models v0.17.3 pricing refresh ahead of v3.3.1; defer default promotion out of the pricing bump pending live UAT and an explicit promotion PR (#259)",
+	},
+	"claude-sonnet-5-5": {
+		Newer: "claude-sonnet-5-6",
+		Why:   "added in core-models v0.17.3 pricing refresh ahead of v3.3.1; defer default promotion out of the pricing bump pending live UAT and an explicit promotion PR (#259)",
+	},
+}
 
 // TestModelForTier_ReturnsLatestInLine enforces the policy documented on
 // ModelForTier: a tier default names the LATEST model in its line.

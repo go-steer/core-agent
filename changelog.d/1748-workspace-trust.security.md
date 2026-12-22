@@ -1,1 +1,0 @@
-- **Workspace trust and MCP hardening:** Require trust for all project MCP transports and security-relevant config fields, filter withheld env vars in MCP interpolation, and enforce HTTPS/SSRF checks on `google_oauth` endpoints. ([#1748](https://github.com/go-steer/core-agent/issues/1748))

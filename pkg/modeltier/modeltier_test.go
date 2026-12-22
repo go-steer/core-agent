@@ -36,7 +36,9 @@ func TestClassify(t *testing.T) {
 		{"claude-haiku-5", modeltier.TierSmall},
 		{"claude-haiku-5-5", modeltier.TierSmall},
 		{"claude-opus-5-5", modeltier.TierFrontier},
+		{"claude-opus-5-6", modeltier.TierFrontier},
 		{"claude-sonnet-5-5", modeltier.TierMid},
+		{"claude-sonnet-5-6", modeltier.TierMid},
 
 		// Anthropic Claude 4.x.
 		{"claude-opus-4-7", modeltier.TierFrontier},
@@ -63,6 +65,7 @@ func TestClassify(t *testing.T) {
 		{"gemini-4-carbon", modeltier.TierFrontier},                  // priced (v0.15.3), NOT a default
 		{"gemini-4-carbon-cyber-permissive", modeltier.TierFrontier}, // access-gated variant
 		{"gemini-4-hydrogen", modeltier.TierMid},                     // zero-config + taskclass mid default (#936)
+		{"gemini-helium", modeltier.TierMid},                         // priced (v0.17.3), NOT a default
 		{"gemini-4-neon", modeltier.TierFrontier},                    // taskclass frontier default (#936)
 		{"gemini-3.8-flash", modeltier.TierFrontier},                 // historical 3.x flash frontier
 		{"gemini-3.8-flash-cyber", modeltier.TierFrontier},           // Vertex-only variant (v0.15.3)

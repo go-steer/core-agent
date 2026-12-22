@@ -171,11 +171,12 @@ func Classify(modelID string) string {
 	// variants. gemini-4-neon is taskclass's Gemini frontier default (#936).
 	case containsAny(m, "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon"):
 		return TierFrontier
-	// Gemini 4 Hydrogen: mid-tier Gemini 4 model ($1.50/$7.50 per MTok,
-	// 1M window). Zero-config default (config.DefaultConfig) and taskclass
-	// mid-tier default (also temporary small-tier default until
-	// gemini-4-helium lands in go-steer/core-models#126; #936 Phase 1).
-	case containsAny(m, "gemini-4-hydrogen"):
+	// Gemini 4 Hydrogen and Gemini Helium: mid-tier models ($1.50/$7.50 per
+	// MTok, 1M window). gemini-4-hydrogen is the zero-config default
+	// (config.DefaultConfig) and taskclass mid-tier default (also temporary
+	// small-tier default until gemini-4-helium lands in
+	// go-steer/core-models#126; #936 Phase 1).
+	case containsAny(m, "gemini-4-hydrogen", "gemini-helium"):
 		return TierMid
 	// gemini-3.5-flash was Google's headline agentic release at I/O
 	// 2026 (May 20, 2026). Beats gemini-3.1-pro on agent + coding

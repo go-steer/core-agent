@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/go-steer/core-agent/v3/pkg/auth"
+	"github.com/go-steer/core-agent/v3/pkg/permissions"
 )
 
 // defaultListenAddr is the address the server binds when Options
@@ -168,6 +169,11 @@ type Options struct {
 	// allow pattern via POST /sessions/{id}/perms/allow (#1355).
 	// Default false requires an Admin identity.
 	AllowNonAdminBash bool
+
+	// NonAdminMaxMode, when MultiSessionEnabled is true and non-empty,
+	// caps the highest permission mode a non-admin caller may switch a
+	// session into via POST /sessions/{id}/perms/mode (#1749).
+	NonAdminMaxMode permissions.Mode
 
 	// SessionFactory, when non-nil, enables the POST /sessions
 	// endpoint — operators can create owned sessions on demand
@@ -426,6 +432,7 @@ func NewServer(opts Options) (*Server, error) {
 	h.enforceACL = opts.MultiSessionEnabled
 	h.allowNonAdminYolo = opts.AllowNonAdminYolo
 	h.allowNonAdminBash = opts.AllowNonAdminBash
+	h.nonAdminMaxMode = opts.NonAdminMaxMode
 	h.factory = opts.SessionFactory
 	h.monitorAck = opts.MonitorAck
 	h.injectMaxBytes = opts.MaxInjectBytes

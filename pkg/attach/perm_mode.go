@@ -95,6 +95,54 @@ func ParseRemotePermMode(s string) (permissions.Mode, error) {
 // PermModeEventAuthor and NewPermModeAuditEvent — is declared in
 // pkg/attach/wire and re-exported from wire.go.
 
+// permModeRank orders remote-settable permission modes from most restrictive
+// to most permissive for attach.multi_session.max_mode enforcement (#1749).
+// Unknown modes return ok=false so callers fail closed.
+func permModeRank(m permissions.Mode) (int, bool) {
+	switch m {
+	case permissions.ModePlan:
+		return 0, true
+	case permissions.ModeAsk:
+		return 1, true
+	case permissions.ModeAuto:
+		return 2, true
+	case permissions.ModeAcceptEdits:
+		return 3, true
+	case permissions.ModeYolo:
+		return 4, true
+	default:
+		return 0, false
+	}
+}
+
+// nonAdminModeAllowed reports whether a non-admin caller on a multi-session
+// daemon is permitted to switch a session into mode, returning a descriptive
+// refusal message when blocked.
+func (h *handlers) nonAdminModeAllowed(mode permissions.Mode) (bool, string) {
+	if mode == permissions.ModeYolo && !h.allowNonAdminYolo {
+		return false, `perms/mode: switching to "yolo" on a multi-session daemon requires an admin identity (or attach.multi_session.allow_non_admin_yolo in config) because sessions share the daemon's OS user and working directory (#1355)`
+	}
+	if h.nonAdminMaxMode != "" {
+		modeRank, modeOK := permModeRank(mode)
+		maxRank, maxOK := permModeRank(h.nonAdminMaxMode)
+		if !modeOK || !maxOK || modeRank > maxRank {
+			return false, fmt.Sprintf("perms/mode: switching to %q exceeds attach.multi_session.max_mode %q on this multi-session daemon and requires an admin identity (#1749)", mode, h.nonAdminMaxMode)
+		}
+	}
+	return true, ""
+}
+
+// nonAdminMaxModeBlocksAutoFileWrites reports whether attach.multi_session.max_mode
+// is configured below acceptEdits (or unrecognized, failing closed).
+func (h *handlers) nonAdminMaxModeBlocksAutoFileWrites() bool {
+	if h.nonAdminMaxMode == "" {
+		return false
+	}
+	maxRank, ok := permModeRank(h.nonAdminMaxMode)
+	acceptRank, _ := permModeRank(permissions.ModeAcceptEdits)
+	return !ok || maxRank < acceptRank
+}
+
 // doPermMode — POST /perms/mode.
 func (h *handlers) doPermMode(w http.ResponseWriter, r *http.Request, entry *Entry) {
 	p, ok := entry.Agent.(PermModeController)
@@ -112,11 +160,13 @@ func (h *handlers) doPermMode(w http.ResponseWriter, r *http.Request, entry *Ent
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if mode == permissions.ModeYolo && h.enforceACL && !h.allowNonAdminYolo {
+	if h.enforceACL {
 		c, _ := auth.CallerFromContext(r.Context())
 		if !auth.Authorize(c, auth.ActionDaemonAdmin, auth.SessionACL{}) {
-			http.Error(w, "perms/mode: switching to \"yolo\" on a multi-session daemon requires an admin identity (or attach.multi_session.allow_non_admin_yolo in config) because sessions share the daemon's OS user and working directory (#1355)", http.StatusForbidden)
-			return
+			if allowed, msg := h.nonAdminModeAllowed(mode); !allowed {
+				http.Error(w, msg, http.StatusForbidden)
+				return
+			}
 		}
 	}
 	// Attribution comes from the authenticated context, like

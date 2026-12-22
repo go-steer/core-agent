@@ -405,6 +405,11 @@ var GatedFeatures = []GatedFeature{
 		Why:  "the multi-session attach substrate; an older daemon serves a single session and ignores the auth table",
 	},
 	{
+		Path: "attach.multi_session.max_mode",
+		Min:  "3.3.1",
+		Why:  "caps non-admin permission mode switches on a multi-session daemon (#1749); an older daemon drops the key and allows higher modes",
+	},
+	{
 		Path: "agent.max_turn_cost_usd",
 		Min:  "2.4.0",
 		Why:  "the per-turn spend cap; an older daemon runs uncapped",

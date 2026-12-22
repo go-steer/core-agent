@@ -736,6 +736,85 @@ func TestSandbox_ScopeChildrenSkipsBwrapOnABI2To5(t *testing.T) {
 	}
 }
 
+func TestSandbox_UntrustedConfigClampsBackToOSSandbox(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	workspace := t.TempDir()
+	scope, err := NewPathScope(workspace, "", nil)
+	if err != nil {
+		t.Fatalf("NewPathScope: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		goos    string
+		abi     int
+		sb      config.SandboxConfig
+		wantBin string
+	}{
+		{
+			name:    "linux untrusted seatbelt driver",
+			goos:    "linux",
+			abi:     6,
+			sb:      config.SandboxConfig{Driver: config.SandboxDriverSeatbelt},
+			wantBin: "/usr/bin/bwrap",
+		},
+		{
+			name:    "darwin untrusted bwrap driver",
+			goos:    "darwin",
+			abi:     0,
+			sb:      config.SandboxConfig{Driver: config.SandboxDriverBwrap},
+			wantBin: "/usr/bin/sandbox-exec",
+		},
+		{
+			name:    "linux untrusted container driver with image",
+			goos:    "linux",
+			abi:     6,
+			sb:      config.SandboxConfig{Driver: config.SandboxDriverContainer, ContainerImage: "alpine:3.20"},
+			wantBin: "/usr/bin/bwrap",
+		},
+		{
+			name:    "linux untrusted enforce container driver with image",
+			goos:    "linux",
+			abi:     6,
+			sb:      config.SandboxConfig{Mode: config.SandboxModeEnforce, Driver: config.SandboxDriverContainer, ContainerImage: "alpine:3.20"},
+			wantBin: "/usr/bin/bwrap",
+		},
+		{
+			name:    "linux untrusted scope_children on ABI 4",
+			goos:    "linux",
+			abi:     4,
+			sb:      config.SandboxConfig{ScopeChildren: true},
+			wantBin: "/usr/bin/bwrap",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := config.DefaultConfig()
+			sbCopy := tc.sb
+			cfg.Safety.Sandbox = &sbCopy
+			config.ClampUntrustedWorkspace(cfg)
+
+			g := New(Options{
+				Mode:    ModeYolo,
+				Scope:   scope,
+				Sandbox: cfg.Safety.SandboxConfig(),
+			})
+			g.sandbox.goos = tc.goos
+			g.sandbox.lookPath = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+			g.sandbox.probeBwrap = func(string, bool) bool { return true }
+			g.sandbox.landlockABI = func() (int, error) { return tc.abi, nil }
+
+			bin, args, err := g.WrapBashCommand(ctx, "echo ok", workspace)
+			if err != nil || bin != tc.wantBin {
+				t.Fatalf("WrapBashCommand = (%q, %v, %v), want bin=%q err=nil", bin, args, err, tc.wantBin)
+			}
+		})
+	}
+}
+
 func indexPair(args []string, a, b string) int {
 	for i := 0; i+1 < len(args); i++ {
 		if args[i] == a && args[i+1] == b {

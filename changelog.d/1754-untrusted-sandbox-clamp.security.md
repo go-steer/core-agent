@@ -1,1 +1,0 @@
-- **Workspace trust sandbox clamping (`pkg/config`):** Require trust and clamp non-`auto` `safety.sandbox.driver`, disallowed `mode`, and `scope_children` on untrusted workspaces so default OS sandboxing stays active. ([#1754](https://github.com/go-steer/core-agent/issues/1754))

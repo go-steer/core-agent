@@ -1,1 +1,0 @@
-- **Workspace trust for `vcs` (`pkg/config`, `pkg/tools/vcs`):** Project `vcs` config needs trust, else it is cleared; forge `token_file`/`token_env` may not name protected credential files or another setting's credential variable. ([#1748](https://github.com/go-steer/core-agent/issues/1748))

@@ -16,6 +16,21 @@ Remaining packages under `pkg/` (`agentenv`, `approval`, `attach`, `attachadapte
 
 _Unreleased entries live in [`changelog.d/`](changelog.d/) and are folded here at release time._
 
+## [3.3.2] — 2026-12-24
+
+core-agent 3.3.2 is a security patch release on the `v3.3` line for [GHSA-fq4m-5424-6x89](https://github.com/go-steer/core-agent/security/advisories/GHSA-fq4m-5424-6x89). A project's own `vcs` configuration now needs workspace trust and is cleared for untrusted workspaces, and forge credentials may not come from protected credential files or another setting's credential variable. `vcs_clone` gates replacing an existing checkout as a write and refuses symlinked or protected destinations, workspace trust prompts escape repository-supplied values, and `vcs_*` working copies are kept per session tree so sessions no longer overwrite each other's checkouts. Nothing is removed automatically. No breaking changes to `promised` packages.
+
+### Changes by Kind
+
+#### Security
+- **Workspace trust for `vcs` (`pkg/config`, `pkg/tools/vcs`):** Project `vcs` config needs trust, else it is cleared; forge `token_file`/`token_env` may not name protected credential files or another setting's credential variable. ([#1748](https://github.com/go-steer/core-agent/issues/1748))
+- **`vcs_clone` and forge credential hardening (`pkg/tools/vcs`):** Replacing a checkout is gated as a write and refuses symlinked or protected paths; `token_file` honours `${VAR}`; every host withholds forge `token_env` from children. ([#1490](https://github.com/go-steer/core-agent/issues/1490))
+- **Trust prompt escaping (`pkg/config`):** Workspace trust reasons quote repository-supplied values and escape control characters, and a vcs forge `host` may hold only hostname characters. ([#1748](https://github.com/go-steer/core-agent/issues/1748))
+
+#### Bug or Regression
+- **Per-session `vcs_*` working copies (`pkg/tools/vcs`, `pkg/compose`):** Sessions no longer share or delete each other's checkouts, calls on a checkout are serialized, failed re-clones leave no stale copy, and partial configs build. ([#1490](https://github.com/go-steer/core-agent/issues/1490))
+- **Stable `vcs_*` working copies (`pkg/tools/vcs`):** Every fire of a scheduled workload reuses one checkout, and a warning names `<workspace_dir>/sessions` when session checkouts pile up; nothing is removed automatically. ([#1490](https://github.com/go-steer/core-agent/issues/1490))
+
 ## [3.3.1] — 2026-12-22
 
 core-agent 3.3.1 is a security and tool-reliability patch release on the `v3.3` line. It closes workspace-trust gaps across all project MCP transports and security-relevant config fields (including clamping non-`auto` sandbox drivers, disallowed sandbox modes, and `scope_children` on untrusted workspaces), activates OS sandboxing (`bwrap`/`sandbox-exec`) in default `auto` mode with hardened namespace and container flags, aligns `read_only` bash rules, control-plane bash target checks, `ModePlan`/deny precedence, multi-session caps, and `sessions.db*`/`trusted_workspaces.json` protection, and scrubs withheld environment variables from git worktree subprocesses while rejecting public-suffix wildcards in `fetch_url`. It also adds `errors.Is` refusal sentinels in `pkg/permissions`, fixes `bash` tail truncation, partial output preservation on timeout, and existing file-mode preservation in `write_file`/`edit_file`, and refreshes `core-models` to `v0.17.3` (2026-12-22 LiteLLM pricing) with zero breaking changes across all 27 `promised` packages.

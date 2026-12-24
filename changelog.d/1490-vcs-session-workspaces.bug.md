@@ -1,1 +1,0 @@
-- **Per-session `vcs_*` working copies (`pkg/tools/vcs`, `pkg/compose`):** Sessions no longer share or delete each other's checkouts, calls on a checkout are serialized, failed re-clones leave no stale copy, and partial configs build. ([#1490](https://github.com/go-steer/core-agent/issues/1490))

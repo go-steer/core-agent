@@ -47,7 +47,9 @@ type VCSConfig struct {
 	Repositories []VCSRepositoryConfig `json:"repositories,omitempty" yaml:"repositories,omitempty"`
 
 	// WorkspaceDir is the directory under which `vcs_clone` places working
-	// copies (`<workspace_dir>/<host>/<owner>/<repo>`). Defaults to `<cwd>/.vcs`.
+	// copies: `<workspace_dir>/sessions/<session tree>/<host>/<owner>/<repo>`,
+	// or `<workspace_dir>/<host>/<owner>/<repo>` for a call without a
+	// session. Defaults to `<cwd>/.vcs`.
 	WorkspaceDir string `json:"workspace_dir,omitempty" yaml:"workspace_dir,omitempty"`
 
 	// MaxCloneBytes caps the size of a single cloned working copy (default 256 MiB).
@@ -108,7 +110,8 @@ type VCSForgeConfig struct {
 
 	// ProposalURLTemplate is an optional URL template for provider "git" (which
 	// has no native proposal API) returned in `vcs_propose.proposal.url` (valid
-	// placeholders: {host}, {path}, {source}, {target}).
+	// placeholders: {host}, {path}, {base}, {branch}; {target} and {source}
+	// are accepted as aliases of {base} and {branch}).
 	ProposalURLTemplate string `json:"proposal_url_template,omitempty" yaml:"proposal_url_template,omitempty"`
 
 	// TokenFile is an absolute path to a file holding the forge bearer/PAT token,
@@ -126,6 +129,13 @@ type VCSForgeConfig struct {
 	// CommitIdentity overrides the default git commit author ("core-agent
 	// <core-agent@invalid>") for commits on this forge.
 	CommitIdentity *VCSCommitIdentityConfig `json:"commit_identity,omitempty" yaml:"commit_identity,omitempty"`
+}
+
+// ExpandedTokenFile returns TokenFile after ${VAR} / $VAR expansion, with a
+// reference to an unset variable kept literal: the path validation checks,
+// VCSCredentialFiles protects, and the vcs_* tools read (#1490).
+func (f VCSForgeConfig) ExpandedTokenFile() string {
+	return strings.TrimSpace(expandKeepUnset(strings.TrimSpace(f.TokenFile)))
 }
 
 // VCSCommitIdentityConfig configures the git author Name and Email for commits.
@@ -189,6 +199,17 @@ func (c *Config) VCSCredentialFiles() []string {
 	return out
 }
 
+// ValidateVCS checks the vcs block alone: what pkg/tools/vcs needs to build
+// the vcs_* tools. A library host may hand the suite a partial Config (an
+// override that a facade merges over defaults later), so the suite must not
+// demand fields that only the whole-config Validate requires.
+func (c *Config) ValidateVCS() error {
+	if c == nil {
+		return nil
+	}
+	return c.validateVCS()
+}
+
 func (c *Config) validateVCS() error {
 	v := c.VCS
 	if v.MaxCloneBytes < 0 {
@@ -248,6 +269,9 @@ func validateVCSForge(i int, f VCSForgeConfig, seen map[string]VCSForgeConfig) e
 	if strings.Contains(f.Host, "/") || strings.Contains(f.Host, ":") {
 		return fmt.Errorf("config: vcs.forges[%d] (%s): host %q must be a bare hostname without scheme, port, or path", i, name, f.Host)
 	}
+	if !validForgeHost(f.Host) {
+		return fmt.Errorf("config: vcs.forges[%d] (%s): host %q may contain only letters, digits, '.', '-' and '_'", i, name, f.Host)
+	}
 	switch f.Scheme {
 	case "", "https", "http":
 	default:
@@ -260,6 +284,21 @@ func validateVCSForge(i int, f VCSForgeConfig, seen map[string]VCSForgeConfig) e
 		return fmt.Errorf("config: vcs.forges[%d] (%s): ca_file is not allowed for public github.com (set host for GitHub Enterprise Server)", i, name)
 	}
 	return validateVCSForgeAuthAndIdentity(i, name, f)
+}
+
+// validForgeHost reports whether host (possibly empty, for a provider's
+// public host) is a plain DNS name or IPv4 address: no whitespace, control
+// characters or anything else that could change what a URL, a log line or
+// the workspace trust prompt says.
+func validForgeHost(host string) bool {
+	for _, r := range host {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func validateVCSForgeAuthAndIdentity(i int, name string, f VCSForgeConfig) error {

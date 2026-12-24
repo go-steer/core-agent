@@ -164,6 +164,11 @@ type Gate struct {
 	policy *Policy
 	scope  *PathScope
 
+	// vcsWorkspaceDir is the absolute vcs.workspace_dir FromConfig added
+	// to the path scope (#1490), so the vcs_* tools clone exactly where
+	// the scope expects them to. Empty when vcs is not configured.
+	vcsWorkspaceDir string
+
 	// creds is the daemon's credential files, which no agent tool may
 	// read or write in any mode (#1201). Shared by reference with every
 	// derived gate; see credfiles.go.
@@ -384,9 +389,11 @@ var planExemptTools = map[string]bool{
 	"todo":              true,
 	"record_plan":       true,
 
-	// Read-only VCS tools (#1490, docs/archive/gitops-vcs-design.md decision 13)
+	// Read-only VCS tools (#1490, docs/archive/gitops-vcs-design.md decision 13).
+	// vcs_clone is absent: a fresh clone is gated as a read, which plan-first
+	// never blocks, while replacing an existing checkout is gated as a write
+	// and so waits for record_plan like any other delete.
 	"vcs_capabilities":  true,
-	"vcs_clone":         true,
 	"vcs_status":        true,
 	"vcs_diff":          true,
 	"vcs_log":           true,
@@ -604,9 +611,17 @@ func FromConfig(cfg *config.Config, projectRoot, userRoot string, prompter Promp
 		}
 		entries = append(entries, pathEntry{Pattern: e.Path, Access: access})
 	}
+	vcsWorkspaceDir := ""
 	if cfg.VCS.Enabled() {
 		if absWS := cfg.VCS.EffectiveWorkspaceDir(projectRoot); absWS != "" {
-			entries = append(entries, pathEntry{Pattern: strings.TrimRight(filepath.Clean(absWS), "/") + "/...", Access: AccessReadWrite})
+			vcsWorkspaceDir = filepath.Clean(absWS)
+			entries = append(entries, pathEntry{Pattern: strings.TrimRight(vcsWorkspaceDir, "/") + "/...", Access: AccessReadWrite})
+			// The scope classifies a path by where it really is, so a
+			// workspace_dir under a symbolic link (macOS /tmp, /var) needs
+			// its resolved form too.
+			if real, err := ResolvePath(vcsWorkspaceDir); err == nil && real != vcsWorkspaceDir {
+				entries = append(entries, pathEntry{Pattern: strings.TrimRight(real, "/") + "/...", Access: AccessReadWrite})
+			}
 		}
 	}
 	scope, err := NewPathScopeFromEntries(projectRoot, userRoot, entries)
@@ -656,8 +671,9 @@ func FromConfig(cfg *config.Config, projectRoot, userRoot string, prompter Promp
 	// The process-wide copy is for the instruction loader, which takes
 	// no gate: a library host that builds its gate here gets the
 	// @include refusal too. Add-only and idempotent.
+	g.vcsWorkspaceDir = vcsWorkspaceDir
 	g.ProtectCredentialFiles(cfg.CredentialFiles()...)
-	g.ProtectCredentialFiles(cfg.VCSCredentialFiles()...)
+	g.protectVCSTokenFiles(cfg.VCSCredentialFiles()...)
 	stateFiles := config.ProtectedStateFiles(userRoot, "")
 	g.ProtectCredentialFiles(stateFiles...)
 	childenv.WithholdFiles(cfg.CredentialFiles()...)
@@ -882,6 +898,9 @@ func (template *Gate) DeriveForSession(sessionID string, prompter Prompter) *Gat
 		// is not there.
 		autoRefuseEscalation: template.autoRefuseEscalation,
 		sandbox:              sandbox,
+		// The vcs_* tools clone where the scope expects them; a sub-gate
+		// that dropped this would send them to a different root (#1490).
+		vcsWorkspaceDir: template.vcsWorkspaceDir,
 	}
 }
 
@@ -1216,6 +1235,18 @@ func (g *Gate) matchPolicyInDirWithPathCheck(tool, key, baseDir string, pathAllo
 // Scope exposes the path scope. Callers that mutate the scope should
 // also persist the change via the config layer.
 func (g *Gate) Scope() *PathScope { return g.scope }
+
+// VCSWorkspaceDir returns the absolute vcs.workspace_dir that FromConfig
+// resolved against its project root and added to the path scope, or ""
+// when the gate was not built from a config with vcs enabled. The vcs_*
+// tools clone under this directory so the two cannot disagree about a
+// relative workspace_dir (#1490).
+func (g *Gate) VCSWorkspaceDir() string {
+	if g == nil {
+		return ""
+	}
+	return g.vcsWorkspaceDir
+}
 
 // resolveSessionGate returns the per-session sub-gate threaded on
 // ctx via permissions.WithSessionGate, falling back to g itself when

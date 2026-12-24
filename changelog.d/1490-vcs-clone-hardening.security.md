@@ -1,0 +1,1 @@
+- **`vcs_clone` and forge credential hardening (`pkg/tools/vcs`):** Replacing a checkout is gated as a write and refuses symlinked or protected paths; `token_file` honours `${VAR}`; every host withholds forge `token_env` from children. ([#1490](https://github.com/go-steer/core-agent/issues/1490))

@@ -26,6 +26,7 @@ import (
 	adktool "google.golang.org/adk/v2/tool"
 
 	"github.com/go-steer/core-agent/v3/pkg/agent"
+	"github.com/go-steer/core-agent/v3/pkg/childenv"
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/eventlog"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
@@ -168,5 +169,18 @@ func VCSEventSink(getHandle func() *eventlog.Handle) vcs.EventSink {
 			},
 		}
 		_ = agent.EnqueueOrAppendSessionEvent(ctx, h.Service, appName, userID, sessionID, adkEv)
+	}
+}
+
+// withholdForgeTokenEnvs withholds cfg's vcs forge token variables from
+// child processes. vcs.Build withholds them too, but Run starts stdio MCP
+// servers before it builds the vcs suite, and a child inherits the
+// environment it was spawned with. Add-only and idempotent.
+func withholdForgeTokenEnvs(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	for _, f := range cfg.VCS.Forges {
+		childenv.Withhold(strings.TrimSpace(f.TokenEnv))
 	}
 }

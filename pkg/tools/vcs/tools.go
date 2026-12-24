@@ -17,7 +17,6 @@ package vcs
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 
@@ -95,7 +94,7 @@ type CloneResult struct {
 func (s *Suite) newCloneTool() (tool.Tool, error) {
 	return newTool(
 		"vcs_clone",
-		"Clone a configured repository into the local workspace directory at its base branch (or a specified branch) and return the checkout path, branch, and HEAD revision.",
+		"Clone a configured repository into the local workspace directory at its base branch (or a specified branch), replacing any existing checkout of it, and return the checkout path, branch, and HEAD revision.",
 		func(ctx adkagent.Context, in CloneArgs) (CloneResult, error) {
 			if err := s.gate.CheckCredentialMention("vcs_clone", in.Repository, in.Branch); err != nil {
 				return CloneResult{}, err
@@ -104,20 +103,26 @@ func (s *Suite) newCloneTool() (tool.Tool, error) {
 			if err != nil {
 				return CloneResult{}, err
 			}
-			dest := s.repoDestDir(repo)
-			if err := s.gate.CheckFileRead(ctx, "vcs_clone", dest); err != nil {
+			tree := sessionTree(ctx)
+			key := s.repoDestDir(tree, repo)
+			unlock := s.lockWorkspace(key)
+			defer unlock()
+			newTree := tree != "" && !s.sessionDirExists(tree)
+			dest, err := s.prepareCloneDest(ctx, key, in)
+			if err != nil {
 				return CloneResult{}, err
 			}
-			s.cloneMu.Lock()
-			defer s.cloneMu.Unlock()
-			if err := os.RemoveAll(dest); err != nil {
-				return CloneResult{}, fmt.Errorf("vcs_clone: clean workspace %s: %w", dest, err)
-			}
+			// Any previous working copy is gone now; never hand it out again,
+			// even if the clone below fails.
+			s.setWorkspace(key, nil)
 			ws, err := corevcs.Clone(ctx, repo, strings.TrimSpace(in.Branch), dest, s.policy)
 			if err != nil {
 				return CloneResult{}, err
 			}
-			s.storeWorkspace(repo, ws)
+			s.setWorkspace(key, ws)
+			if newTree {
+				s.noteNewSessionDir()
+			}
 			return CloneResult{
 				Forge:      repo.Forge.Name,
 				Repository: repo.Ref.Path,
@@ -152,7 +157,8 @@ func (s *Suite) newStatusTool() (tool.Tool, error) {
 			if err := s.gate.CheckCredentialMention("vcs_status", in.Repository); err != nil {
 				return StatusResult{}, err
 			}
-			repo, ws, err := s.lookupWorkspace(in.Repository)
+			repo, ws, unlock, err := s.lookupWorkspace(ctx, in.Repository)
+			defer unlock()
 			if err != nil {
 				return StatusResult{}, err
 			}
@@ -196,7 +202,8 @@ func (s *Suite) newDiffTool() (tool.Tool, error) {
 			if err := s.gate.CheckCredentialMention("vcs_diff", candidates...); err != nil {
 				return DiffResult{}, err
 			}
-			repo, ws, err := s.lookupWorkspace(in.Repository)
+			repo, ws, unlock, err := s.lookupWorkspace(ctx, in.Repository)
+			defer unlock()
 			if err != nil {
 				return DiffResult{}, err
 			}
@@ -238,7 +245,8 @@ func (s *Suite) newLogTool() (tool.Tool, error) {
 			if err := s.gate.CheckCredentialMention("vcs_log", in.Repository); err != nil {
 				return LogResult{}, err
 			}
-			repo, ws, err := s.lookupWorkspace(in.Repository)
+			repo, ws, unlock, err := s.lookupWorkspace(ctx, in.Repository)
+			defer unlock()
 			if err != nil {
 				return LogResult{}, err
 			}
@@ -279,7 +287,8 @@ func (s *Suite) newCommitTool() (tool.Tool, error) {
 			if err := s.gate.CheckCredentialMention("vcs_commit", in.Repository, in.Branch, in.Message); err != nil {
 				return CommitResult{}, err
 			}
-			repo, ws, err := s.lookupWorkspace(in.Repository)
+			repo, ws, unlock, err := s.lookupWorkspace(ctx, in.Repository)
+			defer unlock()
 			if err != nil {
 				return CommitResult{}, err
 			}
@@ -340,7 +349,8 @@ func (s *Suite) newPublishTool() (tool.Tool, error) {
 			if err := s.gate.CheckCredentialMention("vcs_publish", in.Repository, in.Branch); err != nil {
 				return PublishResult{}, err
 			}
-			repo, ws, err := s.lookupWorkspace(in.Repository)
+			repo, ws, unlock, err := s.lookupWorkspace(ctx, in.Repository)
+			defer unlock()
 			if err != nil {
 				return PublishResult{}, err
 			}
@@ -421,10 +431,11 @@ func (s *Suite) newProposeTool() (tool.Tool, error) {
 				ProposeArgs
 				Diff string `json:"diff,omitempty"`
 			}{ProposeArgs: in}
-			if _, ws, werr := s.lookupWorkspace(in.Repository); werr == nil {
+			if _, ws, unlock, werr := s.lookupWorkspace(ctx, in.Repository); werr == nil {
 				if d, derr := ws.Diff(corevcs.DiffOptions{AgainstBase: true}); derr == nil && d != "" {
 					gateArgs.Diff = truncateDiffForGate(d)
 				}
+				unlock()
 			}
 			if err := s.gate.CheckGenericWithArgs(ctx, "vcs_propose", detail, gateArgs); err != nil {
 				return ProposeResult{}, err

@@ -60,6 +60,7 @@ type Result = agent.OneShotResult
 // directives inside declarative subagent instructions — before delegating to
 // agent.RunOneShot.
 func Run(ctx context.Context, cfg RunConfig, prompt string) (*Result, error) {
+	withholdForgeTokenEnvs(cfg.Config)
 	if strings.TrimSpace(cfg.Dir) != "" {
 		projectRoot, agentsDir, err := resolveRecipeDirs(cfg.Dir)
 		if err != nil {
@@ -70,6 +71,7 @@ func Run(ctx context.Context, cfg RunConfig, prompt string) (*Result, error) {
 			return nil, err
 		}
 		effectiveCfg := mergeComposeConfig(diskCfg, cfg.Config)
+		withholdForgeTokenEnvs(effectiveCfg)
 
 		gate := cfg.Gate
 		if gate == nil {

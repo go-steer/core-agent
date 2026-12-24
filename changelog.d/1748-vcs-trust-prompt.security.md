@@ -1,1 +1,0 @@
-- **Trust prompt escaping (`pkg/config`):** Workspace trust reasons quote repository-supplied values and escape control characters, and a vcs forge `host` may hold only hostname characters. ([#1748](https://github.com/go-steer/core-agent/issues/1748))

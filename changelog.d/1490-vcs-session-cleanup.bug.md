@@ -1,0 +1,1 @@
+- **Stable `vcs_*` working copies (`pkg/tools/vcs`):** Every fire of a scheduled workload reuses one checkout, and a warning names `<workspace_dir>/sessions` when session checkouts pile up; nothing is removed automatically. ([#1490](https://github.com/go-steer/core-agent/issues/1490))

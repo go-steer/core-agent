@@ -191,6 +191,14 @@ func (g *Gate) dirContainsProtectedCredentialFile(target string) bool {
 // ~/.gnupg, ~/.config/gcloud, ~/.netrc, ~/.git-credentials, /etc/shadow)
 // even when projectRoot is $HOME or "/".
 func (g *Gate) isProtectedHostCredentialReadPath(target string) bool {
+	return protectedHostCredentialPath(target, g.isProjectRootStrictlyInside)
+}
+
+// protectedHostCredentialPath reports whether target resolves to a
+// protected host credential directory/file. exempt, when non-nil, lets a
+// caller skip a protected path (the gate exempts one that contains a
+// configured project root).
+func protectedHostCredentialPath(target string, exempt func(prot string) bool) bool {
 	candidates := candidatePaths(target)
 	home, _ := os.UserHomeDir()
 	var homeCandidates []string
@@ -205,7 +213,7 @@ func (g *Gate) isProtectedHostCredentialReadPath(target string) bool {
 		for _, hc := range homeCandidates {
 			for _, rel := range hostCredRel {
 				prot := filepath.Join(hc, rel)
-				if (cand == prot || isInside(cand, prot)) && !g.isProjectRootStrictlyInside(prot) {
+				if (cand == prot || isInside(cand, prot)) && (exempt == nil || !exempt(prot)) {
 					return true
 				}
 			}

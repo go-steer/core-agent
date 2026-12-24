@@ -17,9 +17,11 @@ package permissions
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -52,6 +54,10 @@ var ErrCredentialFile = errors.New("permissions: the daemon's credential file is
 // covers that session.
 type credentialFiles struct {
 	set childenv.FileSet
+	// daemon holds every entry except the vcs forge token files: the
+	// files a forge token_file must never name, whoever else also
+	// registered the same path (see CheckSecretSourceFile).
+	daemon childenv.FileSet
 
 	mu      sync.RWMutex
 	bashPat []*regexp.Regexp
@@ -67,8 +73,24 @@ func (g *Gate) ProtectCredentialFiles(paths ...string) {
 	if g == nil || g.creds == nil {
 		return
 	}
-	// One critical section for add, spell and store, so two concurrent
-	// registrations cannot leave the older pattern list in place.
+	g.creds.daemon.Add(paths...)
+	g.protectFiles(paths...)
+}
+
+// protectVCSTokenFiles puts the vcs forge token files on the refusal
+// list for agent tools without making them daemon credentials, so a
+// forge may read its own token_file (#1490).
+func (g *Gate) protectVCSTokenFiles(paths ...string) {
+	if g == nil || g.creds == nil {
+		return
+	}
+	g.protectFiles(paths...)
+}
+
+// protectFiles adds paths to the agent-tool refusal set. One critical
+// section for add, spell and store, so two concurrent registrations cannot
+// leave the older pattern list in place.
+func (g *Gate) protectFiles(paths ...string) {
 	g.creds.mu.Lock()
 	defer g.creds.mu.Unlock()
 	g.creds.set.Add(paths...)
@@ -142,6 +164,99 @@ func (g *Gate) CheckCredentialMention(toolName string, candidates ...string) err
 		}
 	}
 	return nil
+}
+
+// ErrProtectedSecretSource is the sentinel wrapped by CheckSecretSourceFile
+// when a configured secret file is a protected host credential path or
+// another of the daemon's credential files.
+var ErrProtectedSecretSource = errors.New("permissions: file is protected and cannot be used as an outbound credential source")
+
+// CheckSecretSourceFile vets path as a file the daemon reads a secret from
+// in order to send it to a configured remote endpoint (today
+// vcs.forges[].token_file, #1490). The daemon, not an agent tool, opens
+// it, so the file-tool checks do not run on that read. This applies the
+// same invariant to it: path must not be a protected host credential
+// path (~/.ssh, ~/.gnupg, ~/.aws, ~/.kube, ~/.config/gcloud, ~/.netrc,
+// ~/.git-credentials, /etc/shadow), by name, symlink or hard link, and must
+// not name a file registered with ProtectCredentialFiles (the attach token
+// file, the multi-session bearer table, sessions.db and its sidecars,
+// trusted_workspaces.json, a custom session DB or trust file).
+//
+// Daemon files are matched by path and current inode (childenv.FileSet),
+// so a symlink or hard link to one is refused, and they are refused even
+// when a forge token_file names the same path: the forge token files are
+// registered separately and never exempt a daemon file. Safe on a nil
+// Gate (host paths are still checked).
+func (g *Gate) CheckSecretSourceFile(path string) error {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return nil
+	}
+	if protectedHostCredentialPath(p, nil) || hardLinkedToHostCredential(p) {
+		return fmt.Errorf("%s is a protected host credential path (%w)", p, ErrProtectedSecretSource)
+	}
+	if g == nil || g.creds == nil {
+		return nil
+	}
+	if _, hit := g.creds.daemon.Match(p); hit {
+		return fmt.Errorf("%s is one of the daemon's protected credential or state files (%w)", p, ErrProtectedSecretSource)
+	}
+	return nil
+}
+
+// maxHostCredentialScan bounds the walk hardLinkedToHostCredential does
+// over the protected host credential locations. Past it the answer is
+// "linked", failing closed.
+const maxHostCredentialScan = 20000
+
+// hardLinkedToHostCredential reports whether path is a regular file with
+// more than one link whose inode is a file under a protected host
+// credential location. A file with a single link is answered without any
+// walk; the walk does not follow symbolic links.
+func hardLinkedToHostCredential(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || !mayHaveOtherLinks(info) {
+		return false
+	}
+	budget := maxHostCredentialScan
+	found := false
+	for _, root := range hostCredentialLocations() {
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if budget--; budget < 0 {
+				found = true
+				return fs.SkipAll
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			if fi, ierr := d.Info(); ierr == nil && os.SameFile(fi, info) {
+				found = true
+				return fs.SkipAll
+			}
+			return nil
+		})
+		if found {
+			return true
+		}
+	}
+	return false
+}
+
+// hostCredentialLocations lists the protected host credential files and
+// directories as absolute paths.
+func hostCredentialLocations() []string {
+	out := []string{"/etc/shadow"}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return out
+	}
+	for _, rel := range append(slices.Clone(protectedHostCredentialDirs), ".netrc", ".git-credentials") {
+		out = append(out, filepath.Join(home, rel))
+	}
+	return out
 }
 
 // credentialRefusal names the path the caller used, not the file it

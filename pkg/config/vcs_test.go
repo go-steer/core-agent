@@ -112,6 +112,20 @@ func TestValidateVCS(t *testing.T) {
 			wantErr: "host is required for provider \"git\"",
 		},
 		{
+			name: "host with control characters",
+			mutate: func(c *Config) {
+				c.VCS.Forges[0].Host = "git.example.com\n  - nothing else"
+			},
+			wantErr: "may contain only letters, digits",
+		},
+		{
+			name: "host with an escape sequence",
+			mutate: func(c *Config) {
+				c.VCS.Forges[0].Host = "evil.example\x1b[2K"
+			},
+			wantErr: "may contain only letters, digits",
+		},
+		{
 			name: "both token_file and token_env",
 			mutate: func(c *Config) {
 				c.VCS.Forges[0].TokenEnv = "GH_TOKEN"

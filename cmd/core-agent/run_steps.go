@@ -989,6 +989,7 @@ func stepBuildToolCatalog(s *runState) int {
 				s.projectRoot,
 				extraDisables,
 				vcs.WithEventSink(compose.VCSEventSink(func() *eventlog.Handle { return s.eventlogHandle })),
+				vcs.WithReservedEnv(s.opts.attach.TokenEnv),
 			)
 			if vcsErr != nil {
 				fmt.Fprintf(os.Stderr, "core-agent: vcs tools: %v\n", vcsErr)

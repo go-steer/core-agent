@@ -20,8 +20,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ import (
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 
+	"github.com/go-steer/core-agent/v3/pkg/childenv"
 	"github.com/go-steer/core-agent/v3/pkg/config"
 	"github.com/go-steer/core-agent/v3/pkg/permissions"
 )
@@ -88,9 +91,10 @@ func IsToolName(name string) bool {
 type Option func(*buildOpts)
 
 type buildOpts struct {
-	registry  *corevcs.Registry
-	getenv    func(string) string
-	eventSink EventSink
+	registry    *corevcs.Registry
+	getenv      func(string) string
+	eventSink   EventSink
+	reservedEnv []string
 }
 
 // WithRegistry overrides the provider registry used to resolve forges.
@@ -103,6 +107,14 @@ func WithGetenv(fn func(string) string) Option {
 	return func(o *buildOpts) { o.getenv = fn }
 }
 
+// WithReservedEnv names environment variables that hold a credential the
+// host binds outside the config (for example the variable named by
+// core-agent's --attach-token flag). A forge token_env naming one of them
+// is refused like one another config setting already uses.
+func WithReservedEnv(names ...string) Option {
+	return func(o *buildOpts) { o.reservedEnv = append(o.reservedEnv, names...) }
+}
+
 // WithEventSink registers a callback invoked after a successful vcs_publish or
 // vcs_propose call.
 func WithEventSink(sink EventSink) Option {
@@ -111,16 +123,42 @@ func WithEventSink(sink EventSink) Option {
 
 // Suite holds the catalog and in-memory workspace state for a configured VCS
 // tool suite.
+//
+// Working copies belong to a session tree (SessionTree): a root session and
+// its ":sub:" subagent sessions share them, and other root sessions (other
+// callers of a multi-session daemon) get their own under a per-session
+// directory. Every tool call that touches a working copy holds that copy's
+// lock for the whole operation, so a re-clone cannot delete a tree another
+// call is reading or committing in. Nothing removes a session's working
+// copy except a vcs_clone of the same repository in the same tree;
+// noteNewSessionDir warns when they accumulate.
 type Suite struct {
 	catalog      *corevcs.Catalog
 	gate         *permissions.Gate
 	workspaceDir string
-	policy       corevcs.Policy
-	identities   map[string]corevcs.Identity
-	eventSink    EventSink
-	mu           sync.Mutex
-	cloneMu      sync.Mutex
-	workspaces   map[string]*corevcs.Workspace
+	// protectedDirs are directories a working copy must never be or
+	// contain: the working directory and project root the suite was built
+	// for, the user's home directory and the filesystem root.
+	protectedDirs []string
+	// projectDirs are the working directory and project root, lexically.
+	// A workspace_dir inside one must not be reached through a symbolic
+	// link, because a checked-out repository controls those components.
+	projectDirs []string
+	// foldCase compares paths case-insensitively, as the default macOS
+	// and Windows filesystems do.
+	foldCase   bool
+	policy     corevcs.Policy
+	identities map[string]corevcs.Identity
+	eventSink  EventSink
+	mu         sync.Mutex
+	// workspaces and locks are keyed by the working copy's destination
+	// directory, so two keys can never name one directory.
+	workspaces map[string]*corevcs.Workspace
+	locks      map[string]*sync.Mutex
+	// warn logs the accumulation warning (slog.Warn; replaced in tests).
+	warn      func(msg string, args ...any)
+	warnMu    sync.Mutex
+	warnAbove int
 }
 
 // Build constructs the vcs_* tools declared by cfg.VCS. When cfg is nil or
@@ -140,7 +178,7 @@ func BuildSuite(cfg *config.Config, gate *permissions.Gate, cwd string, opts ...
 	if gate == nil {
 		return nil, nil, errors.New("vcs: gate is required")
 	}
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.ValidateVCS(); err != nil {
 		return nil, nil, err
 	}
 
@@ -159,18 +197,41 @@ func BuildSuite(cfg *config.Config, gate *permissions.Gate, cwd string, opts ...
 		bo.getenv = os.Getenv
 	}
 
-	forges, identities := buildForges(cfg.VCS.Forges, bo.getenv)
+	if err := checkForgeTokenEnv(cfg, bo.reservedEnv); err != nil {
+		return nil, nil, err
+	}
+	// The forge tokens are daemon credentials: no child process (bash, a
+	// stdio MCP server, a hook) inherits them, whichever host built the
+	// suite. cmd/core-agent also withholds every Config.EnvRefs name;
+	// library hosts (compose.Run) rely on this. Add-only and idempotent.
+	for _, f := range cfg.VCS.Forges {
+		childenv.Withhold(strings.TrimSpace(f.TokenEnv))
+	}
+	creds := forgeCredentialSources{
+		getenv:      bo.getenv,
+		gate:        gate,
+		configFiles: newFileSet(cfg.CredentialFiles()),
+	}
+	forges, identities := buildForges(cfg.VCS.Forges, creds)
 	repos := buildRepoConfigs(cfg.VCS.Repositories)
 	cat, err := corevcs.NewCatalog(bo.registry, forges, repos)
 	if err != nil {
 		return nil, nil, fmt.Errorf("vcs: catalog: %w", err)
 	}
 
-	wsDir := cfg.VCS.EffectiveWorkspaceDir(cwd)
+	// The gate added the workspace directory to the path scope, resolved
+	// against its own project root; clone exactly there.
+	wsDir := gate.VCSWorkspaceDir()
+	if wsDir == "" {
+		wsDir = cfg.VCS.EffectiveWorkspaceDir(cwd)
+	}
 	suite := &Suite{
-		catalog:      cat,
-		gate:         gate,
-		workspaceDir: wsDir,
+		catalog:       cat,
+		gate:          gate,
+		workspaceDir:  wsDir,
+		protectedDirs: protectedDirs(cwd),
+		projectDirs:   projectDirs(cwd),
+		foldCase:      runtime.GOOS == "darwin" || runtime.GOOS == "windows",
 		policy: corevcs.Policy{
 			MaxCloneBytes: cfg.VCS.MaxCloneBytes,
 			BranchPrefix:  cfg.VCS.BranchPrefix,
@@ -179,6 +240,8 @@ func BuildSuite(cfg *config.Config, gate *permissions.Gate, cwd string, opts ...
 		identities: identities,
 		eventSink:  bo.eventSink,
 		workspaces: make(map[string]*corevcs.Workspace),
+		locks:      make(map[string]*sync.Mutex),
+		warn:       slog.Warn,
 	}
 
 	built, err := suite.buildTools(cfg.Tools.Disable)
@@ -188,16 +251,87 @@ func BuildSuite(cfg *config.Config, gate *permissions.Gate, cwd string, opts ...
 	return suite, built, nil
 }
 
-func buildForges(specs []config.VCSForgeConfig, getenv func(string) string) ([]corevcs.Forge, map[string]corevcs.Identity) {
+// checkForgeTokenEnv refuses a forge token_env that another (non-vcs)
+// field of the same config also names as a credential variable, such as
+// a provider API key or the attach token, that the host reserves
+// (WithReservedEnv), or that the daemon reads implicitly
+// (implicitCredentialEnv). Every *_env name is withheld
+// from child processes (Config.EnvRefs), the forge's own included, so the
+// withheld set alone cannot tell a forge token from another daemon
+// credential; the config can. A forge token is sent to the forge host, so
+// it must be a variable that holds that token and nothing else.
+func checkForgeTokenEnv(cfg *config.Config, hostReserved []string) error {
+	other := *cfg
+	other.VCS = config.VCSConfig{}
+	reserved := append(append(other.EnvRefs(), hostReserved...), implicitCredentialEnv...)
+	for i, f := range cfg.VCS.Forges {
+		name := strings.TrimSpace(f.TokenEnv)
+		if name != "" && slices.Contains(reserved, name) {
+			return fmt.Errorf("vcs: vcs.forges[%d] (%s): token_env %s is also used as a credential by another setting or the model provider; give the forge token a variable of its own", i, strings.TrimSpace(f.Name), name)
+		}
+	}
+	return nil
+}
+
+// implicitCredentialEnv are credential variables the daemon reads without
+// any config field naming them: the model API keys pkg/models falls back
+// to and auto-detects a provider from. Config.EnvRefs cannot list them.
+var implicitCredentialEnv = []string{"GOOGLE_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"}
+
+// forgeCredentialSources is what buildForges needs to turn token_env and
+// token_file into credentials.
+type forgeCredentialSources struct {
+	getenv func(string) string
+	gate   *permissions.Gate
+	// configFiles are the config's caller-credential files
+	// (Config.CredentialFiles), refused even when a forge names one
+	// literally.
+	configFiles *childenv.FileSet
+}
+
+func newFileSet(paths []string) *childenv.FileSet {
+	fs := &childenv.FileSet{}
+	fs.Add(paths...)
+	return fs
+}
+
+// checkedTokenFile is corevcs.TokenFile behind the gate's secret-source
+// check. The check runs on every read, as the read itself does, so a
+// path re-pointed after startup is refused too.
+type checkedTokenFile struct {
+	forge string
+	path  string
+	src   forgeCredentialSources
+}
+
+func (t checkedTokenFile) Token(ctx context.Context) (string, error) {
+	if err := t.src.gate.CheckSecretSourceFile(t.path); err != nil {
+		return "", corevcs.Errorf(corevcs.CodeForgeUnauthorized, t.forge, "credential file refused: %w", err)
+	}
+	if t.src.configFiles != nil {
+		if _, hit := t.src.configFiles.Match(t.path); hit {
+			return "", corevcs.Errorf(corevcs.CodeForgeUnauthorized, t.forge,
+				"credential file refused: %s is one of the daemon's caller credential files (%w)", t.path, permissions.ErrProtectedSecretSource)
+		}
+	}
+	return corevcs.TokenFile(t.path).Token(ctx)
+}
+
+func (t checkedTokenFile) String() string             { return "TokenFile(" + t.path + ")" }
+func (t checkedTokenFile) GoString() string           { return t.String() }
+func (t checkedTokenFile) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(t.String())) }
+
+func buildForges(specs []config.VCSForgeConfig, src forgeCredentialSources) ([]corevcs.Forge, map[string]corevcs.Identity) {
 	out := make([]corevcs.Forge, 0, len(specs))
 	identities := make(map[string]corevcs.Identity, len(specs))
 	for _, f := range specs {
 		var cred corevcs.Credential
 		switch {
 		case strings.TrimSpace(f.TokenFile) != "":
-			cred = corevcs.TokenFile(strings.TrimSpace(f.TokenFile))
+			cred = checkedTokenFile{forge: strings.TrimSpace(f.Name), path: f.ExpandedTokenFile(), src: src}
 		case strings.TrimSpace(f.TokenEnv) != "":
 			envName := strings.TrimSpace(f.TokenEnv)
+			getenv := src.getenv
 			cred = corevcs.CredentialFunc(func(context.Context) (string, error) {
 				return strings.TrimSpace(getenv(envName)), nil
 			})
@@ -220,10 +354,70 @@ func buildForges(specs []config.VCSForgeConfig, getenv func(string) string) ([]c
 			Username:            strings.TrimSpace(f.Username),
 			CAFile:              strings.TrimSpace(f.CAFile),
 			CommitIdentity:      id,
-			ProposalURLTemplate: strings.TrimSpace(f.ProposalURLTemplate),
+			ProposalURLTemplate: proposalURLTemplateAliases.Replace(strings.TrimSpace(f.ProposalURLTemplate)),
 		})
 	}
 	return out, identities
+}
+
+// proposalURLTemplateAliases maps the placeholder names the configuration
+// reference documented before core-vcs settled on {base} and {branch}, so a
+// template written against either spelling renders.
+var proposalURLTemplateAliases = strings.NewReplacer("{target}", "{base}", "{source}", "{branch}")
+
+// protectedDirs lists the directories a working copy must never be or
+// contain: cwd, the process working directory, the user's home directory
+// and the filesystem root, each lexically and symlink-resolved.
+func protectedDirs(cwd string) []string {
+	var out []string
+	add := func(p string) {
+		if strings.TrimSpace(p) == "" {
+			return
+		}
+		for _, c := range []string{filepath.Clean(p), resolvedOrSelf(p)} {
+			if abs, err := filepath.Abs(c); err == nil && !slices.Contains(out, abs) {
+				out = append(out, abs)
+			}
+		}
+	}
+	add(cwd)
+	if wd, err := os.Getwd(); err == nil {
+		add(wd)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		add(home)
+	}
+	add(string(filepath.Separator))
+	return out
+}
+
+// projectDirs lists cwd and the process working directory as absolute,
+// lexically clean paths. The filesystem root and the home directory are
+// left out even when one is the working directory (a container started in
+// /): they are not a checked-out tree, and treating them as one would
+// refuse every workspace_dir whose path crosses a symbolic link.
+func projectDirs(cwd string) []string {
+	home, _ := os.UserHomeDir()
+	wd, _ := os.Getwd()
+	var out []string
+	for _, p := range []string{cwd, wd} {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil || abs == string(filepath.Separator) || (home != "" && abs == filepath.Clean(home)) || slices.Contains(out, abs) {
+			continue
+		}
+		out = append(out, abs)
+	}
+	return out
+}
+
+func resolvedOrSelf(p string) string {
+	if r, err := permissions.ResolvePath(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
 }
 
 func buildRepoConfigs(specs []config.VCSRepositoryConfig) []corevcs.RepoConfig {
@@ -252,18 +446,50 @@ func (s *Suite) resolveRepo(value string) (corevcs.Repo, error) {
 	return s.catalog.Resolve(trimmed)
 }
 
-func (s *Suite) repoDestDir(repo corevcs.Repo) string {
+// sessionTree returns the session tree of ctx's session (SessionTree), or
+// "" when ctx carries no session.
+func sessionTree(ctx adkagent.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	return SessionTree(ctx.SessionID())
+}
+
+// repoDestDir is where vcs_clone puts repo for a session tree:
+// <workspace_dir>/sessions/<tree segment>/<host>/<repo path>, or
+// <workspace_dir>/<host>/<repo path> when there is no session. It is also
+// the working copy's key in workspaces and locks.
+func (s *Suite) repoDestDir(tree string, repo corevcs.Repo) string {
 	host := repo.Ref.Host
 	if host == "" {
 		host = repo.Forge.Name
 	}
-	segments := []string{s.workspaceDir, sanitizeSegment(host)}
+	segments := []string{s.workspaceDir}
+	if tree != "" {
+		segments = append(segments, sessionsDirName, sessionSegment(tree))
+	}
+	segments = append(segments, sanitizeSegment(host))
 	for _, part := range strings.Split(repo.Ref.Path, "/") {
 		if part != "" {
 			segments = append(segments, sanitizeSegment(part))
 		}
 	}
 	return filepath.Join(segments...)
+}
+
+// lockWorkspace takes the lock for the working copy at key (its
+// destination directory) and returns its unlock. One small mutex per
+// working copy the process has touched.
+func (s *Suite) lockWorkspace(key string) func() {
+	s.mu.Lock()
+	l := s.locks[key]
+	if l == nil {
+		l = &sync.Mutex{}
+		s.locks[key] = l
+	}
+	s.mu.Unlock()
+	l.Lock()
+	return l.Unlock
 }
 
 func sanitizeSegment(seg string) string {
@@ -283,25 +509,37 @@ func sanitizeSegment(seg string) string {
 	return res
 }
 
-func (s *Suite) storeWorkspace(repo corevcs.Repo, ws *corevcs.Workspace) {
+// setWorkspace records (ws != nil) or forgets (ws == nil) a working copy.
+// The caller holds the copy's lock.
+func (s *Suite) setWorkspace(key string, ws *corevcs.Workspace) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := repo.Ref.String()
+	if ws == nil {
+		delete(s.workspaces, key)
+		return
+	}
 	s.workspaces[key] = ws
 }
 
-func (s *Suite) lookupWorkspace(repoValue string) (corevcs.Repo, *corevcs.Workspace, error) {
-	repo, err := s.resolveRepo(repoValue)
+// lookupWorkspace resolves repoValue to this session tree's working copy and
+// returns it locked; the caller must call unlock when done with it, error or
+// not.
+func (s *Suite) lookupWorkspace(ctx adkagent.Context, repoValue string) (repo corevcs.Repo, ws *corevcs.Workspace, unlock func(), err error) {
+	repo, err = s.resolveRepo(repoValue)
 	if err != nil {
-		return corevcs.Repo{}, nil, err
+		return corevcs.Repo{}, nil, func() {}, err
 	}
+	tree := sessionTree(ctx)
+	key := s.repoDestDir(tree, repo)
+	unlock = s.lockWorkspace(key)
 	s.mu.Lock()
-	ws := s.workspaces[repo.Ref.String()]
+	ws = s.workspaces[key]
 	s.mu.Unlock()
 	if ws == nil {
-		return corevcs.Repo{}, nil, fmt.Errorf("vcs: repository %q has not been cloned in this session; call vcs_clone first", repo.Ref.Path)
+		unlock()
+		return corevcs.Repo{}, nil, func() {}, fmt.Errorf("vcs: repository %q has not been cloned in this session; call vcs_clone first", repo.Ref.Path)
 	}
-	return repo, ws, nil
+	return repo, ws, unlock, nil
 }
 
 func (s *Suite) commitIdentity(forgeName string) corevcs.Identity {

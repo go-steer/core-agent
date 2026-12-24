@@ -135,6 +135,10 @@ process topology this image does not have.
 13. **`vcs_clone` is read-class.** No prompt under `ask`, no plan required
     under plan-first. It is path-scope-checked and size-capped; it is the
     step before every read and prompting on it is noise.
+    *Amended (#1490 hardening):* this holds for a fresh clone. Replacing an
+    existing checkout deletes it, so that step is gated as a file write
+    (prompted under `ask`, refused in `plan`, plan-first gated) and
+    `vcs_clone` is no longer dispatched in parallel with mutating tools.
 
 14. **No sparse or shallow checkout in the first slice.** `max_clone_bytes`
     is the backstop. A per-repository `sparse_paths` is added when the
@@ -142,7 +146,8 @@ process topology this image does not have.
 
 15. **A forge-less remote can still yield a proposal link.** A
     `provider: git` forge may set `proposal_url_template`
-    (`https://{host}/{path}/compare/{target}...{source}`). When set,
+    (`https://{host}/{path}/compare/{base}...{branch}`; core-vcs's
+    placeholder names, with `{target}`/`{source}` accepted as aliases). When set,
     `vcs_propose` returns that URL with `proposalNoun: link`; when unset,
     `capabilities` reports `proposal` as `missing` and the branch is the
     deliverable.
@@ -273,7 +278,7 @@ through `internal/testutil.ModelFacingBans`.
 | Tool | Verb | Gate class | Notes |
 |---|---|---|---|
 | `vcs_capabilities` | `capabilities` | read | the first call a skill makes; tells the model `proposalNoun`, `baseBranch`, what is `missing` |
-| `vcs_clone` | `clone` | read (decision 13) | materialises `<workspace>/<path>`; refuses outside path scope |
+| `vcs_clone` | `clone` | read (decision 13); replacing a checkout is a write (amended) | materialises `<workspace>/sessions/<session tree>/<host>/<path>`; refuses outside path scope |
 | `vcs_status` / `vcs_diff` / `vcs_log` | local | read | go-git, no network |
 | `vcs_commit` | local | write | author = forge's `commit_identity`; refuses an empty tree and a message under 10 chars |
 | `vcs_publish` | `publish` | write | all guards of decision 6; network |

@@ -71,12 +71,12 @@ Tools are grouped by domain — files, search, shell, data + network, planning, 
 
 ### Version control (`vcs_*`, v3.2+, #1490)
 
-Registered only when [`vcs`](/reference/configuration/#vcs-v32-1490) is configured (`vcs.forges` and `vcs.repositories` non-empty). Built on [`go-steer/core-vcs`](https://github.com/go-steer/core-vcs) (pure Go via `go-git` plus native GitHub, GitLab, and bare-git providers) so agents running inside `distroless/static` with `bash` disabled can clone, inspect, commit, publish a branch, and open or comment on a proposal without a shell or `git`/`gh`/`glab` binaries.
+Registered only when [`vcs`](/reference/configuration/#vcs-v32-1490) is configured (`vcs.forges` and `vcs.repositories` non-empty). A `vcs` block in a discovered project `.agents/` requires [workspace trust](/reference/configuration/#workspace-trust---trust-and-core-agenttrusted_workspacesjson); an untrusted workspace registers no `vcs_*` tools. Built on [`go-steer/core-vcs`](https://github.com/go-steer/core-vcs) (pure Go via `go-git` plus native GitHub, GitLab, and bare-git providers) so agents running inside `distroless/static` with `bash` disabled can clone, inspect, commit, publish a branch, and open or comment on a proposal without a shell or `git`/`gh`/`glab` binaries.
 
 | Tool | Purpose | Key parameters |
 |---|---|---|
 | `vcs_capabilities` | Inspect the forge's supported verbs (`proposal`: `supported` or `missing`), `proposal_noun` (`pull request`, `merge request`, `link`, or `missing`), `base_branch`, `role`, and `branch_prefix`. | `repository?` |
-| `vcs_clone` | Single-branch clone of the repository into `<vcs.workspace_dir>/<forge>/<repo>`, checked against `path_scope` and `max_clone_bytes`. Read-class (no prompt under `ask`, plan-exempt under `plan_mode: required`). | `repository?`, `branch?` |
+| `vcs_clone` | Single-branch clone of the repository into `<vcs.workspace_dir>/sessions/<session>-<hash>/<host>/<repo>` (one per session tree; not an isolation boundary), checked against `path_scope` and `max_clone_bytes`. A fresh clone is read-class (no prompt under `ask`, allowed in `plan` mode and before `record_plan`). Replacing an existing checkout deletes it first, so that step is gated as a file write on the resolved path: it prompts under `ask`, is refused in `plan` mode, waits for `record_plan` under `plan_mode: required`, and cannot run through a symbolic link or into the working directory, a `.git` directory, the home directory or `/`. | `repository?`, `branch?` |
 | `vcs_status` | Working-tree status (current branch, HEAD revision, clean flag, and modified/untracked files). | `repository?` |
 | `vcs_diff` | Unified diff of working-tree changes against HEAD (or against the cloned base revision when `against_base` is true). | `repository?`, `paths?`, `against_base?` |
 | `vcs_log` | Commit log starting from HEAD. | `repository?`, `limit?` |

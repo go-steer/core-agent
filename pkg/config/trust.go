@@ -26,8 +26,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-steer/core-agent/v3/pkg/hooks"
 )
@@ -587,6 +590,8 @@ func IsWorkspaceTrusted(storePath, agentsDir string) bool {
 //   - safety.sandbox, providers / profile-backed model.provider
 //   - tools.policies and agent cost ceilings
 //   - subagents[].root or content_roots
+//   - vcs forges and repositories (each forge names an endpoint the
+//     daemon sends a credential to)
 //
 // Plain instructions (AGENTS.md), skills, and read-only settings
 // (core model, compaction, ui, permissions.mode="ask" or "plan")
@@ -633,7 +638,103 @@ func NeedsWorkspaceTrust(cfg *Config, agentsDir string) []string {
 	if len(cfg.ContentRoots) > 0 {
 		reasons = append(reasons, fmt.Sprintf("content_roots (%s)", strings.Join(cfg.ContentRoots, ", ")))
 	}
+	reasons = append(reasons, vcsTrustReasons(cfg.VCS)...)
+	return sanitizeTrustReasons(reasons)
+}
+
+// sanitizeTrustReasons makes the reasons safe to show on a terminal or in
+// any other prompt a host builds from them: they quote repository-supplied
+// values, and a value carrying a newline, an escape sequence or a
+// bidirectional override must not be able to forge or hide a line.
+func sanitizeTrustReasons(reasons []string) []string {
+	for i, r := range reasons {
+		reasons[i] = sanitizePromptText(r)
+	}
 	return reasons
+}
+
+// sanitizePromptText replaces control and format characters (C0, DEL, C1,
+// and Unicode format characters such as bidi overrides) with their \u
+// escapes.
+func sanitizePromptText(s string) string {
+	clean := true
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == utf8.RuneError {
+			fmt.Fprintf(&b, "\\u%04x", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// vcsTrustReasons lists each configured vcs forge with the endpoint the
+// vcs_* tools authenticate to and where its credential comes from, so the
+// trust prompt shows what a repository-supplied forge would receive.
+func vcsTrustReasons(v VCSConfig) []string {
+	if !v.Enabled() {
+		return nil
+	}
+	reasons := make([]string, 0, len(v.Forges)+1)
+	for _, f := range v.Forges {
+		reasons = append(reasons, fmt.Sprintf("vcs forge %q (%s, credential from %s)", strings.TrimSpace(f.Name), vcsForgeEndpoint(f), vcsForgeCredentialSource(f)))
+	}
+	if len(v.Forges) == 0 {
+		reasons = append(reasons, fmt.Sprintf("vcs.repositories (%d configured)", len(v.Repositories)))
+	}
+	if ws := strings.TrimSpace(v.WorkspaceDir); ws != "" {
+		reasons = append(reasons, fmt.Sprintf("vcs.workspace_dir=%q", ws))
+	}
+	return reasons
+}
+
+func vcsForgeEndpoint(f VCSForgeConfig) string {
+	scheme := strings.TrimSpace(f.Scheme)
+	if scheme == "" {
+		scheme = "https"
+	}
+	host := strings.TrimSpace(f.Host)
+	if host == "" {
+		switch f.Provider {
+		case VCSProviderGitHub:
+			host = "github.com"
+		case VCSProviderGitLab:
+			host = "gitlab.com"
+		default:
+			host = "<no host>"
+		}
+	}
+	if f.Port > 0 {
+		host = fmt.Sprintf("%s:%d", host, f.Port)
+	}
+	provider := f.Provider
+	switch provider {
+	case VCSProviderGitHub, VCSProviderGitLab, VCSProviderGit:
+	default:
+		provider = strconv.Quote(provider)
+	}
+	return fmt.Sprintf("%s %q", provider, scheme+"://"+host)
+}
+
+func vcsForgeCredentialSource(f VCSForgeConfig) string {
+	switch {
+	case strings.TrimSpace(f.TokenEnv) != "":
+		return fmt.Sprintf("env %q", strings.TrimSpace(f.TokenEnv))
+	case strings.TrimSpace(f.TokenFile) != "":
+		return fmt.Sprintf("file %q", strings.TrimSpace(f.TokenFile))
+	default:
+		return "none"
+	}
 }
 
 // defaultUntrustedMaxSessionCostUSD matches the unattended default
@@ -786,6 +887,8 @@ func mcpTrustReasons(agentsDir string) []string {
 //     tools.policies, and agent cost ceilings are cleared
 //   - command hooks are cleared
 //   - content_roots and rooted subagents (subagents[].root) are stripped
+//   - the vcs block (forges, repositories, workspace_dir) is cleared, so
+//     no vcs_* tool is registered from untrusted configuration
 //   - cfg.WorkspaceUntrusted() is set to true so downstream MCP loading
 //     skips all servers from the untrusted .agents/ directory.
 func ClampUntrustedWorkspace(cfg *Config) []string {
@@ -836,6 +939,10 @@ func ClampUntrustedWorkspace(cfg *Config) []string {
 	if len(cfg.ContentRoots) > 0 {
 		clamped = append(clamped, fmt.Sprintf("skipped content_roots (%s)", strings.Join(cfg.ContentRoots, ", ")))
 		cfg.ContentRoots = nil
+	}
+	if cfg.VCS.Enabled() {
+		clamped = append(clamped, fmt.Sprintf("cleared vcs configuration (%d forge(s), %d repository(ies))", len(cfg.VCS.Forges), len(cfg.VCS.Repositories)))
+		cfg.VCS = VCSConfig{}
 	}
 	return clamped
 }
@@ -1001,9 +1108,9 @@ func ResolveWorkspaceTrust(cfg *Config, agentsDir string, opts WorkspaceTrustOpt
 // agentsDir on out and reads a single y/N confirmation line from in.
 func PromptWorkspaceTrust(in io.Reader, out io.Writer, agentsDir string, reasons []string) (bool, error) {
 	if out != nil {
-		fmt.Fprintf(out, "core-agent: workspace %s declares privileged settings in %s:\n", filepath.Dir(agentsDir), agentsDir)
+		fmt.Fprintf(out, "core-agent: workspace %s declares privileged settings in %s:\n", sanitizePromptText(filepath.Dir(agentsDir)), sanitizePromptText(agentsDir))
 		for _, r := range reasons {
-			fmt.Fprintf(out, "  - %s\n", r)
+			fmt.Fprintf(out, "  - %s\n", sanitizePromptText(r))
 		}
 		fmt.Fprintf(out, "Trust this workspace and remember its .agents/ configuration? [y/N]: ")
 	}

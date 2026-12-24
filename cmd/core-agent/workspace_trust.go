@@ -33,7 +33,7 @@ import (
 // agentsDir (#1353, #1748): MCP servers (all transports), command hooks,
 // permission modes above "ask", permissions.auto, tools.policies,
 // safety.sandbox, custom providers, cost ceilings, rooted subagents,
-// and external content_roots.
+// external content_roots, and vcs forges and repositories.
 //
 // When the operator explicitly passed -c <path> on the CLI
 // (agentsDirFrom == agentsDirFromCfg), that config file was named by

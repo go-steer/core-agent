@@ -79,9 +79,11 @@ var readOnlyBuiltins = map[string]bool{
 	// held the mutation lock, one open question would stall every
 	// edit in the same response for minutes (pre-#460 they ran
 	// concurrently, and should keep doing so).
-	"ask_user":          true,
-	"vcs_capabilities":  true,
-	"vcs_clone":         true,
+	"ask_user":         true,
+	"vcs_capabilities": true,
+	// vcs_clone is absent: replacing an existing checkout deletes a tree,
+	// so it holds the mutation lock rather than interleave with a write
+	// into that tree (#1490).
 	"vcs_status":        true,
 	"vcs_diff":          true,
 	"vcs_log":           true,

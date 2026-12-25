@@ -16,7 +16,7 @@ require (
 	github.com/go-steer/core-models v0.17.4
 	github.com/go-steer/core-models/adkv2 v0.17.4
 	github.com/go-steer/core-tui v0.32.1
-	github.com/go-steer/core-vcs v1.2.0
+	github.com/go-steer/core-vcs v1.3.0
 	github.com/google/jsonschema-go v0.4.4
 	github.com/google/uuid v1.6.0
 	github.com/itchyny/gojq v0.12.21

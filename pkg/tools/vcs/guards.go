@@ -22,12 +22,17 @@ import (
 )
 
 // Compile-time guards verifying that go-steer/core-vcs exported provider and
-// credential types satisfy corevcs.Provider and corevcs.Credential. Enforced by
-// dev/tools/verify-core-vcs-pin (#1490).
+// credential types satisfy corevcs.Provider, corevcs.Credential, and optional
+// forge extension interfaces (corevcs.ProposalReviewer, corevcs.ProposalMerger).
+// Enforced by dev/tools/verify-core-vcs-pin (#1490).
 var (
-	_ corevcs.Provider   = (*github.Provider)(nil)
-	_ corevcs.Provider   = (*gitlab.Provider)(nil)
-	_ corevcs.Provider   = (*git.Provider)(nil)
-	_ corevcs.Credential = corevcs.TokenFile("")
-	_ corevcs.Credential = corevcs.CredentialFunc(nil)
+	_ corevcs.Provider         = (*github.Provider)(nil)
+	_ corevcs.Provider         = (*gitlab.Provider)(nil)
+	_ corevcs.Provider         = (*git.Provider)(nil)
+	_ corevcs.ProposalReviewer = (*github.Provider)(nil)
+	_ corevcs.ProposalReviewer = (*gitlab.Provider)(nil)
+	_ corevcs.ProposalMerger   = (*github.Provider)(nil)
+	_ corevcs.ProposalMerger   = (*gitlab.Provider)(nil)
+	_ corevcs.Credential       = corevcs.TokenFile("")
+	_ corevcs.Credential       = corevcs.CredentialFunc(nil)
 )

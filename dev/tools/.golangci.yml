@@ -179,13 +179,16 @@ linters:
         # scaffolded files so they behave like normal repo files.
         - G306
     goheader:
-      # Enforced on every .go file. {{ YEAR-RANGE }} accepts a single
-      # year or a range (e.g. "2026" or "2026-2027"); files added in
-      # 2026 say "2026" and stale ones can be bumped to "2026-2027" on
-      # first edit. Keep in sync with dev/tools/add-license-headers
-      # and the LICENSE appendix.
+      # Enforced on every .go file. Use a custom regexp rather than the
+      # built-in {{ YEAR-RANGE }} macro, which requires the upper bound to
+      # match the current calendar year and breaks every existing file on
+      # Jan 1 (2027 rollover failed 1,422 files carrying "2026").
+      # Keep in sync with dev/tools/add-license-headers and LICENSE.
+      values:
+        regexp:
+          any-year-range: '20\d\d(-20\d\d)?'
       template: |-
-        Copyright {{ YEAR-RANGE }} Google LLC
+        Copyright {{ ANY-YEAR-RANGE }} Google LLC
 
         Licensed under the Apache License, Version 2.0 (the "License");
         you may not use this file except in compliance with the License.
